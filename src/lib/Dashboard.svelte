@@ -2,7 +2,7 @@
   import { onDestroy, tick } from 'svelte';
   import { flip } from 'svelte/animate';
   import { scale, slide } from 'svelte/transition';
-  import { reorderFlip, springMotion } from './motion';
+  import { reorderFlip, slideMotion, springMotion } from './motion';
   import {
     buildFamilyAccountCapsules,
     combineFamilyUsage,
@@ -264,7 +264,7 @@
     if (demandMorphing) {
       demandMorphTimer = window.setTimeout(
         () => (demandMorphing = false),
-        springMotion(false).duration + 34,
+        slideMotion(false).duration + 34,
       );
     }
     onContentMorph();
@@ -822,7 +822,7 @@
             aria-hidden="true"
           ></div>
           {#if provider.expanded}
-            <div class="demand-metrics" transition:slide={springMotion(reducedMotion)}>
+            <div class="demand-metrics" transition:slide={slideMotion(reducedMotion)}>
               <div class="demand-section-divider-wrap" aria-hidden="true">
                 <div class="demand-section-divider"></div>
               </div>

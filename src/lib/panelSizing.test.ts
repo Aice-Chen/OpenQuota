@@ -25,6 +25,8 @@ describe('panel sizing', () => {
 
   it('rounds content-sized panels up between the dynamic bounds', () => {
     expect(panelTargetHeight(487.2, 1080)).toBe(488);
+    expect(panelTargetHeight(487.2, 1080, 1.25)).toBe(487.2);
+    expect(panelTargetHeight(487.3, 1080, 1.25)).toBe(488);
   });
 
   it('keeps Settings at the dashboard height while content screens size independently', () => {

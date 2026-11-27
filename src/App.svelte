@@ -766,7 +766,9 @@
 
     const popover = document.querySelector<HTMLElement>('.popover');
     const resizeObserver =
-      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleWindowFit);
+      typeof ResizeObserver === 'undefined'
+        ? null
+        : new ResizeObserver(() => windowController.fitFromObserver());
     const observePanelParts = () => {
       resizeObserver?.disconnect();
       document
@@ -1397,12 +1399,14 @@
 
     .footer {
       display: flex;
+      flex: 0 0 auto;
       min-height: 58px;
       align-items: center;
       gap: 12px;
       padding: 10px 14px;
       border-top: 1px solid var(--separator);
       background: color-mix(in srgb, var(--tray) 92%, transparent);
+      contain: layout paint;
     }
 
     .identity {

@@ -1,6 +1,6 @@
 import { currentMonitor, getCurrentWindow } from '@tauri-apps/api/window';
 import { fitPanelToContent } from './backend';
-import { springMotion } from './motion';
+import { slideMotion } from './motion';
 import { panelTargetHeight, screenPanelHeight, shouldDeferPanelFit } from './panelSizing';
 
 export type AppScreen = 'dashboard' | 'customize' | 'settings' | `provider:${string}`;
@@ -29,6 +29,8 @@ export function createWindowController(options: WindowControllerOptions) {
   let resizeInFlight = false;
   let pendingResizeHeight: number | null = null;
   let cachedWorkAreaHeight: number | null = null;
+  let cachedScaleFactor: number | null = null;
+  let lastMorphTargetHeight: number | null = null;
   let dashboardBodyHeight: number | null = null;
   let forceNextFit = false;
 
@@ -50,20 +52,25 @@ export function createWindowController(options: WindowControllerOptions) {
     void currentMonitor()
       .then((monitor) => {
         if (monitor) {
-          cachedWorkAreaHeight = monitor.workArea.size.height / monitor.scaleFactor;
+          cachedScaleFactor = monitor.scaleFactor > 0 ? monitor.scaleFactor : 1;
+          cachedWorkAreaHeight = monitor.workArea.size.height / cachedScaleFactor;
         }
       })
       .catch(() => undefined);
   }
 
-  async function resolveWorkAreaHeight() {
-    if (cachedWorkAreaHeight !== null) return cachedWorkAreaHeight;
+  async function resolveMonitorMetrics() {
+    if (cachedWorkAreaHeight !== null && cachedScaleFactor !== null) {
+      return { workAreaHeight: cachedWorkAreaHeight, scaleFactor: cachedScaleFactor };
+    }
     const monitor = await currentMonitor().catch(() => null);
     if (monitor) {
-      cachedWorkAreaHeight = monitor.workArea.size.height / monitor.scaleFactor;
-      return cachedWorkAreaHeight;
+      cachedScaleFactor = monitor.scaleFactor > 0 ? monitor.scaleFactor : 1;
+      cachedWorkAreaHeight = monitor.workArea.size.height / cachedScaleFactor;
+      return { workAreaHeight: cachedWorkAreaHeight, scaleFactor: cachedScaleFactor };
     }
-    return window.screen.availHeight;
+    const fallbackScale = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    return { workAreaHeight: window.screen.availHeight, scaleFactor: fallbackScale };
   }
 
   function invalidateDashboardHeight() {
@@ -78,6 +85,7 @@ export function createWindowController(options: WindowControllerOptions) {
   function beginContentMorph() {
     if (typeof window === 'undefined') return;
     forceNextFit = true;
+    lastMorphTargetHeight = null;
     cancelPendingResize();
     window.clearTimeout(contentMorphTimer);
     contentMorphActive = options.automatic() && !options.reducedMotion();
@@ -85,9 +93,10 @@ export function createWindowController(options: WindowControllerOptions) {
       scheduleFit();
       return;
     }
-    const duration = springMotion(false).duration;
+    const duration = slideMotion(false).duration;
     contentMorphTimer = window.setTimeout(() => {
       contentMorphActive = false;
+      lastMorphTargetHeight = null;
       scheduleFit();
     }, duration + 34);
   }
@@ -104,6 +113,21 @@ export function createWindowController(options: WindowControllerOptions) {
     }
     window.cancelAnimationFrame(measureFrame);
     measureFrame = window.requestAnimationFrame(() => void fit());
+  }
+
+  function fitFromObserver() {
+    if (typeof window === 'undefined') return;
+    if (
+      contentMorphActive &&
+      cachedWorkAreaHeight !== null &&
+      cachedScaleFactor !== null &&
+      !options.reordering()
+    ) {
+      window.cancelAnimationFrame(measureFrame);
+      void fit();
+      return;
+    }
+    scheduleFit();
   }
 
   async function fit() {
@@ -138,8 +162,11 @@ export function createWindowController(options: WindowControllerOptions) {
       (footer?.offsetHeight ?? 0) +
       (dragger?.offsetHeight ?? 0) +
       chromeHeight;
-    const workAreaHeight = await resolveWorkAreaHeight();
-    const contentTarget = panelTargetHeight(idealHeight, workAreaHeight);
+    const { workAreaHeight, scaleFactor } =
+      cachedWorkAreaHeight !== null && cachedScaleFactor !== null
+        ? { workAreaHeight: cachedWorkAreaHeight, scaleFactor: cachedScaleFactor }
+        : await resolveMonitorMetrics();
+    const contentTarget = panelTargetHeight(idealHeight, workAreaHeight, scaleFactor);
     if (screen === 'dashboard') dashboardBodyHeight = contentTarget - chromeHeight;
 
     let current: number | null = null;
@@ -149,14 +176,17 @@ export function createWindowController(options: WindowControllerOptions) {
       current = (await appWindow.innerSize()).height / scale;
     }
     const dashboardTarget = panelTargetHeight(
-      (dashboardBodyHeight ?? Math.round(current ?? contentTarget) - chromeHeight) + chromeHeight,
+      (dashboardBodyHeight ?? (current ?? contentTarget) - chromeHeight) + chromeHeight,
       workAreaHeight,
+      scaleFactor,
     );
     const target = screenPanelHeight(screen, contentTarget, dashboardTarget);
 
     if (options.reducedMotion() || contentMorphActive) {
       ++resizeGeneration;
       window.cancelAnimationFrame(resizeFrame);
+      if (contentMorphActive && lastMorphTargetHeight === target) return;
+      if (contentMorphActive) lastMorphTargetHeight = target;
       await resize(target);
       return;
     }
@@ -168,15 +198,24 @@ export function createWindowController(options: WindowControllerOptions) {
     }
     const generation = ++resizeGeneration;
     window.cancelAnimationFrame(resizeFrame);
-    if (Math.abs(current - target) < 1) return;
+    if (Math.abs(current - target) < 1 / scaleFactor) return;
 
     const started = performance.now();
-    const motion = springMotion(false);
+    const motion = slideMotion(false);
+    let lastAnimatedHeight: number | null = null;
     const animate = (time: number) => {
       if (generation !== resizeGeneration || !options.automatic()) return;
       const progress = Math.min(1, (time - started) / motion.duration);
       const eased = motion.easing(progress);
-      void resize(Math.round(current + (target - current) * eased));
+      const nextHeight = panelTargetHeight(
+        current + (target - current) * eased,
+        workAreaHeight,
+        scaleFactor,
+      );
+      if (nextHeight !== lastAnimatedHeight) {
+        lastAnimatedHeight = nextHeight;
+        void resize(nextHeight);
+      }
       if (progress < 1) resizeFrame = window.requestAnimationFrame(animate);
     };
     resizeFrame = window.requestAnimationFrame(animate);
@@ -203,6 +242,7 @@ export function createWindowController(options: WindowControllerOptions) {
 
   return {
     beginContentMorph,
+    fitFromObserver,
     invalidateDashboardHeight,
     refreshMonitor,
     requestImmediateFit,
@@ -212,6 +252,8 @@ export function createWindowController(options: WindowControllerOptions) {
       contentMorphActive = false;
       forceNextFit = false;
       cachedWorkAreaHeight = null;
+      cachedScaleFactor = null;
+      lastMorphTargetHeight = null;
       window.cancelAnimationFrame(measureFrame);
       cancelPendingResize();
     },

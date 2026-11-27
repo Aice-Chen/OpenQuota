@@ -10,9 +10,11 @@ export function panelMaximumHeight(workAreaHeight: number) {
   return Math.max(PANEL_MIN_HEIGHT, Math.floor(workAreaHeight * PANEL_SCREEN_FRACTION));
 }
 
-export function panelTargetHeight(idealHeight: number, workAreaHeight: number) {
+export function panelTargetHeight(idealHeight: number, workAreaHeight: number, scaleFactor = 1) {
   const maximum = panelMaximumHeight(workAreaHeight);
-  return Math.min(maximum, Math.max(PANEL_MIN_HEIGHT, Math.ceil(idealHeight)));
+  const scale = Number.isFinite(scaleFactor) && scaleFactor > 0 ? scaleFactor : 1;
+  const quantized = Math.ceil(idealHeight * scale) / scale;
+  return Math.min(maximum, Math.max(PANEL_MIN_HEIGHT, quantized));
 }
 
 export function screenPanelHeight(

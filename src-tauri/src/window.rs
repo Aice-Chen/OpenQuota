@@ -647,7 +647,7 @@ fn ensure_window_width(window: &WebviewWindow, width: f64) -> Result<(), String>
             .set_size(LogicalSize::new(width, height))
             .map_err(|_| "OpenQuota window could not be resized.".to_owned())
     } else {
-        resize_popup_anchored_with_width(window, width, height as u32)
+        resize_popup_anchored_with_width(window, width, height)
     }
 }
 
@@ -671,7 +671,7 @@ pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), Strin
             .set_size(LogicalSize::new(width, f64::from(height)))
             .map_err(|_| "OpenQuota window could not be resized.".to_owned())
     } else {
-        resize_popup_anchored_with_width(window, width, height)
+        resize_popup_anchored_with_width(window, width, f64::from(height))
     }
 }
 
@@ -684,12 +684,12 @@ fn restore_manual_panel_height(window: &WebviewWindow) -> Result<(), String> {
         .try_state::<Arc<PanelResizeSession>>()
         .and_then(|session| session.saved_height());
     if let Some(saved) = saved {
-        resize_panel_for_context(window, saved.clamp(minimum, maximum))?;
+        resize_panel_for_context(window, f64::from(saved.clamp(minimum, maximum)))?;
     }
     Ok(())
 }
 
-fn resize_panel_for_context(window: &WebviewWindow, height: u32) -> Result<(), String> {
+fn resize_panel_for_context(window: &WebviewWindow, height: f64) -> Result<(), String> {
     let width = configured_panel_width(window);
     if window
         .app_handle()
@@ -697,13 +697,13 @@ fn resize_panel_for_context(window: &WebviewWindow, height: u32) -> Result<(), S
         .is_floating()
     {
         return window
-            .set_size(LogicalSize::new(width, f64::from(height)))
+            .set_size(LogicalSize::new(width, height))
             .map_err(|_| "OpenQuota window could not be resized.".to_owned());
     }
     resize_popup_anchored_with_width(window, width, height)
 }
 
-pub fn fit_panel_to_content(window: &WebviewWindow, height: u32) -> Result<bool, String> {
+pub fn fit_panel_to_content(window: &WebviewWindow, height: f64) -> Result<bool, String> {
     let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() else {
         return Ok(false);
     };
@@ -715,7 +715,7 @@ pub fn fit_panel_to_content(window: &WebviewWindow, height: u32) -> Result<bool,
     // causes unnecessary platform window-manager work.
     let maximum = panel_maximum_height(window)?;
     let minimum = PANEL_MIN_HEIGHT.min(maximum);
-    resize_panel_for_context(window, height.clamp(minimum, maximum))?;
+    resize_panel_for_context(window, height.clamp(f64::from(minimum), f64::from(maximum)))?;
     Ok(true)
 }
 
@@ -767,7 +767,8 @@ pub fn lock_native_panel_resize_axis(window: &WebviewWindow) -> Result<(), Strin
         .set_resizable(false)
         .map_err(|_| "OpenQuota panel resize could not be settled.".to_owned())?;
     clear_panel_size_constraints(window);
-    let height = current_logical_height(&window.as_ref().window()).unwrap_or(PANEL_MIN_HEIGHT);
+    let height =
+        f64::from(current_logical_height(&window.as_ref().window()).unwrap_or(PANEL_MIN_HEIGHT));
     resize_panel_for_context(window, height)
         .map_err(|_| "OpenQuota panel resize could not be settled.".to_owned())
 }
@@ -786,7 +787,7 @@ fn current_logical_height(window: &Window) -> Option<u32> {
 fn resize_popup_anchored_with_width(
     window: &WebviewWindow,
     width: f64,
-    height: u32,
+    height: f64,
 ) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
@@ -811,9 +812,7 @@ fn resize_popup_anchored_with_width(
     let work_area = monitor.work_area();
     let height_overhead = outer_size.height.saturating_sub(inner_size.height);
     let width_overhead = outer_size.width.saturating_sub(inner_size.width);
-    let target_inner_height = (f64::from(height) * scale)
-        .round()
-        .clamp(1.0, f64::from(u32::MAX));
+    let target_inner_height = (height * scale).round().clamp(1.0, f64::from(u32::MAX));
     let target_inner_width = (width * scale).round().clamp(1.0, f64::from(u32::MAX));
     let target_outer_height = (target_inner_height as u32).saturating_add(height_overhead);
     let target_outer_width = (target_inner_width as u32).saturating_add(width_overhead);
@@ -873,7 +872,7 @@ fn resize_popup_anchored_with_width(
 fn resize_popup_anchored_with_width(
     window: &WebviewWindow,
     width: f64,
-    height: u32,
+    height: f64,
 ) -> Result<(), String> {
     let outer_position = window
         .outer_position()
@@ -889,9 +888,7 @@ fn resize_popup_anchored_with_width(
     let scale = window
         .scale_factor()
         .map_err(|_| "OpenQuota display scale is unavailable.")?;
-    let target_outer_height = (f64::from(height) * scale)
-        .round()
-        .clamp(1.0, f64::from(u32::MAX)) as u32;
+    let target_outer_height = (height * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
     let anchored = anchored_vertical_frame(
         VerticalFrame {
             top: outer_position.y,
@@ -904,7 +901,7 @@ fn resize_popup_anchored_with_width(
         target_outer_height,
     );
     window
-        .set_size(tauri::LogicalSize::new(width, f64::from(height)))
+        .set_size(tauri::LogicalSize::new(width, height))
         .and_then(|_| {
             window.set_position(tauri::PhysicalPosition::new(outer_position.x, anchored.top))
         })

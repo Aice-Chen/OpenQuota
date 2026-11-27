@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { reorderFlip, springEasing, springMotion } from './motion';
+import { reorderFlip, slideEasing, slideMotion, springEasing, springMotion } from './motion';
 
 describe('shared motion profile', () => {
   it('matches the normalized endpoints of the shared spring', () => {
@@ -24,5 +24,19 @@ describe('shared motion profile', () => {
     }
     expect(Math.min(...samples)).toBeGreaterThanOrEqual(0);
     expect(Math.max(...samples)).toBeLessThan(1.02);
+  });
+
+  it('uses a strictly monotonic critically-damped curve for vertical slide morphs', () => {
+    expect(slideEasing(0)).toBe(0);
+    expect(slideEasing(1)).toBe(1);
+    expect(slideMotion(false).duration).toBe(320);
+    expect(slideMotion(true).duration).toBe(0);
+    let previous = 0;
+    for (let step = 1; step <= 100; step += 1) {
+      const value = slideEasing(step / 100);
+      expect(value).toBeGreaterThan(previous);
+      expect(value).toBeLessThanOrEqual(1);
+      previous = value;
+    }
   });
 });
