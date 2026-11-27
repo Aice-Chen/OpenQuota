@@ -1406,7 +1406,6 @@
       padding: 10px 14px;
       border-top: 1px solid var(--separator);
       background: color-mix(in srgb, var(--tray) 92%, transparent);
-      contain: layout paint;
     }
 
     .identity {
