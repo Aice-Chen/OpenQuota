@@ -13,6 +13,7 @@
     onOpenScreen,
     onMainWindowHidden,
     onMainWindowMoved,
+    onPanelHeightModeChanged,
     onSettingsState,
     onUpdateProgress,
     onUsageState,
@@ -122,6 +123,7 @@
     initialValue: string;
   } | null>(null);
   let lastResizeGripPointerAt = Number.NEGATIVE_INFINITY;
+  let lastResizeGripHeight = 0;
   let panelResizeOperation: Promise<void> | null = null;
   const windowController = createWindowController({
     screen: () => screen,
@@ -703,14 +705,17 @@
       .then((edge) => (resizeEdge = edge))
       .catch(() => undefined);
   }
-  function updatePanelHeightMode() {
+  function updatePanelHeightMode(forceFitIfAutomatic = false) {
     if (!('__TAURI_INTERNALS__' in window)) return;
     const request = ++panelHeightModeRequest;
     void getPanelHeightMode()
       .then((mode) => {
         if (request !== panelHeightModeRequest) return;
+        const previous = panelHeightMode;
         panelHeightMode = mode;
-        if (mode === 'automatic') requestImmediateWindowFit();
+        if (mode === 'automatic' && (forceFitIfAutomatic || previous !== 'automatic')) {
+          requestImmediateWindowFit();
+        }
       })
       .catch(() => undefined);
   }
@@ -723,8 +728,12 @@
     event.preventDefault();
     event.stopPropagation();
     const pointerAt = event.timeStamp;
-    const repeatedPress = event.detail > 1 || pointerAt - lastResizeGripPointerAt <= 400;
+    const currentHeight = window.innerHeight;
+    const heightUnchanged = Math.abs(currentHeight - lastResizeGripHeight) <= 2;
+    const repeatedPress =
+      heightUnchanged && (event.detail > 1 || pointerAt - lastResizeGripPointerAt <= 350);
     lastResizeGripPointerAt = repeatedPress ? Number.NEGATIVE_INFINITY : pointerAt;
+    lastResizeGripHeight = currentHeight;
     if (repeatedPress) {
       const activeResize = panelResizeOperation;
       void (async () => {
@@ -738,9 +747,6 @@
         await panelHeightModeMutation;
         const edge = await beginPanelResize();
         resizeEdge = edge;
-        // The native begin command has already persisted the current height as manual. Mirroring it
-        // here stops any in-flight frontend auto-fit without waiting for the first resize event.
-        acceptPanelHeightMode('manual');
         // TODO(macOS): Tao 0.35 reports native resize dragging as unsupported and Tauri currently
         // swallows that runtime error. Re-test after Tauri/Tao upgrades; add an AppKit fallback if
         // upstream support is still unavailable.
@@ -770,7 +776,7 @@
     panelHeightModeMutation = operation.catch(() => undefined);
     try {
       await operation;
-      if (request === panelHeightModeRequest) updatePanelHeightMode();
+      if (request === panelHeightModeRequest) updatePanelHeightMode(mode === 'automatic');
     } catch {
       if (request !== panelHeightModeRequest) return;
       settingsError = t('error.panelHeightModeFailed');
@@ -913,6 +919,15 @@
       onMainWindowMoved(() => {
         windowController.refreshMonitor();
         updatePanelResizeEdge();
+      }),
+    );
+    listeners.add(
+      onPanelHeightModeChanged((mode) => {
+        const previous = panelHeightMode;
+        acceptPanelHeightMode(mode);
+        if (mode === 'automatic' && previous !== 'automatic') {
+          requestImmediateWindowFit();
+        }
       }),
     );
     listeners.add(

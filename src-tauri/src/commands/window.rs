@@ -1,4 +1,4 @@
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     desktop_integration::DesktopIntegration,
@@ -50,7 +50,9 @@ pub fn fit_panel_to_content(app: AppHandle, height: f64) -> Result<bool, String>
 #[tauri::command]
 pub fn set_panel_height_automatic(app: AppHandle) -> Result<(), String> {
     app.state::<std::sync::Arc<PanelResizeSession>>()
-        .set_automatic()
+        .set_automatic()?;
+    let _ = app.emit("panel-height-mode-changed", PanelHeightMode::Automatic);
+    Ok(())
 }
 
 #[tauri::command]

@@ -1703,7 +1703,19 @@ describe('OpenQuota dashboard', () => {
 
       persistedHeightMode = 'manual';
       const grip = screen.getByRole('separator', { name: 'Resize panel height' });
+      // A single click on the resize grip in manual mode must not snap back to automatic mode.
       await fireEvent.pointerDown(grip, { button: 0, detail: 1 });
+      await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('lock_panel_resize_axis'));
+      expect(
+        mocks.invoke.mock.calls.filter(([command]) => command === 'set_panel_height_automatic'),
+      ).toHaveLength(2);
+      await waitFor(() =>
+        expect(
+          screen.getByRole('button', { name: 'Restore automatic height' }),
+        ).toBeInTheDocument(),
+      );
+
+      // A genuine second click (double-click) on the resize grip still restores automatic mode.
       await fireEvent.pointerDown(grip, { button: 0, detail: 2 });
       await waitFor(() =>
         expect(

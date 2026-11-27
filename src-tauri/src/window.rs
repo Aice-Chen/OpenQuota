@@ -47,6 +47,7 @@ pub struct PanelResizeSession {
     active: AtomicBool,
     automatic: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    gesture_id: AtomicU64,
     gesture_origin: Mutex<Option<(bool, u32)>>,
     latest_height: Mutex<Option<u32>>,
     locked_resize_edge: Mutex<Option<PanelResizeEdge>>,
@@ -119,6 +120,7 @@ impl PanelResizeSession {
             active: AtomicBool::new(false),
             automatic,
             generation,
+            gesture_id: AtomicU64::new(0),
             gesture_origin: Mutex::new(None),
             latest_height: Mutex::new(None),
             locked_resize_edge: Mutex::new(None),
@@ -135,7 +137,14 @@ impl PanelResizeSession {
         self.active.load(Ordering::SeqCst)
     }
 
-    fn begin(&self, height: u32) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    fn is_gesture_active(&self, expected_gesture_id: u64) -> bool {
+        self.active.load(Ordering::SeqCst)
+            && self.gesture_id.load(Ordering::SeqCst) == expected_gesture_id
+    }
+
+    fn begin(&self, height: u32) -> u64 {
+        let id = self.gesture_id.fetch_add(1, Ordering::SeqCst) + 1;
         let was_automatic = self.automatic.load(Ordering::SeqCst);
         self.active.store(true, Ordering::SeqCst);
         if let Ok(mut origin) = self.gesture_origin.lock() {
@@ -144,19 +153,21 @@ impl PanelResizeSession {
         if let Ok(mut latest) = self.latest_height.lock() {
             *latest = None;
         }
-        if let Err(error) = self.set_manual(height) {
-            self.active.store(false, Ordering::SeqCst);
-            if let Ok(mut origin) = self.gesture_origin.lock() {
-                *origin = None;
-            }
-            return Err(error);
+        id
+    }
+
+    #[cfg(target_os = "windows")]
+    fn finish_if_gesture(&self, expected_gesture_id: u64, current_height: Option<u32>) -> bool {
+        if !self.is_gesture_active(expected_gesture_id) {
+            return false;
         }
-        Ok(())
+        self.finish(current_height);
+        true
     }
 
     pub fn finish(&self, current_height: Option<u32>) {
         let was_active = self.active.swap(false, Ordering::SeqCst);
-        let origin = self
+        let _ = self
             .gesture_origin
             .lock()
             .ok()
@@ -166,20 +177,12 @@ impl PanelResizeSession {
             .lock()
             .ok()
             .and_then(|mut height| height.take());
-        let Some(height) = current_height.or(recorded_height) else {
+        if !was_active || self.automatic.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(height) = recorded_height.or(current_height) else {
             return;
         };
-        if !was_active {
-            return;
-        }
-        if let Some((true, initial_height)) = origin {
-            let unmoved = height.abs_diff(initial_height) <= 1
-                && recorded_height.is_none_or(|recorded| recorded.abs_diff(initial_height) <= 1);
-            if unmoved && !self.automatic.load(Ordering::SeqCst) {
-                let _ = self.set_automatic();
-                return;
-            }
-        }
         let Ok(_guard) = self.persistence.lock() else {
             return;
         };
@@ -202,9 +205,25 @@ impl PanelResizeSession {
         Ok(())
     }
 
-    fn record(&self, height: u32) {
+    fn record(&self, height: u32) -> bool {
         if !self.active.load(Ordering::SeqCst) {
-            return;
+            return false;
+        }
+        let mut transitioned_to_manual = false;
+        if self.automatic.load(Ordering::SeqCst) {
+            let initial_height = self
+                .gesture_origin
+                .lock()
+                .ok()
+                .and_then(|origin| origin.map(|(_, initial)| initial));
+            if initial_height.is_some_and(|initial| height.abs_diff(initial) <= 1) {
+                return false;
+            }
+            if self.set_manual(height).is_ok() {
+                transitioned_to_manual = true;
+            } else {
+                return false;
+            }
         }
         if let Ok(mut latest) = self.latest_height.lock() {
             *latest = Some(height);
@@ -213,6 +232,7 @@ impl PanelResizeSession {
             generation: self.generation.load(Ordering::SeqCst),
             height,
         });
+        transitioned_to_manual
     }
 
     pub fn mode(&self) -> PanelHeightMode {
@@ -248,6 +268,10 @@ impl PanelResizeSession {
             .clear_panel_height()
             .map_err(|_| "OpenQuota panel state could not be saved.".to_owned())?;
         self.active.store(false, Ordering::SeqCst);
+        self.gesture_id.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut origin) = self.gesture_origin.lock() {
+            *origin = None;
+        }
         *latest = None;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.automatic.store(true, Ordering::SeqCst);
@@ -348,6 +372,18 @@ impl PanelResizeSession {
                 .position_sender
                 .send(PendingPinnedPosition { x, y, notify: None });
         }
+    }
+
+    fn save_pinned_position_now(&self, x: i32, y: i32) {
+        if x <= -16_000 || y <= -16_000 {
+            return;
+        }
+        if let Ok(mut pos) = self.pinned_position.lock() {
+            *pos = Some((x, y));
+        }
+        let _ = self
+            .position_sender
+            .send(PendingPinnedPosition { x, y, notify: None });
     }
 
     pub(crate) fn clear_pinned_position(&self) -> Result<Option<(i32, i32)>, String> {
@@ -632,19 +668,37 @@ pub fn apply_window_mode(
                 });
             }
         } else if floating {
-            let saved_pos = window
-                .app_handle()
-                .try_state::<Arc<PanelResizeSession>>()
-                .and_then(|session| session.pinned_position());
-            if let Some(saved) = saved_pos {
-                apply_saved_pinned_position(window, saved);
-            } else if !was_visible {
-                position_popup(window);
+            if !previous_floating && was_visible {
+                if let Ok(pos) = window.outer_position() {
+                    if let Some(session) =
+                        window.app_handle().try_state::<Arc<PanelResizeSession>>()
+                    {
+                        session.save_pinned_position_now(pos.x, pos.y);
+                    }
+                }
+                let _ = refresh_locked_resize_edge(window);
             } else {
-                ensure_locked_resize_edge(window);
+                let saved_pos = window
+                    .app_handle()
+                    .try_state::<Arc<PanelResizeSession>>()
+                    .and_then(|session| session.pinned_position());
+                if let Some(saved) = saved_pos {
+                    apply_saved_pinned_position(window, saved);
+                } else if !was_visible {
+                    position_popup(window);
+                } else {
+                    ensure_locked_resize_edge(window);
+                }
             }
         } else {
-            position_popup(window);
+            if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
+                let _ = session.clear_pinned_position();
+            }
+            if !was_visible {
+                position_popup(window);
+            } else {
+                let _ = refresh_locked_resize_edge(window);
+            }
         }
         let _ = restore_manual_panel_height(window);
         window
@@ -1028,6 +1082,66 @@ pub fn fit_panel_to_content(window: &WebviewWindow, height: f64) -> Result<bool,
     Ok(true)
 }
 
+#[cfg(target_os = "windows")]
+fn is_primary_mouse_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let vkey = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        i32::from(VK_RBUTTON)
+    } else {
+        i32::from(VK_LBUTTON)
+    };
+    (unsafe { GetAsyncKeyState(vkey) } as u16 & 0x8000) != 0
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_resize_release_watcher(window: WebviewWindow, gesture_id: u64) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        loop {
+            let still_active = window
+                .app_handle()
+                .try_state::<Arc<PanelResizeSession>>()
+                .is_some_and(|session| session.is_gesture_active(gesture_id));
+            if !still_active {
+                return;
+            }
+            if !is_primary_mouse_button_down() {
+                thread::sleep(Duration::from_millis(25));
+                if !is_primary_mouse_button_down() {
+                    let window_for_main = window.clone();
+                    let _ = window.run_on_main_thread(move || {
+                        settle_native_panel_resize_for_gesture(&window_for_main, gesture_id);
+                    });
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+fn settle_native_panel_resize_for_gesture(window: &WebviewWindow, gesture_id: u64) {
+    let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() else {
+        return;
+    };
+    let current = current_logical_height(&window.as_ref().window());
+    if !session.finish_if_gesture(gesture_id, current) {
+        return;
+    }
+    let _ = window.set_resizable(false);
+    clear_panel_size_constraints(window);
+    if let Some(height) = current {
+        let _ = resize_panel_for_context(window, f64::from(height));
+    }
+    let _ = window
+        .app_handle()
+        .emit("panel-height-mode-changed", session.mode());
+}
+
 pub fn prepare_native_panel_resize(window: &WebviewWindow) -> Result<PanelResizeEdge, String> {
     let edge = panel_resize_edge(window)?;
     configure_panel_size_constraints(window)?;
@@ -1037,7 +1151,11 @@ pub fn prepare_native_panel_resize(window: &WebviewWindow) -> Result<PanelResize
     if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
         let height = current_logical_height(&window.as_ref().window())
             .ok_or("OpenQuota content size is unavailable.")?;
-        session.begin(height)?;
+        let gesture_id = session.begin(height);
+        #[cfg(target_os = "windows")]
+        spawn_windows_resize_release_watcher(window.clone(), gesture_id);
+        #[cfg(not(target_os = "windows"))]
+        let _ = gesture_id;
     }
     Ok(edge)
 }
@@ -1045,10 +1163,12 @@ pub fn prepare_native_panel_resize(window: &WebviewWindow) -> Result<PanelResize
 pub fn set_manual_panel_height(window: &WebviewWindow) -> Result<(), String> {
     let height = current_logical_height(&window.as_ref().window())
         .ok_or("OpenQuota content size is unavailable.")?;
-    window
+    let session = window.app_handle().state::<Arc<PanelResizeSession>>();
+    session.set_manual(height)?;
+    let _ = window
         .app_handle()
-        .state::<Arc<PanelResizeSession>>()
-        .set_manual(height)
+        .emit("panel-height-mode-changed", PanelHeightMode::Manual);
+    Ok(())
 }
 
 pub fn finish_native_panel_resize(window: &WebviewWindow) {
@@ -1066,8 +1186,16 @@ pub fn finish_native_panel_resize(window: &WebviewWindow) {
 }
 
 pub fn lock_native_panel_resize_axis(window: &WebviewWindow) -> Result<(), String> {
-    if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
-        session.finish(current_logical_height(&window.as_ref().window()));
+    #[cfg(target_os = "windows")]
+    if window
+        .app_handle()
+        .try_state::<Arc<PanelResizeSession>>()
+        .is_some_and(|session| session.is_active())
+    {
+        // On Windows, `startResizeDragging` posts `WM_NCLBUTTONDOWN` asynchronously and resolves
+        // immediately before the modal resize loop begins. Keep size constraints and `resizable`
+        // intact until `spawn_windows_resize_release_watcher` or `finish_native_panel_resize` runs.
+        return Ok(());
     }
     // Keep the system's invisible left/right resize borders disabled outside the explicit vertical
     // gesture. Re-applying the logical width also repairs any transient WebView viewport change if a
@@ -1262,7 +1390,11 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                 let height = (f64::from(size.height) / scale)
                     .round()
                     .clamp(1.0, f64::from(u32::MAX)) as u32;
-                session.record(height);
+                if session.record(height) {
+                    let _ = window
+                        .app_handle()
+                        .emit("panel-height-mode-changed", PanelHeightMode::Manual);
+                }
             }
         }
         WindowEvent::Moved(position) => {
@@ -1356,10 +1488,12 @@ mod tests {
         let session = PanelResizeSession::new(storage.clone());
 
         assert_eq!(session.mode(), PanelHeightMode::Automatic);
-        session.begin(540).unwrap();
+        session.begin(540);
+        assert_eq!(session.mode(), PanelHeightMode::Automatic);
+        assert!(!session.allows_automatic_fit());
+        assert_eq!(storage.load_panel_height().unwrap(), None);
+        assert!(session.record(612));
         assert_eq!(session.mode(), PanelHeightMode::Manual);
-        assert_eq!(storage.load_panel_height().unwrap(), Some(540));
-        session.record(612);
         session.finish(Some(612));
         assert_eq!(session.mode(), PanelHeightMode::Manual);
         assert_eq!(storage.load_panel_height().unwrap(), Some(612));
@@ -1372,8 +1506,8 @@ mod tests {
         assert_eq!(session.mode(), PanelHeightMode::Automatic);
         assert_eq!(storage.load_panel_height().unwrap(), None);
 
-        session.begin(680).unwrap();
-        session.record(720);
+        session.begin(680);
+        assert!(session.record(720));
         session.set_automatic().unwrap();
         session.finish(Some(720));
         assert_eq!(session.mode(), PanelHeightMode::Automatic);
@@ -1381,17 +1515,30 @@ mod tests {
     }
 
     #[test]
-    fn accidental_grip_click_without_dragging_preserves_automatic_mode() {
+    fn accidental_grip_click_without_dragging_preserves_current_mode() {
         let directory = tempdir().unwrap();
         let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
         let session = PanelResizeSession::new(storage.clone());
 
+        // Single-clicking the grip in Automatic mode stays Automatic without persisting height.
         assert_eq!(session.mode(), PanelHeightMode::Automatic);
-        session.begin(670).unwrap();
-        assert_eq!(session.mode(), PanelHeightMode::Manual);
+        session.begin(670);
+        assert!(!session.record(670));
         session.finish(Some(670));
         assert_eq!(session.mode(), PanelHeightMode::Automatic);
         assert_eq!(storage.load_panel_height().unwrap(), None);
+
+        // Once resized into Manual mode, single-clicking the grip MUST keep Manual mode & height!
+        session.begin(540);
+        assert!(session.record(700));
+        session.finish(Some(700));
+        assert_eq!(session.mode(), PanelHeightMode::Manual);
+        assert_eq!(storage.load_panel_height().unwrap(), Some(700));
+
+        session.begin(700);
+        session.finish(Some(700));
+        assert_eq!(session.mode(), PanelHeightMode::Manual);
+        assert_eq!(storage.load_panel_height().unwrap(), Some(700));
     }
 
     #[test]

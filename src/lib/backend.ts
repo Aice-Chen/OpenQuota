@@ -215,6 +215,10 @@ export function onMainWindowMoved(handler: PayloadHandler<void>) {
   return onEvent('main-window-moved', handler);
 }
 
+export function onPanelHeightModeChanged(handler: PayloadHandler<PanelHeightMode>) {
+  return onEvent('panel-height-mode-changed', handler);
+}
+
 export function onUpdateProgress(handler: PayloadHandler<UpdateProgress>) {
   return onEvent('update-progress', handler);
 }
