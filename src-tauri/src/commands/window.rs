@@ -89,7 +89,7 @@ pub fn quit_app(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn sync_minihub_layout(
+pub async fn sync_minihub_layout(
     app: AppHandle,
     collapsed_width: f64,
     max_expanded_width: f64,
@@ -99,7 +99,21 @@ pub fn sync_minihub_layout(
     if !collapsed_width.is_finite() || !max_expanded_width.is_finite() || !height.is_finite() {
         return Ok(MiniHubAnchorEdge::Left);
     }
-    apply_minihub_layout(&app, collapsed_width, max_expanded_width, height, expanded)
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let app_for_main = app.clone();
+    app.run_on_main_thread(move || {
+        let result = apply_minihub_layout(
+            &app_for_main,
+            collapsed_width,
+            max_expanded_width,
+            height,
+            expanded,
+        );
+        let _ = tx.send(result);
+    })
+    .map_err(|_| "OpenQuota MiniHub layout could not be scheduled.".to_owned())?;
+    rx.await
+        .map_err(|_| "OpenQuota MiniHub layout could not be completed.".to_owned())?
 }
 
 #[tauri::command]

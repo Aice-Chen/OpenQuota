@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/svelte';
+import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { i18n } from './i18n.svelte';
 import { ProviderCatalogIndex } from './metrics';
@@ -382,6 +382,19 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
     expect(drawerText).not.toContain('剩');
     expect(drawerText).toContain('5h');
     expect(drawerText).toContain('Week');
+
+    const codexDial = screen.getByLabelText('Codex');
+    const pod = container.querySelector('.minihub-pod') as HTMLElement;
+    await fireEvent.click(codexDial);
+    await waitFor(() => expect(codexDial.classList.contains('is-open')).toBe(true));
+
+    // Moving mouse away from the pod resets expansion state completely
+    await fireEvent.mouseLeave(pod);
+    expect(codexDial.classList.contains('is-open')).toBe(false);
+
+    // Re-entering pod outer shell does NOT re-open the previously clicked dial
+    await fireEvent.mouseEnter(pod);
+    expect(codexDial.classList.contains('is-open')).toBe(false);
 
     await fireEvent.click(expandButton);
     expect(invokeMock).toHaveBeenCalledWith('toggle_main_window_visibility');

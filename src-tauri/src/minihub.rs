@@ -462,10 +462,14 @@ fn apply_minihub_rect(
     height_px: u32,
     show: bool,
 ) -> Result<(), String> {
+    use windows::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
     };
 
+    let w_i32 = i32::try_from(width_px).unwrap_or(i32::MAX);
+    let h_i32 = i32::try_from(height_px).unwrap_or(i32::MAX);
+    let _ = window.set_size(tauri::PhysicalSize::new(width_px, height_px));
     let hwnd = window
         .hwnd()
         .map_err(|_| "OpenQuota MiniHub native window is unavailable.")?
@@ -474,20 +478,19 @@ fn apply_minihub_rect(
     if show {
         flags |= SWP_SHOWWINDOW;
     }
-    let ok = unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            i32::try_from(width_px).unwrap_or(i32::MAX),
-            i32::try_from(height_px).unwrap_or(i32::MAX),
-            flags,
-        )
-    };
+    let ok = unsafe { SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_i32, h_i32, flags) };
     if ok == 0 {
         return Err("OpenQuota MiniHub window could not be positioned.".to_owned());
     }
+    let _ = window.with_webview(move |webview| unsafe {
+        let bounds = RECT {
+            left: 0,
+            top: 0,
+            right: w_i32,
+            bottom: h_i32,
+        };
+        let _ = webview.controller().SetBounds(bounds);
+    });
     Ok(())
 }
 
