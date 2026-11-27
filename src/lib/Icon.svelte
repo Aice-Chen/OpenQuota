@@ -17,6 +17,8 @@
     | 'grip-dots'
     | 'grip-lines'
     | 'lock'
+    | 'minihub'
+    | 'expand-panel'
     | 'pin'
     | 'pin-filled'
     | 'external-link'
@@ -99,6 +101,14 @@
     /><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2" />
   {:else if name === 'lock'}
     <rect x="5" y="10" width="14" height="10" rx="2" /><path d="M8 10V7a4 4 0 0 1 8 0v3" />
+  {:else if name === 'minihub'}
+    <rect x="2.5" y="6.5" width="19" height="11" rx="5.5" /><circle
+      cx="8.5"
+      cy="12"
+      r="2.2"
+    /><circle cx="15.5" cy="12" r="2.2" />
+  {:else if name === 'expand-panel'}
+    <path d="M15 4h5v5M9 20H4v-5M20 4l-6.2 6.2M4 20l6.2-6.2" />
   {:else if name === 'pin'}
     <path d="M9 3h6v4.2c0 1.7.7 3.1 2 4.3V13H7v-1.5c1.3-1.2 2-2.6 2-4.3V3Z" /><path d="M12 13v8" />
   {:else if name === 'pin-filled'}

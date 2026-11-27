@@ -2,11 +2,12 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     desktop_integration::DesktopIntegration,
+    minihub::{sync_minihub_layout as apply_minihub_layout, MiniHubAnchorEdge},
     window::{
         finish_native_panel_resize, fit_panel_to_content as fit_native_panel_to_content,
         hide_main_window, lock_native_panel_resize_axis, panel_resize_edge,
-        prepare_native_panel_resize, set_manual_panel_height, PanelHeightMode, PanelResizeEdge,
-        PanelResizeSession, MAIN_WINDOW,
+        prepare_native_panel_resize, set_manual_panel_height, toggle_main_window, PanelHeightMode,
+        PanelResizeEdge, PanelResizeSession, MAIN_WINDOW,
     },
 };
 
@@ -85,4 +86,23 @@ pub fn quit_app(app: AppHandle) {
         finish_native_panel_resize(&window);
     }
     app.exit(0);
+}
+
+#[tauri::command]
+pub fn sync_minihub_layout(
+    app: AppHandle,
+    collapsed_width: f64,
+    max_expanded_width: f64,
+    height: f64,
+    expanded: bool,
+) -> Result<MiniHubAnchorEdge, String> {
+    if !collapsed_width.is_finite() || !max_expanded_width.is_finite() || !height.is_finite() {
+        return Ok(MiniHubAnchorEdge::Left);
+    }
+    apply_minihub_layout(&app, collapsed_width, max_expanded_width, height, expanded)
+}
+
+#[tauri::command]
+pub fn toggle_main_window_visibility(app: AppHandle) {
+    toggle_main_window(&app);
 }

@@ -223,6 +223,7 @@ export interface AppSettings {
   density: 'default' | 'compact';
   reduceAnimations: boolean;
   windowMode: 'popup' | 'floating';
+  miniHubEnabled?: boolean;
   panelWidth: number;
   menuBarStyle: 'text' | 'bars';
   usageDisplay: 'used' | 'left';

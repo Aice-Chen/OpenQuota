@@ -1380,6 +1380,9 @@ fn schedule_outside_click_dismiss(window: Window) {
 
 pub fn handle_window_event(window: &Window, event: &WindowEvent) {
     if window.label() != MAIN_WINDOW {
+        if window.label() == crate::minihub::MINIHUB_WINDOW {
+            crate::minihub::handle_minihub_window_event(window, event);
+        }
         return;
     }
 

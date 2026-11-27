@@ -6,6 +6,7 @@ mod i18n;
 mod logging;
 #[cfg(any(target_os = "macos", test))]
 mod menu_bar;
+mod minihub;
 mod models;
 mod notifications;
 mod pacing;
@@ -409,6 +410,7 @@ pub fn run() {
             provider_environment::initialize(storage.load_provider_environment()?);
             provider_environment::refresh_for_next_launch(storage.clone());
             app.manage(Arc::new(PanelResizeSession::new(storage.clone())));
+            app.manage(Arc::new(minihub::MiniHubSession::new(storage.clone())));
             app_debug!("cache", "application database opened");
             let pricing = Arc::new(PricingStore::new(app_data_dir.join("pricing"))?);
             let mut providers = claude::runtimes(storage.clone(), pricing.clone(), &app_data_dir)?;
@@ -522,6 +524,9 @@ pub fn run() {
                     }
                 }
             }
+            if settings.get().mini_hub_enabled {
+                minihub::sync_minihub_enabled(app.handle(), true, settings.get().theme);
+            }
 
             #[cfg(target_os = "linux")]
             if tray_installed {
@@ -580,6 +585,8 @@ pub fn run() {
             commands::window::set_panel_height_manual,
             commands::window::begin_panel_resize,
             commands::window::lock_panel_resize_axis,
+            commands::window::sync_minihub_layout,
+            commands::window::toggle_main_window_visibility,
             commands::window::quit_app,
             updates::check_for_updates,
             updates::install_update,

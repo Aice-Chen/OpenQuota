@@ -109,6 +109,7 @@
       settingsState.trayAvailable &&
       settingsState.settings.windowMode === 'floating',
   );
+  const miniHubEnabled = $derived(Boolean(settingsState?.settings.miniHubEnabled));
   const providerDisplayName = (id: string) =>
     catalog.displayName(id, settingsState?.settings.providerNames);
   const updates = new UpdateController();
@@ -267,6 +268,15 @@
     saveSettings({
       ...current.settings,
       windowMode: floatingWindow ? 'popup' : 'floating',
+    });
+  }
+
+  function toggleMiniHub() {
+    const current = settingsState;
+    if (!current) return;
+    saveSettings({
+      ...current.settings,
+      miniHubEnabled: !miniHubEnabled,
     });
   }
 
@@ -1166,6 +1176,17 @@
               </button>
             {/if}
             {#if settingsState.trayAvailable}
+              <button
+                class="window-mode-toggle"
+                class:window-mode-toggle--active={miniHubEnabled}
+                type="button"
+                aria-label={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
+                aria-pressed={miniHubEnabled}
+                data-tooltip={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
+                onclick={toggleMiniHub}
+              >
+                <Icon name="minihub" size={14} strokeWidth={1.9} />
+              </button>
               <button
                 class="window-mode-toggle"
                 class:window-mode-toggle--active={floatingWindow}

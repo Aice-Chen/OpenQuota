@@ -166,6 +166,11 @@ async fn save_app_settings_inner(
             }
         }
     }
+    if previous.mini_hub_enabled != updated.mini_hub_enabled
+        || (updated.mini_hub_enabled && previous.theme != updated.theme)
+    {
+        crate::minihub::sync_minihub_enabled(&app, updated.mini_hub_enabled, updated.theme);
+    }
     if previous.panel_width != updated.panel_width {
         if let Some(window) = app.get_webview_window(crate::window::MAIN_WINDOW) {
             if crate::window::apply_panel_width(&window, updated.panel_width).is_err() {
@@ -263,8 +268,13 @@ pub async fn reset_all_settings(
 ) -> Result<SettingsViewState, String> {
     crate::app_info!("config", "reset all settings requested");
     let panel = app.state::<Arc<PanelResizeSession>>().inner().clone();
+    let minihub = app
+        .state::<Arc<crate::minihub::MiniHubSession>>()
+        .inner()
+        .clone();
     let panel_reset = panel.begin_automatic_reset()?;
     let pinned_reset = panel.clear_pinned_position()?;
+    let minihub_reset = minihub.clear_position()?;
     let defaults = settings.reset_defaults();
 
     let result = save_app_settings_inner(
@@ -282,6 +292,7 @@ pub async fn reset_all_settings(
         Ok(result) => result,
         Err(error) => {
             panel.restore_pinned_position(pinned_reset);
+            minihub.restore_position(minihub_reset);
             if let Err(rollback_error) = panel.rollback_automatic_reset(panel_reset) {
                 crate::app_error!(
                     "config",

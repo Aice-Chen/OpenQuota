@@ -359,6 +359,7 @@ export const settingsState: SettingsViewState = {
     density: 'default',
     reduceAnimations: false,
     windowMode: 'popup',
+    miniHubEnabled: false,
     panelWidth: 320,
     menuBarStyle: 'text',
     usageDisplay: 'left',

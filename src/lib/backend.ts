@@ -18,6 +18,7 @@ type StopListening = () => void;
 type PayloadHandler<T> = (payload: T) => void;
 export type PanelResizeEdge = 'top' | 'bottom';
 export type PanelHeightMode = 'automatic' | 'manual';
+export type MiniHubAnchorEdge = 'left' | 'right';
 
 function onEvent<T>(name: string, handler: PayloadHandler<T>): Promise<StopListening> {
   return listen<T>(name, (event) => handler(event.payload));
@@ -175,6 +176,24 @@ export function lockPanelResizeAxis() {
   return invoke<void>('lock_panel_resize_axis');
 }
 
+export function syncMiniHubLayout(
+  collapsedWidth: number,
+  maxExpandedWidth: number,
+  height: number,
+  expanded: boolean,
+) {
+  return invoke<MiniHubAnchorEdge>('sync_minihub_layout', {
+    collapsedWidth,
+    maxExpandedWidth,
+    height,
+    expanded,
+  });
+}
+
+export function toggleMainWindowVisibility() {
+  return invoke<void>('toggle_main_window_visibility');
+}
+
 export function quitApplication() {
   return invoke<void>('quit_app');
 }
@@ -217,6 +236,10 @@ export function onMainWindowMoved(handler: PayloadHandler<void>) {
 
 export function onPanelHeightModeChanged(handler: PayloadHandler<PanelHeightMode>) {
   return onEvent('panel-height-mode-changed', handler);
+}
+
+export function onMiniHubAnchorChanged(handler: PayloadHandler<MiniHubAnchorEdge>) {
+  return onEvent('minihub-anchor-changed', handler);
 }
 
 export function onUpdateProgress(handler: PayloadHandler<UpdateProgress>) {
