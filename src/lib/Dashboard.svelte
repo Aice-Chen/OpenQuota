@@ -817,13 +817,15 @@
         {#if expandable}
           <div
             class="demand-section-anchor"
-            class:demand-section-anchor--expanded={provider.expanded}
             data-reorder-group={`dashboard-metrics:${provider.id}`}
             data-reorder-id="section:onDemand"
             aria-hidden="true"
           ></div>
           {#if provider.expanded}
             <div class="demand-metrics" transition:slide={springMotion(reducedMotion)}>
+              <div class="demand-section-divider-wrap" aria-hidden="true">
+                <div class="demand-section-divider"></div>
+              </div>
               {#each demandMetrics as metric (metric.id)}
                 {@const metricLabel = translateMetricLabel(
                   metricDefinition(metric.id)?.label ?? metric.id,
@@ -1268,14 +1270,17 @@
       margin: 0;
     }
 
-    .demand-section-anchor--expanded {
-      height: 1px;
-      margin: 4px 9px;
-      background: var(--separator);
+    .demand-section-divider-wrap {
+      padding: 4px 9px;
     }
 
-    :root[data-density='compact'] .demand-section-anchor--expanded {
-      margin: 3px 8px;
+    :root[data-density='compact'] .demand-section-divider-wrap {
+      padding: 3px 8px;
+    }
+
+    .demand-section-divider {
+      height: 1px;
+      background: var(--separator);
     }
 
     .header-expand-toggle {

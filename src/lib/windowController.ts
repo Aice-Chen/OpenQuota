@@ -28,6 +28,7 @@ export function createWindowController(options: WindowControllerOptions) {
   let contentMorphTimer: ReturnType<typeof setTimeout> | undefined;
   let resizeInFlight = false;
   let pendingResizeHeight: number | null = null;
+  let cachedWorkAreaHeight: number | null = null;
   let dashboardBodyHeight: number | null = null;
   let forceNextFit = false;
 
@@ -42,6 +43,27 @@ export function createWindowController(options: WindowControllerOptions) {
     window.cancelAnimationFrame(resizeFrame);
     pendingResizeHeight = null;
     resizeGeneration += 1;
+  }
+
+  function refreshMonitor() {
+    if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return;
+    void currentMonitor()
+      .then((monitor) => {
+        if (monitor) {
+          cachedWorkAreaHeight = monitor.workArea.size.height / monitor.scaleFactor;
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  async function resolveWorkAreaHeight() {
+    if (cachedWorkAreaHeight !== null) return cachedWorkAreaHeight;
+    const monitor = await currentMonitor().catch(() => null);
+    if (monitor) {
+      cachedWorkAreaHeight = monitor.workArea.size.height / monitor.scaleFactor;
+      return cachedWorkAreaHeight;
+    }
+    return window.screen.availHeight;
   }
 
   function invalidateDashboardHeight() {
@@ -66,7 +88,6 @@ export function createWindowController(options: WindowControllerOptions) {
     const duration = springMotion(false).duration;
     contentMorphTimer = window.setTimeout(() => {
       contentMorphActive = false;
-      forceNextFit = true;
       scheduleFit();
     }, duration + 34);
   }
@@ -117,10 +138,7 @@ export function createWindowController(options: WindowControllerOptions) {
       (footer?.offsetHeight ?? 0) +
       (dragger?.offsetHeight ?? 0) +
       chromeHeight;
-    const monitor = await currentMonitor().catch(() => null);
-    const workAreaHeight = monitor
-      ? monitor.workArea.size.height / monitor.scaleFactor
-      : window.screen.availHeight;
+    const workAreaHeight = await resolveWorkAreaHeight();
     const contentTarget = panelTargetHeight(idealHeight, workAreaHeight);
     if (screen === 'dashboard') dashboardBodyHeight = contentTarget - chromeHeight;
 
@@ -186,12 +204,14 @@ export function createWindowController(options: WindowControllerOptions) {
   return {
     beginContentMorph,
     invalidateDashboardHeight,
+    refreshMonitor,
     requestImmediateFit,
     scheduleFit,
     dispose() {
       window.clearTimeout(contentMorphTimer);
       contentMorphActive = false;
       forceNextFit = false;
+      cachedWorkAreaHeight = null;
       window.cancelAnimationFrame(measureFrame);
       cancelPendingResize();
     },

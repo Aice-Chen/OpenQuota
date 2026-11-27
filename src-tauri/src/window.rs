@@ -729,7 +729,7 @@ fn resize_popup_anchored_with_width(
     height: u32,
 ) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_NOZORDER,
     };
 
     let outer_position = window
@@ -782,6 +782,13 @@ fn resize_popup_anchored_with_width(
         },
         target_outer_height,
     );
+    if outer_position.x == anchored_x
+        && outer_position.y == anchored.top
+        && outer_size.width == target_outer_width
+        && outer_size.height == anchored.height
+    {
+        return Ok(());
+    }
     if (i64::from(inner_size.width) - (target_inner_width as i64)).abs() > 1 {
         let _ = window.set_size(LogicalSize::new(width, f64::from(height)));
     }
@@ -796,7 +803,7 @@ fn resize_popup_anchored_with_width(
             anchored.top,
             i32::try_from(target_outer_width).unwrap_or(i32::MAX),
             i32::try_from(anchored.height).unwrap_or(i32::MAX),
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOCOPYBITS,
         )
     };
     if result == 0 {

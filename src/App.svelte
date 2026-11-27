@@ -221,10 +221,23 @@
     const current = settingsState?.settings;
     const windowModeChanged = current?.windowMode !== next.windowMode;
     const panelWidthChanged = current?.panelWidth !== next.panelWidth;
+    const providerStructureChanged =
+      current?.providers.length !== next.providers.length ||
+      Boolean(
+        current?.providers.some((provider, index) => {
+          const candidate = next.providers[index];
+          return (
+            !candidate ||
+            provider.id !== candidate.id ||
+            provider.enabled !== candidate.enabled ||
+            provider.metrics !== candidate.metrics
+          );
+        }),
+      );
     const dashboardLayoutChanged =
       current?.showTotalSpend !== next.showTotalSpend ||
       current?.density !== next.density ||
-      current?.providers !== next.providers;
+      providerStructureChanged;
     if (dashboardLayoutChanged) {
       windowController.invalidateDashboardHeight();
       if (screen === 'dashboard') beginContentMorph();
@@ -741,10 +754,12 @@
     motionQuery.addEventListener('change', updateMotionPreference);
     const refreshWindowState = () => {
       void settingsController.refreshIfIdle();
+      windowController.refreshMonitor();
       updatePanelResizeEdge();
       updatePanelHeightMode();
       requestImmediateWindowFit();
     };
+    windowController.refreshMonitor();
     updatePanelResizeEdge();
     updatePanelHeightMode();
     window.addEventListener('focus', refreshWindowState);
