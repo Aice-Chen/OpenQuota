@@ -264,6 +264,7 @@ pub async fn reset_all_settings(
     crate::app_info!("config", "reset all settings requested");
     let panel = app.state::<Arc<PanelResizeSession>>().inner().clone();
     let panel_reset = panel.begin_automatic_reset()?;
+    let pinned_reset = panel.clear_pinned_position()?;
     let defaults = settings.reset_defaults();
 
     let result = save_app_settings_inner(
@@ -280,6 +281,7 @@ pub async fn reset_all_settings(
     let (state, newly_enabled, credential_detection_plan) = match result {
         Ok(result) => result,
         Err(error) => {
+            panel.restore_pinned_position(pinned_reset);
             if let Err(rollback_error) = panel.rollback_automatic_reset(panel_reset) {
                 crate::app_error!(
                     "config",

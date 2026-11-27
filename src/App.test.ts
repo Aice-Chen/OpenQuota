@@ -133,11 +133,11 @@ describe('OpenQuota dashboard', () => {
     expect(container.querySelector('.floating-chrome')).not.toBeInTheDocument();
   });
 
-  it('toggles floating window mode from the footer pin when a tray is available', async () => {
+  it('toggles pinned on top mode from the footer pin when a tray is available', async () => {
     render(App);
     await screen.findByText('Plus');
 
-    const pin = screen.getByRole('button', { name: 'Keep Window Open' });
+    const pin = screen.getByRole('button', { name: 'Pin on Top' });
     expect(pin).toHaveAttribute('aria-pressed', 'false');
     await fireEvent.click(pin);
 
@@ -149,12 +149,12 @@ describe('OpenQuota dashboard', () => {
         }),
       ),
     );
-    expect(screen.getByRole('button', { name: 'Return to Tray Popup' })).toHaveAttribute(
+    expect(screen.getByRole('button', { name: 'Unpin from Top' })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
 
-    await fireEvent.click(screen.getByRole('button', { name: 'Return to Tray Popup' }));
+    await fireEvent.click(screen.getByRole('button', { name: 'Unpin from Top' }));
     await waitFor(() =>
       expect(mocks.invoke).toHaveBeenCalledWith(
         'save_app_settings',
@@ -165,7 +165,7 @@ describe('OpenQuota dashboard', () => {
     );
   });
 
-  it('provides a native drag surface and hide control in floating window mode', async () => {
+  it('pins in place without adding extra top chrome and supports dragging from the footer or card background', async () => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', {
       configurable: true,
       value: {},
@@ -182,29 +182,34 @@ describe('OpenQuota dashboard', () => {
           ...settingsState,
           settings: { ...settingsState.settings, windowMode: 'floating' as const },
         });
-      if (command === 'get_panel_resize_edge') return new Promise(() => undefined);
+      if (command === 'get_panel_resize_edge') return Promise.resolve('top');
       return defaultInvoke(command, args);
     });
 
     try {
       const { container } = render(App);
       await screen.findByText('Plus');
-      const dragSurface = container.querySelector<HTMLElement>('.floating-chrome__drag');
-      expect(dragSurface).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Hide OpenQuota' })).toBeInTheDocument();
+      expect(container.querySelector('.floating-chrome')).not.toBeInTheDocument();
       expect(screen.getByRole('separator', { name: 'Resize panel height' })).toHaveClass(
-        'panel-resize-dragger--bottom',
+        'panel-resize-dragger--top',
       );
 
-      await fireEvent.pointerDown(dragSurface!, { button: 0 });
-      expect(mocks.startDragging).toHaveBeenCalledOnce();
+      const footer = container.querySelector<HTMLElement>('.footer')!;
+      await fireEvent.pointerDown(footer, { button: 0 });
+      expect(mocks.startDragging).toHaveBeenCalledTimes(1);
+
+      const content = container.querySelector<HTMLElement>('.content')!;
+      await fireEvent.pointerDown(content, { button: 0, clientX: 40, clientY: 40 });
+      expect(mocks.startDragging).toHaveBeenCalledTimes(1);
+      await fireEvent.pointerMove(window, { buttons: 1, clientX: 48, clientY: 46 });
+      expect(mocks.startDragging).toHaveBeenCalledTimes(2);
     } finally {
       delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
       Object.defineProperty(navigator, 'userAgent', { configurable: true, value: userAgent });
     }
   });
 
-  it('refreshes the resize edge after switching from floating window to tray popup', async () => {
+  it('refreshes the resize edge after switching from pinned top-edge placement back to bottom tray popup', async () => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', {
       configurable: true,
       value: {},
@@ -237,8 +242,10 @@ describe('OpenQuota dashboard', () => {
     try {
       render(App);
       await screen.findByText('Plus');
-      expect(screen.getByRole('separator', { name: 'Resize panel height' })).toHaveClass(
-        'panel-resize-dragger--bottom',
+      await waitFor(() =>
+        expect(screen.getByRole('separator', { name: 'Resize panel height' })).toHaveClass(
+          'panel-resize-dragger--bottom',
+        ),
       );
       await fireEvent.click(screen.getByLabelText('Open options'));
       await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
@@ -842,8 +849,8 @@ describe('OpenQuota dashboard', () => {
     render(App);
     await screen.findByText('Plus');
     expect(screen.getByRole('button', { name: 'Close OpenQuota' })).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Keep Window Open' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Return to Tray Popup' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Pin on Top' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Unpin from Top' })).not.toBeInTheDocument();
     await fireEvent.click(screen.getByLabelText('Open options'));
     await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(screen.getByText('GNOME · Wayland · standalone window')).toBeInTheDocument();
@@ -1654,7 +1661,7 @@ describe('OpenQuota dashboard', () => {
       await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
       const windowMode = screen.getByRole('combobox', { name: 'Window Mode' });
       await fireEvent.click(windowMode);
-      await fireEvent.click(screen.getByRole('option', { name: 'Floating Window' }));
+      await fireEvent.click(screen.getByRole('option', { name: 'Pinned on Top' }));
       await waitFor(() =>
         expect(mocks.invoke).toHaveBeenCalledWith(
           'save_app_settings',

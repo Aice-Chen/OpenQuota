@@ -211,6 +211,10 @@ export function onMainWindowHidden(handler: PayloadHandler<void>) {
   return onEvent('main-window-hidden', handler);
 }
 
+export function onMainWindowMoved(handler: PayloadHandler<void>) {
+  return onEvent('main-window-moved', handler);
+}
+
 export function onUpdateProgress(handler: PayloadHandler<UpdateProgress>) {
   return onEvent('update-progress', handler);
 }

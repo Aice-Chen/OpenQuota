@@ -12,6 +12,7 @@
     onCatalogState,
     onOpenScreen,
     onMainWindowHidden,
+    onMainWindowMoved,
     onSettingsState,
     onUpdateProgress,
     onUsageState,
@@ -101,11 +102,17 @@
     !!settingsState &&
       (!settingsState.trayAvailable || settingsState.settings.windowMode === 'floating'),
   );
+  const standaloneWindow = $derived(!!settingsState && !settingsState.trayAvailable);
+  const pinnedWindow = $derived(
+    !!settingsState &&
+      settingsState.trayAvailable &&
+      settingsState.settings.windowMode === 'floating',
+  );
   const providerDisplayName = (id: string) =>
     catalog.displayName(id, settingsState?.settings.providerNames);
   const updates = new UpdateController();
   let resizeEdge = $state<PanelResizeEdge>(platform === 'windows' ? 'top' : 'bottom');
-  const renderedResizeEdge = $derived(floatingWindow ? 'bottom' : resizeEdge);
+  const renderedResizeEdge = $derived(standaloneWindow ? 'bottom' : resizeEdge);
   let panelHeightMode = $state<PanelHeightMode>('automatic');
   let panelHeightModeRequest = 0;
   let panelHeightModeMutation: Promise<void> = Promise.resolve();
@@ -243,10 +250,11 @@
       if (screen === 'dashboard') beginContentMorph();
       else requestImmediateWindowFit();
     }
-    if (windowModeChanged || panelWidthChanged) beginContentMorph();
+    const standaloneChanged = !settingsState?.trayAvailable && windowModeChanged;
+    if (standaloneChanged || panelWidthChanged) beginContentMorph();
     const save = settingsController.save(next);
     if (windowModeChanged) void save.finally(updatePanelResizeEdge);
-    if (panelWidthChanged || dashboardLayoutChanged) {
+    if (panelWidthChanged || dashboardLayoutChanged || standaloneChanged) {
       void save.finally(requestImmediateWindowFit);
     }
   }
@@ -618,12 +626,68 @@
     optionsMenuElement.open = false;
     if (restoreFocus) optionsMenuElement.querySelector<HTMLElement>('summary')?.focus();
   }
+  let pendingPinnedDragCleanup: (() => void) | null = null;
+  function clearPendingPinnedDrag() {
+    pendingPinnedDragCleanup?.();
+    pendingPinnedDragCleanup = null;
+  }
+  function isInteractiveWindowDragTarget(target: Element) {
+    return (
+      target.closest(
+        'button, a, input, select, textarea, summary, label, [role="button"], [role="tab"], [role="combobox"], [role="option"], [role="menuitem"], [role="separator"], [data-reorder-handle], [data-reorder-touch-handle], .provider-header--expandable, .options-menu[open], .about-card, .sheet-card',
+      ) !== null
+    );
+  }
+  function startNativeWindowDrag(event?: Event) {
+    if (!('__TAURI_INTERNALS__' in window)) return;
+    event?.preventDefault();
+    void getCurrentWindow()
+      .startDragging()
+      .then(() => {
+        windowController.refreshMonitor();
+        updatePanelResizeEdge();
+      })
+      .catch(() => (settingsError = t('error.windowMoveFailed')));
+  }
   function handleWindowPointerDown(event: PointerEvent) {
+    clearPendingPinnedDrag();
     if (
       event.target instanceof Element &&
       event.target.closest('.floating-chrome__drag') !== null
     ) {
       handleFloatingWindowPointerDown(event);
+    } else if (
+      pinnedWindow &&
+      event.button === 0 &&
+      event.target instanceof Element &&
+      !reordering &&
+      !isInteractiveWindowDragTarget(event.target)
+    ) {
+      if (event.target.closest('.footer, .screen-header') !== null) {
+        startNativeWindowDrag(event);
+      } else if (event.target.closest('.popover') !== null) {
+        const startX = event.clientX;
+        const startY = event.clientY;
+        const onMove = (moveEvent: PointerEvent) => {
+          if ((moveEvent.buttons & 1) === 0) {
+            clearPendingPinnedDrag();
+            return;
+          }
+          if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) >= 4) {
+            clearPendingPinnedDrag();
+            startNativeWindowDrag(moveEvent);
+          }
+        };
+        const onEnd = () => clearPendingPinnedDrag();
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onEnd, { once: true });
+        window.addEventListener('pointercancel', onEnd, { once: true });
+        pendingPinnedDragCleanup = () => {
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onEnd);
+          window.removeEventListener('pointercancel', onEnd);
+        };
+      }
     }
     if (
       optionsMenuElement?.open &&
@@ -694,11 +758,8 @@
     });
   }
   function handleFloatingWindowPointerDown(event: PointerEvent) {
-    if (event.button !== 0 || !('__TAURI_INTERNALS__' in window)) return;
-    event.preventDefault();
-    void getCurrentWindow()
-      .startDragging()
-      .catch(() => (settingsError = t('error.windowMoveFailed')));
+    if (event.button !== 0) return;
+    startNativeWindowDrag(event);
   }
   async function changePanelHeightMode(mode: PanelHeightMode) {
     if (!('__TAURI_INTERNALS__' in window)) return;
@@ -849,6 +910,12 @@
       }),
     );
     listeners.add(
+      onMainWindowMoved(() => {
+        windowController.refreshMonitor();
+        updatePanelResizeEdge();
+      }),
+    );
+    listeners.add(
       onUpdateProgress((progress) => {
         updates.setProgress(progress);
       }),
@@ -863,6 +930,7 @@
       })
       .catch(() => (settingsError = t('error.backendUnavailable')));
     return () => {
+      clearPendingPinnedDrag();
       document.removeEventListener('keydown', handleKeydown);
       window.clearInterval(clock);
       windowController.dispose();
@@ -881,8 +949,9 @@
 
 <main
   class="popover"
-  class:popover--floating={floatingWindow}
-  class:popover--macos={floatingWindow && platform === 'macos'}
+  class:popover--floating={standaloneWindow}
+  class:popover--pinned={pinnedWindow}
+  class:popover--macos={standaloneWindow && platform === 'macos'}
   aria-label={t('app.dashboardLabel')}
   oncontextmenu={(event) => event.preventDefault()}
 >
@@ -898,7 +967,7 @@
       onpointerdown={handlePanelResizePointerDown}
     ></div>
   {/if}
-  {#if floatingWindow}
+  {#if standaloneWindow}
     <header class="floating-chrome" aria-label={t('app.windowControls')}>
       <div class="floating-chrome__drag">
         <OpenQuotaMark size={14} />
@@ -1608,6 +1677,22 @@
 
     .window-mode-toggle--active {
       color: var(--meter-fill);
+      background: color-mix(in srgb, var(--meter-fill) 14%, transparent);
+    }
+
+    .window-mode-toggle--active:hover {
+      color: var(--meter-fill);
+      background: color-mix(in srgb, var(--meter-fill) 20%, transparent);
+    }
+
+    .popover--pinned .footer,
+    .popover--pinned .screen-header {
+      cursor: grab;
+    }
+
+    .popover--pinned .footer:active,
+    .popover--pinned .screen-header:active {
+      cursor: grabbing;
     }
 
     .window-mode-toggle:active {

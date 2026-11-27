@@ -75,6 +75,11 @@ impl Storage {
                id INTEGER PRIMARY KEY CHECK (id = 1),
                height INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS pinned_window_position (
+               id INTEGER PRIMARY KEY CHECK (id = 1),
+               x INTEGER NOT NULL,
+               y INTEGER NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS provider_environment (
                id INTEGER PRIMARY KEY CHECK (id = 1),
                payload TEXT NOT NULL
@@ -483,6 +488,33 @@ impl Storage {
     pub fn clear_panel_height(&self) -> Result<(), StorageError> {
         self.connection()?
             .execute("DELETE FROM panel_state WHERE id = 1", [])?;
+        Ok(())
+    }
+
+    pub fn load_pinned_position(&self) -> Result<Option<(i32, i32)>, StorageError> {
+        let connection = self.connection()?;
+        let pos = connection
+            .query_row(
+                "SELECT x, y FROM pinned_window_position WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(pos.and_then(|(x, y)| Some((i32::try_from(x).ok()?, i32::try_from(y).ok()?))))
+    }
+
+    pub fn save_pinned_position(&self, x: i32, y: i32) -> Result<(), StorageError> {
+        self.connection()?.execute(
+            "INSERT INTO pinned_window_position(id, x, y) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET x = excluded.x, y = excluded.y",
+            [i64::from(x), i64::from(y)],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_pinned_position(&self) -> Result<(), StorageError> {
+        self.connection()?
+            .execute("DELETE FROM pinned_window_position WHERE id = 1", [])?;
         Ok(())
     }
 

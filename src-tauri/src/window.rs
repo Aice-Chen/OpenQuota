@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Sender},
         Arc, Mutex,
     },
@@ -10,8 +10,8 @@ use std::{
 
 use serde::Serialize;
 use tauri::{
-    webview::Color, AppHandle, Emitter, LogicalSize, Manager, Theme, WebviewWindow, Window,
-    WindowEvent,
+    webview::Color, AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, Theme,
+    WebviewWindow, Window, WindowEvent,
 };
 use tauri_plugin_positioner::{Position, WindowExt};
 
@@ -37,13 +37,22 @@ struct PendingPanelHeight {
     height: u32,
 }
 
+struct PendingPinnedPosition {
+    x: i32,
+    y: i32,
+    notify: Option<Box<dyn FnOnce() + Send>>,
+}
+
 pub struct PanelResizeSession {
     active: AtomicBool,
     automatic: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     gesture_origin: Mutex<Option<(bool, u32)>>,
     latest_height: Mutex<Option<u32>>,
+    pinned_position: Arc<Mutex<Option<(i32, i32)>>>,
+    suppress_move_count: AtomicUsize,
     height_sender: Sender<PendingPanelHeight>,
+    position_sender: Sender<PendingPinnedPosition>,
     persistence: Arc<Mutex<()>>,
     storage: Arc<Storage>,
 }
@@ -80,13 +89,41 @@ impl PanelResizeSession {
                 }
             }
         });
+        let pinned_position = Arc::new(Mutex::new(storage.load_pinned_position().ok().flatten()));
+        let (position_sender, position_receiver) = mpsc::channel::<PendingPinnedPosition>();
+        let pos_persistence = persistence.clone();
+        let pos_storage = storage.clone();
+        let pos_state = pinned_position.clone();
+        thread::spawn(move || {
+            while let Ok(mut pending) = position_receiver.recv() {
+                while let Ok(next) = position_receiver.recv_timeout(PANEL_RESIZE_SAVE_DELAY) {
+                    let notify = next.notify.or(pending.notify);
+                    pending = PendingPinnedPosition { notify, ..next };
+                }
+                if let Ok(_guard) = pos_persistence.lock() {
+                    if pos_state
+                        .lock()
+                        .ok()
+                        .is_some_and(|current| current.is_some())
+                    {
+                        let _ = pos_storage.save_pinned_position(pending.x, pending.y);
+                    }
+                }
+                if let Some(notify) = pending.notify {
+                    notify();
+                }
+            }
+        });
         Self {
             active: AtomicBool::new(false),
             automatic,
             generation,
             gesture_origin: Mutex::new(None),
             latest_height: Mutex::new(None),
+            pinned_position,
+            suppress_move_count: AtomicUsize::new(0),
             height_sender,
+            position_sender,
             persistence,
             storage,
         }
@@ -246,6 +283,80 @@ impl PanelResizeSession {
     fn saved_height(&self) -> Option<u32> {
         self.storage.load_panel_height().ok().flatten()
     }
+
+    pub fn pinned_position(&self) -> Option<(i32, i32)> {
+        self.pinned_position.lock().ok().and_then(|pos| *pos)
+    }
+
+    fn with_suppressed_move<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.suppress_move_count.fetch_add(1, Ordering::SeqCst);
+        let result = f();
+        self.suppress_move_count.fetch_sub(1, Ordering::SeqCst);
+        result
+    }
+
+    pub fn record_user_move(&self, x: i32, y: i32, notify: Option<Box<dyn FnOnce() + Send>>) {
+        if self.suppress_move_count.load(Ordering::SeqCst) > 0 || x <= -16_000 || y <= -16_000 {
+            return;
+        }
+        if let Ok(mut pos) = self.pinned_position.lock() {
+            *pos = Some((x, y));
+        }
+        let _ = self
+            .position_sender
+            .send(PendingPinnedPosition { x, y, notify });
+    }
+
+    fn update_pinned_position_if_set(&self, x: i32, y: i32) {
+        if x <= -16_000 || y <= -16_000 {
+            return;
+        }
+        let mut updated = false;
+        if let Ok(mut pos) = self.pinned_position.lock() {
+            if pos.is_some() && *pos != Some((x, y)) {
+                *pos = Some((x, y));
+                updated = true;
+            }
+        }
+        if updated {
+            let _ = self
+                .position_sender
+                .send(PendingPinnedPosition { x, y, notify: None });
+        }
+    }
+
+    pub(crate) fn clear_pinned_position(&self) -> Result<Option<(i32, i32)>, String> {
+        let _guard = self
+            .persistence
+            .lock()
+            .map_err(|_| "OpenQuota panel state is unavailable.".to_owned())?;
+        let previous = self
+            .pinned_position
+            .lock()
+            .map_err(|_| "OpenQuota panel state is unavailable.".to_owned())?
+            .take();
+        self.storage
+            .clear_pinned_position()
+            .map_err(|_| "OpenQuota panel state could not be saved.".to_owned())?;
+        Ok(previous)
+    }
+
+    pub(crate) fn restore_pinned_position(&self, previous: Option<(i32, i32)>) {
+        let Ok(_guard) = self.persistence.lock() else {
+            return;
+        };
+        if let Ok(mut pos) = self.pinned_position.lock() {
+            *pos = previous;
+        }
+        match previous {
+            Some((x, y)) => {
+                let _ = self.storage.save_pinned_position(x, y);
+            }
+            None => {
+                let _ = self.storage.clear_pinned_position();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -316,28 +427,124 @@ pub fn activate_existing_instance(app: &AppHandle) {
     let _ = window.set_focus();
 }
 
-fn position_popup(window: &WebviewWindow) {
-    if cfg!(target_os = "linux") {
-        let _ = window.center();
+fn with_suppressed_window_move<R>(window: &WebviewWindow, f: impl FnOnce() -> R) -> R {
+    if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
+        session.with_suppressed_move(f)
     } else {
-        let _ = window
-            .as_ref()
-            .window()
-            .move_window_constrained(Position::TrayCenter);
+        f()
     }
+}
+
+fn clamp_rect_to_work_area(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    work_pos: (i32, i32),
+    work_size: (u32, u32),
+) -> (i32, i32) {
+    let min_x = i64::from(work_pos.0);
+    let max_x = (min_x + i64::from(work_size.0) - i64::from(width)).max(min_x);
+    let min_y = i64::from(work_pos.1);
+    let max_y = (min_y + i64::from(work_size.1) - i64::from(height)).max(min_y);
+    (
+        i64::from(x).clamp(min_x, max_x) as i32,
+        i64::from(y).clamp(min_y, max_y) as i32,
+    )
+}
+
+fn apply_saved_pinned_position(window: &WebviewWindow, saved: (i32, i32)) {
+    let size = window
+        .outer_size()
+        .unwrap_or(tauri::PhysicalSize::new(320, PANEL_MIN_HEIGHT));
+    let center_x = i64::from(saved.0) + i64::from(size.width) / 2;
+    let center_y = i64::from(saved.1) + i64::from(size.height) / 2;
+    let monitors = window.available_monitors().unwrap_or_default();
+    let target_monitor = monitors
+        .iter()
+        .find(|monitor| {
+            let work = monitor.work_area();
+            let left = i64::from(work.position.x);
+            let top = i64::from(work.position.y);
+            let right = left + i64::from(work.size.width);
+            let bottom = top + i64::from(work.size.height);
+            center_x >= left && center_x < right && center_y >= top && center_y < bottom
+        })
+        .cloned()
+        .or_else(|| {
+            monitors.into_iter().min_by_key(|monitor| {
+                let work = monitor.work_area();
+                let (cx, cy) = clamp_rect_to_work_area(
+                    saved.0,
+                    saved.1,
+                    size.width,
+                    size.height,
+                    (work.position.x, work.position.y),
+                    (work.size.width, work.size.height),
+                );
+                let dx = i64::from(saved.0) - i64::from(cx);
+                let dy = i64::from(saved.1) - i64::from(cy);
+                dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+            })
+        })
+        .or_else(|| window.current_monitor().ok().flatten());
+
+    let (clamped_x, clamped_y) = if let Some(monitor) = target_monitor {
+        let work = monitor.work_area();
+        clamp_rect_to_work_area(
+            saved.0,
+            saved.1,
+            size.width,
+            size.height,
+            (work.position.x, work.position.y),
+            (work.size.width, work.size.height),
+        )
+    } else {
+        saved
+    };
+
+    with_suppressed_window_move(window, || {
+        let _ = window.set_position(PhysicalPosition::new(clamped_x, clamped_y));
+    });
+}
+
+fn position_popup(window: &WebviewWindow) {
+    with_suppressed_window_move(window, || {
+        if cfg!(target_os = "linux") {
+            let _ = window.center();
+        } else {
+            let _ = window
+                .as_ref()
+                .window()
+                .move_window_constrained(Position::TrayCenter);
+        }
+    });
 }
 
 pub fn show_main_window(window: &WebviewWindow) {
     finish_native_panel_resize(window);
     crate::webview_memory::set_inactive(window, false);
     let configured_width = configured_panel_width(window);
-    if window
-        .app_handle()
-        .state::<DesktopIntegration>()
-        .is_floating()
-    {
+    let integration = window.app_handle().state::<DesktopIntegration>();
+    let standalone = !integration.tray_available();
+    if standalone {
         let _ = window.unminimize();
         let _ = ensure_window_width(window, configured_width);
+        let _ = restore_manual_panel_height(window);
+    } else if integration.is_floating() {
+        let was_visible =
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
+        let _ = window.unminimize();
+        let _ = ensure_window_width(window, configured_width);
+        let saved_pos = window
+            .app_handle()
+            .try_state::<Arc<PanelResizeSession>>()
+            .and_then(|session| session.pinned_position());
+        if let Some(saved) = saved_pos {
+            apply_saved_pinned_position(window, saved);
+        } else if !was_visible {
+            position_popup(window);
+        }
         let _ = restore_manual_panel_height(window);
     } else {
         let _ = ensure_window_width(window, configured_width);
@@ -348,11 +555,11 @@ pub fn show_main_window(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
-fn set_window_chrome(window: &WebviewWindow, floating: bool) -> tauri::Result<()> {
+fn set_window_chrome(window: &WebviewWindow, standalone: bool) -> tauri::Result<()> {
     window
         .set_resizable(false)
-        .and_then(|_| window.set_skip_taskbar(!floating))
-        .and_then(|_| window.set_always_on_top(!floating))
+        .and_then(|_| window.set_skip_taskbar(!standalone))
+        .and_then(|_| window.set_always_on_top(!standalone))
         .and_then(|_| window.set_decorations(false))
 }
 
@@ -363,15 +570,18 @@ pub fn apply_window_mode(
 ) -> Result<(), String> {
     let integration = window.app_handle().state::<DesktopIntegration>();
     let previous_floating = integration.is_floating();
-    let floating = !integration.tray_available() || mode == WindowMode::Floating;
+    let standalone = !integration.tray_available();
+    let floating = standalone || mode == WindowMode::Floating;
+    let was_visible =
+        window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(false);
 
     window
         .app_handle()
         .state::<PopupDismissGuard>()
         .cancel_pending();
     finish_native_panel_resize(window);
-    if set_window_chrome(window, floating).is_err() {
-        let _ = set_window_chrome(window, previous_floating);
+    if set_window_chrome(window, standalone).is_err() {
+        let _ = set_window_chrome(window, standalone);
         return Err("OpenQuota window mode could not be changed.".to_owned());
     }
 
@@ -385,9 +595,21 @@ pub fn apply_window_mode(
         let _ = window.unminimize();
         let configured_width = configured_panel_width(window);
         let _ = ensure_window_width(window, configured_width);
-        if floating {
+        if standalone {
             if center_floating {
-                let _ = window.center();
+                with_suppressed_window_move(window, || {
+                    let _ = window.center();
+                });
+            }
+        } else if floating {
+            let saved_pos = window
+                .app_handle()
+                .try_state::<Arc<PanelResizeSession>>()
+                .and_then(|session| session.pinned_position());
+            if let Some(saved) = saved_pos {
+                apply_saved_pinned_position(window, saved);
+            } else if !was_visible {
+                position_popup(window);
             }
         } else {
             position_popup(window);
@@ -400,7 +622,7 @@ pub fn apply_window_mode(
     };
     if result.is_err() {
         integration.set_floating(previous_floating);
-        let _ = set_window_chrome(window, previous_floating);
+        let _ = set_window_chrome(window, standalone);
     }
     result
 }
@@ -483,10 +705,16 @@ fn anchored_vertical_frame(
     new_height: u32,
 ) -> VerticalFrame {
     let current_bottom = i64::from(current.top) + i64::from(current.height);
-    let top = match panel_resize_edge_for_frames(current, work_area) {
+    let work_top = i64::from(work_area.top);
+    let work_bottom = work_top + i64::from(work_area.height);
+    let raw_top = match panel_resize_edge_for_frames(current, work_area) {
         PanelResizeEdge::Top => current_bottom.saturating_sub(i64::from(new_height)),
         PanelResizeEdge::Bottom => i64::from(current.top),
     };
+    let max_top = work_bottom
+        .saturating_sub(i64::from(new_height))
+        .max(work_top);
+    let top = raw_top.clamp(work_top, max_top);
     VerticalFrame {
         top: top.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         height: new_height,
@@ -505,6 +733,10 @@ pub fn panel_resize_edge(window: &WebviewWindow) -> Result<PanelResizeEdge, Stri
         .map_err(|_| "OpenQuota display is unavailable.")?
         .ok_or("OpenQuota display is unavailable.")?;
     let work_area = monitor.work_area();
+    let standalone = !window
+        .app_handle()
+        .state::<DesktopIntegration>()
+        .tray_available();
     Ok(panel_resize_edge_for_context(
         VerticalFrame {
             top: position.y,
@@ -514,10 +746,7 @@ pub fn panel_resize_edge(window: &WebviewWindow) -> Result<PanelResizeEdge, Stri
             top: work_area.position.y,
             height: work_area.size.height,
         },
-        window
-            .app_handle()
-            .state::<DesktopIntegration>()
-            .is_floating(),
+        standalone,
     ))
 }
 
@@ -549,18 +778,18 @@ fn panel_maximum_height(window: &WebviewWindow) -> Result<u32, String> {
     };
     let current_bottom = i64::from(current.top) + i64::from(current.height);
     let work_bottom = i64::from(work.top) + i64::from(work.height);
-    let room = match panel_resize_edge_for_context(
-        current,
-        work,
-        window
-            .app_handle()
-            .state::<DesktopIntegration>()
-            .is_floating(),
-    ) {
-        PanelResizeEdge::Top => current_bottom.saturating_sub(i64::from(work.top)),
-        PanelResizeEdge::Bottom => work_bottom.saturating_sub(i64::from(current.top)),
-    }
-    .max(1) as f64;
+    let integration = window.app_handle().state::<DesktopIntegration>();
+    let standalone = !integration.tray_available();
+    let pinned = integration.is_floating() && integration.tray_available();
+    let room = if pinned {
+        f64::from(work.height.max(1))
+    } else {
+        match panel_resize_edge_for_context(current, work, standalone) {
+            PanelResizeEdge::Top => current_bottom.saturating_sub(i64::from(work.top)),
+            PanelResizeEdge::Bottom => work_bottom.saturating_sub(i64::from(current.top)),
+        }
+        .max(1) as f64
+    };
     let aesthetic_cap = f64::from(work.height) * PANEL_SCREEN_FRACTION;
     let frame_overhead = outer_size.height.saturating_sub(inner_size.height);
     let inner_cap =
@@ -638,10 +867,10 @@ fn ensure_window_width(window: &WebviewWindow, width: f64) -> Result<(), String>
     let height = (f64::from(current_inner.height) / scale)
         .round()
         .max(f64::from(PANEL_MIN_HEIGHT));
-    if window
+    if !window
         .app_handle()
         .state::<DesktopIntegration>()
-        .is_floating()
+        .tray_available()
     {
         window
             .set_size(LogicalSize::new(width, height))
@@ -662,10 +891,10 @@ pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), Strin
         .unwrap_or(minimum)
         .clamp(minimum, maximum);
     clear_panel_size_constraints(window);
-    if window
+    if !window
         .app_handle()
         .state::<DesktopIntegration>()
-        .is_floating()
+        .tray_available()
     {
         window
             .set_size(LogicalSize::new(width, f64::from(height)))
@@ -691,10 +920,10 @@ fn restore_manual_panel_height(window: &WebviewWindow) -> Result<(), String> {
 
 fn resize_panel_for_context(window: &WebviewWindow, height: f64) -> Result<(), String> {
     let width = configured_panel_width(window);
-    if window
+    if !window
         .app_handle()
         .state::<DesktopIntegration>()
-        .is_floating()
+        .tray_available()
     {
         return window
             .set_size(LogicalSize::new(width, height))
@@ -848,12 +1077,13 @@ fn resize_popup_anchored_with_width(
     {
         return Ok(());
     }
-    let result = unsafe {
+    let hwnd = window
+        .hwnd()
+        .map_err(|_| "OpenQuota native window is unavailable.")?
+        .0 as _;
+    let result = with_suppressed_window_move(window, || unsafe {
         SetWindowPos(
-            window
-                .hwnd()
-                .map_err(|_| "OpenQuota native window is unavailable.")?
-                .0 as _,
+            hwnd,
             std::ptr::null_mut(),
             anchored_x,
             anchored.top,
@@ -861,9 +1091,15 @@ fn resize_popup_anchored_with_width(
             i32::try_from(anchored.height).unwrap_or(i32::MAX),
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
         )
-    };
+    });
     if result == 0 {
         return Err("OpenQuota window could not be resized.".into());
+    }
+    let integration = window.app_handle().state::<DesktopIntegration>();
+    if integration.is_floating() && integration.tray_available() {
+        if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
+            session.update_pinned_position_if_set(anchored_x, anchored.top);
+        }
     }
     Ok(())
 }
@@ -945,6 +1181,24 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                 session.record(height);
             }
         }
+        WindowEvent::Moved(position) => {
+            let integration = window.app_handle().state::<DesktopIntegration>();
+            if integration.is_floating()
+                && integration.tray_available()
+                && !window.is_minimized().unwrap_or(false)
+            {
+                if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
+                    let app_for_emit = window.app_handle().clone();
+                    session.record_user_move(
+                        position.x,
+                        position.y,
+                        Some(Box::new(move || {
+                            let _ = app_for_emit.emit("main-window-moved", ());
+                        })),
+                    );
+                }
+            }
+        }
         WindowEvent::ThemeChanged(theme) => {
             let app = window.app_handle();
             let preference = app
@@ -993,9 +1247,9 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        anchored_vertical_frame, panel_resize_edge_for_context, panel_resize_edge_for_frames,
-        panel_surface_color, PanelHeightMode, PanelResizeEdge, PanelResizeSession, VerticalFrame,
-        DARK_PANEL_SURFACE, LIGHT_PANEL_SURFACE,
+        anchored_vertical_frame, clamp_rect_to_work_area, panel_resize_edge_for_context,
+        panel_resize_edge_for_frames, panel_surface_color, PanelHeightMode, PanelResizeEdge,
+        PanelResizeSession, VerticalFrame, DARK_PANEL_SURFACE, LIGHT_PANEL_SURFACE,
     };
     use crate::models::ThemePreference;
     use crate::storage::Storage;
@@ -1176,5 +1430,44 @@ mod tests {
                 height: 200
             }
         );
+    }
+
+    #[test]
+    fn clamping_saved_pinned_position_keeps_panel_within_work_area() {
+        assert_eq!(
+            clamp_rect_to_work_area(2400, 1200, 450, 600, (0, 0), (2560, 1380)),
+            (2110, 780)
+        );
+        assert_eq!(
+            clamp_rect_to_work_area(-300, -90, 450, 600, (-1920, 0), (1920, 1040)),
+            (-450, 0)
+        );
+    }
+
+    #[test]
+    fn pinned_position_persists_user_moves_and_ignores_suppressed_or_minimized_moves() {
+        let directory = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let session = PanelResizeSession::new(storage.clone());
+
+        assert_eq!(session.pinned_position(), None);
+        session.with_suppressed_move(|| session.record_user_move(400, 300, None));
+        assert_eq!(session.pinned_position(), None);
+
+        session.record_user_move(-32_000, -32_000, None);
+        assert_eq!(session.pinned_position(), None);
+
+        session.record_user_move(1820, 64, None);
+        assert_eq!(session.pinned_position(), Some((1820, 64)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(storage.load_pinned_position().unwrap(), Some((1820, 64)));
+
+        let restarted = PanelResizeSession::new(storage.clone());
+        assert_eq!(restarted.pinned_position(), Some((1820, 64)));
+
+        let cleared = restarted.clear_pinned_position().unwrap();
+        assert_eq!(cleared, Some((1820, 64)));
+        assert_eq!(restarted.pinned_position(), None);
+        assert_eq!(storage.load_pinned_position().unwrap(), None);
     }
 }
