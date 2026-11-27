@@ -1,16 +1,27 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { addProviderAccount, removeProviderAccount } from './backend';
+  import { addProviderAccount, pickAccountFolder, removeProviderAccount } from './backend';
   import Icon from './Icon.svelte';
   import { t, translateBackendText } from './i18n.svelte';
+  import type { ProviderCatalogIndex } from './metrics';
+  import {
+    buildFamilyAccountCapsules,
+    familyAccountLayouts,
+    moveFamilyAccount,
+  } from './multiAccount';
   import ProviderIcon from './ProviderIcon.svelte';
-  import type { BootstrapState } from './types';
+  import type { AppSettings, BootstrapState, UsageViewState } from './types';
 
   interface Props {
     providerId: string;
     providerName: string;
     canAddAccount: boolean;
     canRemoveAccount: boolean;
+    settings?: AppSettings;
+    viewState?: UsageViewState;
+    catalog?: ProviderCatalogIndex;
+    onSettingsChange?: (settings: AppSettings) => void;
+    onRenameAccount?: (accountId: string) => void;
     onAccountAdded?: (bootstrap: BootstrapState) => void;
     onAccountRemoved?: (bootstrap: BootstrapState, removedId: string) => void;
   }
@@ -20,6 +31,11 @@
     providerName,
     canAddAccount,
     canRemoveAccount,
+    settings,
+    viewState,
+    catalog,
+    onSettingsChange,
+    onRenameAccount,
     onAccountAdded,
     onAccountRemoved,
   }: Props = $props();
@@ -28,12 +44,33 @@
   let label = $state('');
   let credential = $state('');
   let revealCredential = $state(false);
-  let pendingAction = $state<'import' | 'paste' | 'remove' | null>(null);
-  let confirmingRemoval = $state(false);
+  let pendingAction = $state<'import' | 'browse' | 'paste' | 'remove' | null>(null);
+  let confirmingRemovalId = $state<string | null>(null);
   let error = $state<string | null>(null);
   let editorToggle = $state<HTMLButtonElement>();
   let removeTrigger = $state<HTMLButtonElement>();
   let removeCancelButton = $state<HTMLButtonElement>();
+  const supportsFolderImport = $derived(Boolean(catalog?.supportsFolderImport(providerId)));
+  const isPathCredential = $derived(
+    supportsFolderImport && /^(?:[a-zA-Z]:[\\/]|\\\\|\/|~[\\/]|\.[\\/])/.test(credential.trim()),
+  );
+
+  const familyAccounts = $derived.by(() => {
+    if (!settings || !catalog) return [];
+    const familyLayout = settings.providers.find((item) => item.id === providerId);
+    if (!familyLayout) return [];
+    const accounts = familyAccountLayouts(settings, catalog, providerId);
+    if (accounts.length <= 1) return [];
+    const emptyUsage: UsageViewState = viewState ?? { providers: {} };
+    return buildFamilyAccountCapsules(
+      accounts,
+      familyLayout,
+      providerName,
+      settings,
+      emptyUsage,
+      catalog,
+    );
+  });
 
   function errorMessage(cause: unknown, fallback: string) {
     if (typeof cause === 'string') return translateBackendText(cause);
@@ -53,6 +90,12 @@
     if (open) resetAddEditor();
   }
 
+  function moveAccount(accountId: string, direction: -1 | 1) {
+    if (!settings || !onSettingsChange) return;
+    const next = moveFamilyAccount(settings, providerId, accountId, direction);
+    if (next !== settings) onSettingsChange(next);
+  }
+
   async function importCurrentAccount() {
     if (pendingAction) return;
     pendingAction = 'import';
@@ -64,6 +107,23 @@
       onAccountAdded?.(bootstrap);
       await tick();
       editorToggle?.focus();
+    } catch (cause) {
+      error = errorMessage(cause, t('accounts.addFailed'));
+    } finally {
+      pendingAction = null;
+    }
+  }
+
+  async function browseFolder() {
+    if (pendingAction) return;
+    pendingAction = 'browse';
+    error = null;
+    try {
+      const selected = await pickAccountFolder();
+      if (selected) {
+        credential = selected;
+        revealCredential = true;
+      }
     } catch (cause) {
       error = errorMessage(cause, t('accounts.addFailed'));
     } finally {
@@ -94,9 +154,9 @@
     }
   }
 
-  async function requestRemoval() {
-    if (pendingAction || confirmingRemoval) return;
-    confirmingRemoval = true;
+  async function requestRemoval(targetId: string) {
+    if (pendingAction || confirmingRemovalId === targetId) return;
+    confirmingRemovalId = targetId;
     error = null;
     await tick();
     removeCancelButton?.focus();
@@ -104,7 +164,7 @@
 
   async function cancelRemoval() {
     if (pendingAction) return;
-    confirmingRemoval = false;
+    confirmingRemovalId = null;
     await tick();
     removeTrigger?.focus();
   }
@@ -116,14 +176,14 @@
     void cancelRemoval();
   }
 
-  async function confirmRemove() {
+  async function confirmRemove(targetId: string) {
     if (pendingAction) return;
     pendingAction = 'remove';
     error = null;
     try {
-      const bootstrap = await removeProviderAccount(providerId);
-      confirmingRemoval = false;
-      onAccountRemoved?.(bootstrap, providerId);
+      const bootstrap = await removeProviderAccount(targetId);
+      confirmingRemovalId = null;
+      onAccountRemoved?.(bootstrap, targetId);
     } catch (cause) {
       error = errorMessage(cause, t('accounts.removeFailed'));
     } finally {
@@ -136,7 +196,113 @@
   <section class="accounts-section" aria-label={t('accounts.sectionAria', { name: providerName })}>
     <h2>{t('accounts.heading')}</h2>
     <div class="accounts-card">
-      <div class="accounts-summary">
+      {#if familyAccounts.length >= 1}
+        <div class="accounts-roster" role="list">
+          {#each familyAccounts as account, index (account.id)}
+            <div class="accounts-roster-item" role="listitem">
+              <div class="accounts-roster-row">
+                <span class="accounts-roster-identity">
+                  <span class="accounts-roster-name">{account.label}</span>
+                  {#if account.activeAccount}
+                    <i class="accounts-active-dot" title={t('accounts.activeBadge')}></i>
+                  {/if}
+                </span>
+                <span
+                  class="accounts-roster-pct"
+                  class:exhausted={account.remainingPercent !== null &&
+                    account.remainingPercent <= 0}
+                >
+                  {account.remainingPercent !== null ? `${account.remainingPercent}%` : ''}
+                </span>
+                <div class="accounts-roster-actions">
+                  <button
+                    class="icon-action"
+                    type="button"
+                    disabled={index === 0 || pendingAction !== null}
+                    aria-label={t('accounts.moveUp', { name: account.label })}
+                    onclick={() => moveAccount(account.id, -1)}
+                  >
+                    <Icon name="chevron-up" size={12} strokeWidth={2.2} />
+                  </button>
+                  <button
+                    class="icon-action"
+                    type="button"
+                    disabled={index === familyAccounts.length - 1 || pendingAction !== null}
+                    aria-label={t('accounts.moveDown', { name: account.label })}
+                    onclick={() => moveAccount(account.id, 1)}
+                  >
+                    <Icon name="chevron-down" size={12} strokeWidth={2.2} />
+                  </button>
+                  {#if onRenameAccount}
+                    <button
+                      class="icon-action"
+                      type="button"
+                      disabled={pendingAction !== null}
+                      aria-label={t('rename.nameFor', { name: account.label })}
+                      onclick={() => onRenameAccount(account.id)}
+                    >
+                      <Icon name="edit" size={12} strokeWidth={2} />
+                    </button>
+                  {:else}
+                    <span class="accounts-action-spacer" aria-hidden="true"></span>
+                  {/if}
+                  {#if catalog?.isRemovable(account.id)}
+                    <button
+                      class="danger-trigger compact"
+                      type="button"
+                      disabled={pendingAction !== null || confirmingRemovalId === account.id}
+                      aria-label={t('accounts.removeConfirmTitle', { name: account.label })}
+                      onclick={() => void requestRemoval(account.id)}
+                    >
+                      <Icon name="close" size={11} strokeWidth={2.2} />
+                    </button>
+                  {:else}
+                    <span class="accounts-action-spacer" aria-hidden="true"></span>
+                  {/if}
+                </div>
+              </div>
+              {#if confirmingRemovalId === account.id}
+                <div
+                  class="accounts-remove-confirm"
+                  role="group"
+                  aria-labelledby={`remove-account-title-${account.id}`}
+                  aria-describedby={`remove-account-message-${account.id}`}
+                >
+                  <strong id={`remove-account-title-${account.id}`}
+                    >{t('accounts.removeConfirmTitle', { name: account.label })}</strong
+                  >
+                  <span id={`remove-account-message-${account.id}`}
+                    >{t('accounts.removeConfirmMessage')}</span
+                  >
+                  <div class="accounts-remove-actions">
+                    <button
+                      bind:this={removeCancelButton}
+                      type="button"
+                      disabled={pendingAction !== null}
+                      onkeydown={handleRemovalKeydown}
+                      onclick={() => void cancelRemoval()}>{t('common.cancel')}</button
+                    >
+                    <button
+                      class="destructive"
+                      type="button"
+                      disabled={pendingAction !== null}
+                      onkeydown={handleRemovalKeydown}
+                      onclick={() => void confirmRemove(account.id)}
+                      >{pendingAction === 'remove'
+                        ? t('accounts.removing')
+                        : t('accounts.removeButton')}</button
+                    >
+                  </div>
+                  {#if error}<div class="ui-inline-alert ui-inline-alert--error" role="alert">
+                      <Icon name="alert-circle" size={13} strokeWidth={2.1} /><span>{error}</span>
+                    </div>{/if}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+      <div class="accounts-summary" class:with-divider={familyAccounts.length >= 1}>
         <ProviderIcon {providerId} size={18} />
         <div class="accounts-summary-text">
           <span class="accounts-title">{t('accounts.addTitle')}</span>
@@ -170,10 +336,33 @@
                 : t('accounts.importCurrent')}</button
             >
           </div>
-          <div class="accounts-divider"><span>{t('accounts.orPasteToken')}</span></div>
+          <div class="accounts-divider">
+            <span
+              >{supportsFolderImport
+                ? t('accounts.orImportFolderOrToken')
+                : t('accounts.orPasteToken')}</span
+            >
+          </div>
+          {#if supportsFolderImport}
+            <div class="accounts-actions">
+              <button
+                class="folder-browse"
+                type="button"
+                disabled={pendingAction !== null}
+                onclick={() => void browseFolder()}
+              >
+                <Icon name="folder" size={13} strokeWidth={1.9} />
+                <span
+                  >{pendingAction === 'browse'
+                    ? t('accounts.browsingFolder')
+                    : t('accounts.browseCageFolder')}</span
+                >
+              </button>
+            </div>
+          {/if}
           <div class="accounts-credential-input">
             <input
-              type={revealCredential ? 'text' : 'password'}
+              type={revealCredential || isPathCredential ? 'text' : 'password'}
               bind:value={credential}
               autocomplete="off"
               spellcheck="false"
@@ -181,16 +370,18 @@
               aria-label={t('accounts.credentialAria', { name: providerName })}
               disabled={pendingAction !== null}
             />
-            <button
-              class="field-icon"
-              type="button"
-              aria-label={revealCredential
-                ? t('accounts.hideCredential')
-                : t('accounts.showCredential')}
-              onclick={() => (revealCredential = !revealCredential)}
-            >
-              <Icon name={revealCredential ? 'eye-off' : 'eye'} size={15} />
-            </button>
+            {#if !isPathCredential}
+              <button
+                class="field-icon"
+                type="button"
+                aria-label={revealCredential
+                  ? t('accounts.hideCredential')
+                  : t('accounts.showCredential')}
+                onclick={() => (revealCredential = !revealCredential)}
+              >
+                <Icon name={revealCredential ? 'eye-off' : 'eye'} size={15} />
+              </button>
+            {/if}
           </div>
           <div class="accounts-actions">
             <button
@@ -202,7 +393,9 @@
                 : t('accounts.addWithCredential')}</button
             >
           </div>
-          {#if error}<div class="accounts-error" role="alert">{error}</div>{/if}
+          {#if error}<div class="ui-inline-alert ui-inline-alert--error" role="alert">
+              <Icon name="alert-circle" size={13} strokeWidth={2.1} /><span>{error}</span>
+            </div>{/if}
         </div>
       {/if}
     </div>
@@ -220,12 +413,12 @@
           bind:this={removeTrigger}
           class="danger-trigger"
           type="button"
-          disabled={pendingAction !== null || confirmingRemoval}
-          aria-expanded={confirmingRemoval}
-          onclick={() => void requestRemoval()}>{t('accounts.removeButton')}</button
+          disabled={pendingAction !== null || confirmingRemovalId === providerId}
+          aria-expanded={confirmingRemovalId === providerId}
+          onclick={() => void requestRemoval(providerId)}>{t('accounts.removeButton')}</button
         >
       </div>
-      {#if confirmingRemoval}
+      {#if confirmingRemovalId === providerId}
         <div
           class="accounts-remove-confirm"
           role="group"
@@ -251,13 +444,15 @@
               type="button"
               disabled={pendingAction !== null}
               onkeydown={handleRemovalKeydown}
-              onclick={() => void confirmRemove()}
+              onclick={() => void confirmRemove(providerId)}
               >{pendingAction === 'remove'
                 ? t('accounts.removing')
                 : t('accounts.removeButton')}</button
             >
           </div>
-          {#if error}<div class="accounts-error" role="alert">{error}</div>{/if}
+          {#if error}<div class="ui-inline-alert ui-inline-alert--error" role="alert">
+              <Icon name="alert-circle" size={13} strokeWidth={2.1} /><span>{error}</span>
+            </div>{/if}
         </div>
       {/if}
     </div>
@@ -282,12 +477,80 @@
     background: var(--card);
   }
 
+  .accounts-roster-item + .accounts-roster-item {
+    border-top: 1px solid var(--separator);
+  }
+
+  .accounts-roster-row {
+    display: grid;
+    min-height: 38px;
+    grid-template-columns: minmax(0, 1fr) 38px 94px;
+    align-items: center;
+    column-gap: 8px;
+    padding: 6px 10px 6px 12px;
+  }
+
+  .accounts-roster-identity {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .accounts-active-dot {
+    display: block;
+    width: 6px;
+    height: 6px;
+    flex: 0 0 6px;
+    border-radius: 50%;
+    background: var(--meter-fill);
+  }
+
+  .accounts-roster-name {
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 16px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .accounts-roster-pct {
+    color: var(--secondary);
+    font-size: 11px;
+    line-height: 16px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .accounts-roster-pct.exhausted {
+    color: var(--error);
+  }
+
+  .accounts-roster-actions {
+    display: grid;
+    grid-template-columns: repeat(4, 22px);
+    align-items: center;
+    gap: 2px;
+  }
+
+  .accounts-action-spacer {
+    width: 22px;
+    height: 22px;
+  }
+
   .accounts-summary {
     display: flex;
     min-height: 44px;
     align-items: center;
     gap: 10px;
     padding: 8px 12px;
+  }
+
+  .accounts-summary.with-divider {
+    border-top: 1px solid var(--separator);
   }
 
   .accounts-summary-text {
@@ -323,10 +586,37 @@
     font-size: 10px;
   }
 
+  button.icon-action {
+    display: grid;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    color: var(--secondary);
+    background: transparent;
+    place-items: center;
+  }
+
+  button.icon-action:hover:not(:disabled) {
+    color: var(--text);
+    background: var(--button-hover);
+  }
+
+  button.icon-action:disabled {
+    opacity: 0.35;
+  }
+
   button.danger-trigger {
     color: var(--error);
     background: color-mix(in srgb, var(--error) 10%, transparent);
     font-weight: 600;
+  }
+
+  button.danger-trigger.compact {
+    display: grid;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    place-items: center;
   }
 
   .accounts-editor {
@@ -415,6 +705,13 @@
     font-weight: 600;
   }
 
+  .accounts-actions .folder-browse {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 500;
+  }
+
   .accounts-remove-confirm {
     display: grid;
     gap: 6px;
@@ -443,13 +740,5 @@
     color: var(--tray);
     background: var(--error);
     font-weight: 600;
-  }
-
-  .accounts-error {
-    padding: 6px 7px;
-    border-radius: 7px;
-    color: var(--error);
-    background: var(--error-bg);
-    font-size: 10px;
   }
 </style>

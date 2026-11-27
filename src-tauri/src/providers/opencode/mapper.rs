@@ -29,16 +29,16 @@ pub(super) fn map_go_usage(response: UsageResponse) -> Result<Vec<QuotaWindow>, 
         quota(
             usage.get("rolling"),
             "session",
-            "Session",
+            "OpenCode · 5h",
             ROLLING_PERIOD_SECONDS,
         ),
         quota(
             usage.get("weekly"),
             "weekly",
-            "Weekly",
+            "OpenCode · Week",
             WEEKLY_PERIOD_SECONDS,
         ),
-        quota(usage.get("monthly"), "monthly", "Monthly", 0),
+        quota(usage.get("monthly"), "monthly", "OpenCode · Month", 0),
     ]
     .into_iter()
     .collect()

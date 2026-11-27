@@ -66,6 +66,7 @@ impl ProviderRegistry {
                 providers: definitions,
                 api_key_provider_ids: Vec::new(),
                 multi_account_provider_ids: Vec::new(),
+                folder_import_provider_ids: Vec::new(),
                 removable_provider_ids: Vec::new(),
             },
             definition_indices: HashMap::new(),
@@ -194,11 +195,6 @@ impl ProviderRegistry {
             .is_some_and(|runtime| runtime.supports_multi_account_management())
     }
 
-    pub fn is_removable_account(&self, id: &str) -> bool {
-        self.runtime(id)
-            .is_some_and(|runtime| runtime.is_removable_account())
-    }
-
     pub fn observed_account_provider_ids(&self) -> Vec<String> {
         let Ok(state) = self.state.read() else {
             return Vec::new();
@@ -214,6 +210,17 @@ impl ProviderRegistry {
                     .is_some_and(|runtime| runtime.account_identity().is_some())
             })
             .map(|definition| definition.id.clone())
+            .collect()
+    }
+
+    pub fn all_account_identities(&self) -> std::collections::HashSet<String> {
+        let Ok(state) = self.state.read() else {
+            return std::collections::HashSet::new();
+        };
+        state
+            .runtimes
+            .values()
+            .filter_map(|runtime| runtime.account_identity().map(str::to_owned))
             .collect()
     }
 
@@ -259,6 +266,7 @@ fn rebuild_indices(state: &mut RegistryState) {
     state.metric_indices.clear();
     state.catalog.api_key_provider_ids.clear();
     state.catalog.multi_account_provider_ids.clear();
+    state.catalog.folder_import_provider_ids.clear();
     state.catalog.removable_provider_ids.clear();
 
     for (provider_index, definition) in state.catalog.providers.iter().enumerate() {
@@ -281,6 +289,12 @@ fn rebuild_indices(state: &mut RegistryState) {
                 state
                     .catalog
                     .multi_account_provider_ids
+                    .push(definition.id.clone());
+            }
+            if runtime.supports_folder_account_import() {
+                state
+                    .catalog
+                    .folder_import_provider_ids
                     .push(definition.id.clone());
             }
             if runtime.is_removable_account() {
@@ -703,8 +717,6 @@ mod tests {
             [
                 "codex.session",
                 "codex.weekly",
-                "codex.spark",
-                "codex.sparkWeekly",
                 "codex.trend",
                 "codex.credits",
                 "codex.rateLimitResets",
@@ -736,13 +748,21 @@ mod tests {
         let serialized = serde_json::to_value(catalog).unwrap();
         assert_eq!(serialized["providers"][1]["displayName"], "Codex");
         assert_eq!(
-            serialized["providers"][1]["metrics"][6]["source"],
+            serialized["providers"][1]["metrics"][4]["source"],
             serde_json::json!({"kind":"value","sourceId":"rateLimitResets"})
         );
         assert_eq!(
-            serialized["providers"][1]["metrics"][9]["source"],
+            serialized["providers"][1]["metrics"][7]["source"],
             serde_json::json!({"kind":"usage","period":"last30Days"})
         );
+        for provider_id in ["antigravity", "claude", "codex", "copilot"] {
+            assert!(
+                registry.definition(provider_id).unwrap().dynamic_quotas,
+                "{provider_id} should enable dynamic_quotas"
+            );
+        }
+        assert!(crate::providers::kimi::definition().dynamic_quotas);
+        assert!(crate::providers::minimax::definition().dynamic_quotas);
     }
 
     struct RemovableAccountStub {

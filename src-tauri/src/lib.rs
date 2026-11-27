@@ -411,13 +411,18 @@ pub fn run() {
             app.manage(Arc::new(PanelResizeSession::new(storage.clone())));
             app_debug!("cache", "application database opened");
             let pricing = Arc::new(PricingStore::new(app_data_dir.join("pricing"))?);
-            let mut providers = claude::runtimes(storage.clone(), pricing.clone())?;
+            let mut providers = claude::runtimes(storage.clone(), pricing.clone(), &app_data_dir)?;
             providers.extend(vec![
-                Arc::new(CodexProvider::new(storage.clone(), pricing.clone())?)
-                    as Arc<dyn UsageProvider>,
+                Arc::new(CodexProvider::new(
+                    app_data_dir.clone(),
+                    storage.clone(),
+                    pricing.clone(),
+                )?) as Arc<dyn UsageProvider>,
                 Arc::new(CursorProvider::new(pricing.clone())?) as Arc<dyn UsageProvider>,
                 Arc::new(AntigravityProvider::new(
                     app_data_dir.join("antigravity").join("auth.json"),
+                    storage.clone(),
+                    pricing.clone(),
                 )?) as Arc<dyn UsageProvider>,
                 Arc::new(CopilotProvider::new()?) as Arc<dyn UsageProvider>,
                 Arc::new(DevinProvider::new()?) as Arc<dyn UsageProvider>,
@@ -429,6 +434,11 @@ pub fn run() {
                 Arc::new(KimiProvider::new()?) as Arc<dyn UsageProvider>,
                 Arc::new(MiniMaxProvider::new()?) as Arc<dyn UsageProvider>,
             ]);
+            providers.extend(providers::codex::saved_account_runtimes(
+                storage.clone(),
+                pricing.clone(),
+                &app_data_dir,
+            )?);
             providers.extend(antigravity::saved_account_runtimes(
                 &storage,
                 &app_data_dir,
@@ -453,6 +463,7 @@ pub fn run() {
             let notifications = Arc::new(NotificationEvaluator::default());
             app.manage(AppDataDir(app_data_dir));
             app.manage(storage);
+            app.manage(pricing);
             app.manage(registry.clone());
             app.manage(service.clone());
             app.manage(settings.clone());
@@ -546,6 +557,7 @@ pub fn run() {
             commands::provider::delete_provider_api_key,
             commands::provider::add_provider_account,
             commands::provider::remove_provider_account,
+            commands::provider::pick_account_folder,
             commands::usage::refresh_usage,
             commands::usage::refresh_provider_usage,
             commands::usage::claim_codex_reset_credit,
@@ -558,6 +570,8 @@ pub fn run() {
             commands::settings::open_notification_settings,
             commands::settings::get_log_path,
             commands::settings::open_log_folder,
+            commands::settings::get_pricing_status,
+            commands::settings::refresh_pricing,
             commands::window::dismiss_main_window,
             commands::window::get_panel_resize_edge,
             commands::window::get_panel_height_mode,

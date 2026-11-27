@@ -39,7 +39,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         metrics: vec![
             MetricDefinition::quota(
                 "opencode.session",
-                "Session",
+                "OpenCode · 5h",
                 "session",
                 true,
                 true,
@@ -49,7 +49,7 @@ pub(crate) fn definition() -> ProviderDefinition {
             ),
             MetricDefinition::quota(
                 "opencode.weekly",
-                "Weekly",
+                "OpenCode · Week",
                 "weekly",
                 false,
                 true,
@@ -59,7 +59,7 @@ pub(crate) fn definition() -> ProviderDefinition {
             ),
             MetricDefinition::quota(
                 "opencode.monthly",
-                "Monthly",
+                "OpenCode · Month",
                 "monthly",
                 false,
                 true,

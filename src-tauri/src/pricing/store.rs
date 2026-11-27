@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -16,10 +16,12 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
+use crate::models::PricingStatus;
+
 use super::{
     codecs::{
-        catalog_from_compact, catalog_from_litellm, catalog_from_models_dev, compact_data,
-        PricingCodecError,
+        catalog_from_compact, catalog_from_litellm, catalog_from_models_dev,
+        catalog_from_openrouter, compact_data, PricingCodecError,
     },
     ModelPricing, PricingCatalog, PricingSupplement,
 };
@@ -29,6 +31,7 @@ const FAILURE_RETRY_INTERVAL: TimeDelta = TimeDelta::minutes(30);
 
 const LITELLM_URL: &str =
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/models";
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 const SUPPLEMENT_URL: &str = "https://raw.githubusercontent.com/Aice-Chen/OpenQuota/main/src-tauri/resources/pricing_supplement.json";
 
@@ -36,16 +39,23 @@ const SUPPLEMENT_URL: &str = "https://raw.githubusercontent.com/Aice-Chen/OpenQu
 #[serde(rename_all = "snake_case")]
 enum SourceId {
     Litellm,
+    OpenRouter,
     ModelsDev,
     Supplement,
 }
 
 impl SourceId {
-    const ALL: [Self; 3] = [Self::Litellm, Self::ModelsDev, Self::Supplement];
+    const ALL: [Self; 4] = [
+        Self::Litellm,
+        Self::OpenRouter,
+        Self::ModelsDev,
+        Self::Supplement,
+    ];
 
     fn file_name(self) -> &'static str {
         match self {
             Self::Litellm => "litellm.json",
+            Self::OpenRouter => "openrouter.json",
             Self::ModelsDev => "models_dev.json",
             Self::Supplement => "supplement.json",
         }
@@ -54,6 +64,7 @@ impl SourceId {
     fn url(self) -> &'static str {
         match self {
             Self::Litellm => LITELLM_URL,
+            Self::OpenRouter => OPENROUTER_URL,
             Self::ModelsDev => MODELS_DEV_URL,
             Self::Supplement => SUPPLEMENT_URL,
         }
@@ -232,6 +243,99 @@ impl PricingStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
+    pub fn status(&self) -> PricingStatus {
+        let pricing = self.snapshot();
+        let mut unique_models = HashSet::new();
+        for key in pricing
+            .supplement
+            .pricing
+            .keys()
+            .chain(pricing.primary.entries.keys())
+            .chain(pricing.openrouter.entries.keys())
+            .chain(pricing.secondary.entries.keys())
+        {
+            unique_models.insert(key.as_str());
+        }
+        let last_updated_at = self
+            .source_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter_map(|state| state.fetched_at)
+            .max();
+        PricingStatus {
+            model_count: unique_models.len(),
+            openrouter_model_count: pricing.openrouter.entries.len(),
+            last_updated_at,
+        }
+    }
+
+    pub fn force_refresh(&self) -> Result<PricingStatus, String> {
+        let _guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut states = self
+            .source_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let now = (self.now)();
+        let mut changed = false;
+        let mut succeeded = 0_usize;
+        for source in SourceId::ALL {
+            let state = states.entry(source).or_default();
+            match self.fetch_source(source, state, now) {
+                Ok(source_changed) => {
+                    succeeded += 1;
+                    changed |= source_changed;
+                }
+                Err(error) => {
+                    state.failed_at = Some(now);
+                    crate::app_warn!(
+                        "pricing",
+                        "pricing {} force refresh failed, keeping cached data: {error}",
+                        source.file_name()
+                    );
+                }
+            }
+        }
+        *self
+            .source_states
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = states.clone();
+        if changed {
+            match load_pricing(&self.cache_directory, &self.bundled) {
+                Ok(pricing) => {
+                    let mut current = self
+                        .pricing
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *current = Arc::new(pricing);
+                    crate::app_info!("pricing", "pricing catalogs refreshed manually");
+                }
+                Err(error) => {
+                    crate::app_warn!(
+                        "pricing",
+                        "pricing rebuild failed, keeping current snapshot: {error}"
+                    )
+                }
+            }
+        }
+        if let Err(error) = write_json_atomic(&state_file(&self.cache_directory), &states) {
+            crate::app_warn!(
+                "pricing",
+                "pricing fetch state could not be persisted: {error}"
+            );
+        }
+        if succeeded == 0 {
+            return Err(
+                "Could not refresh pricing catalogs. Check your internet connection.".to_owned(),
+            );
+        }
+        Ok(self.status())
+    }
+
     fn has_due_source(&self) -> bool {
         let now = (self.now)();
         let states = self
@@ -376,8 +480,11 @@ fn load_pricing(
         Err(_) => bundled_supplement,
     };
     let primary = load_catalog(cache_directory, SourceId::Litellm, &bundled.litellm)?;
+    let openrouter = load_optional_catalog(cache_directory, SourceId::OpenRouter);
     let secondary = load_catalog(cache_directory, SourceId::ModelsDev, &bundled.models_dev)?;
-    Ok(ModelPricing::new(supplement, primary, secondary))
+    Ok(ModelPricing::with_openrouter(
+        supplement, primary, openrouter, secondary,
+    ))
 }
 
 fn supplement_is_newer(candidate: Option<&str>, current: Option<&str>) -> bool {
@@ -419,9 +526,27 @@ fn load_catalog(
     Ok(catalog)
 }
 
+fn load_optional_catalog(cache_directory: &Path, source: SourceId) -> PricingCatalog {
+    let Ok(cached) = fs::read(cache_directory.join(source.file_name())) else {
+        return PricingCatalog::default();
+    };
+    match catalog_from_compact(&cached) {
+        Ok(cache) => cache,
+        Err(error) => {
+            crate::app_warn!(
+                "pricing",
+                "cached {} catalog unreadable, ignoring: {error}",
+                source.file_name()
+            );
+            PricingCatalog::default()
+        }
+    }
+}
+
 fn validated_cache_data(source: SourceId, body: &[u8]) -> Result<Vec<u8>, PricingStoreError> {
     match source {
         SourceId::Litellm => Ok(compact_data(&catalog_from_litellm(body)?)?),
+        SourceId::OpenRouter => Ok(compact_data(&catalog_from_openrouter(body)?)?),
         SourceId::ModelsDev => Ok(compact_data(&catalog_from_models_dev(body)?)?),
         SourceId::Supplement => {
             PricingSupplement::decode(body)?;
@@ -695,6 +820,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let http = Arc::new(StubHttp::default());
         http.push(response(br#"{"fetched-model":{"input_cost_per_token":0.000005,"output_cost_per_token":0.00001}}"#));
+        http.push(response(br#"{"data":[{"id":"openai/openrouter-model","pricing":{"prompt":"0.000004","completion":"0.000016"}}]}"#));
         http.push(response(
             br#"{"x":{"models":{"fetched-dev":{"cost":{"input":1,"output":2}}}}}"#,
         ));
@@ -726,6 +852,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let http = Arc::new(StubHttp::default());
         http.push(response(br#"{"fetched-model":{"input_cost_per_token":0.000005,"output_cost_per_token":0.00001},"bundled-model":{"input_cost_per_token":0.000007,"output_cost_per_token":0.00001}}"#));
+        http.push(response(br#"{"data":[{"id":"anthropic/openrouter-only-model","pricing":{"prompt":"0.000004","completion":"0.00002"}}]}"#));
         http.push(response(
             br#"{"xai":{"models":{"fetched-dev":{"cost":{"input":1,"output":2}}}}}"#,
         ));
@@ -739,13 +866,22 @@ mod tests {
         )
         .unwrap();
         store.refresh_due();
-        assert_eq!(http.request_count(), 3);
+        assert_eq!(http.request_count(), 4);
         store.refresh_due();
         assert_eq!(
             http.request_count(),
-            3,
+            4,
             "fresh sources must respect the 24-hour TTL"
         );
+        assert_eq!(
+            store
+                .snapshot()
+                .resolve("openrouter-only-model")
+                .unwrap()
+                .input_per_million,
+            4.0
+        );
+        assert_eq!(store.status().openrouter_model_count, 2);
         assert_eq!(
             store
                 .snapshot()
@@ -789,6 +925,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let http = Arc::new(StubHttp::default());
         http.push(response(br#"{"fetched-model":{"input_cost_per_token":0.000005,"output_cost_per_token":0.00001}}"#));
+        http.push(response(br#"{"data":[{"id":"openai/or-test","pricing":{"prompt":"0.000002","completion":"0.000008"}}]}"#));
         http.push(response(
             br#"{"x":{"models":{"fetched-dev":{"cost":{"input":1,"output":2}}}}}"#,
         ));
@@ -817,7 +954,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!store.refresh_in_flight.load(Ordering::Acquire));
-        assert_eq!(http.request_count(), 3, "only one refresh task may run");
+        assert_eq!(http.request_count(), 4, "only one refresh task may run");
         assert_eq!(
             store
                 .snapshot()
@@ -833,6 +970,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let first_http = Arc::new(StubHttp::default());
         first_http.push(response(br#"{"fetched-model":{"input_cost_per_token":0.000005,"output_cost_per_token":0.00001}}"#));
+        first_http.push(response(br#"{"data":[{"id":"openai/or-test","pricing":{"prompt":"0.000002","completion":"0.000008"}}]}"#));
         first_http.push(response(
             br#"{"x":{"models":{"fetched-dev":{"cost":{"input":1,"output":2}}}}}"#,
         ));
@@ -848,7 +986,7 @@ mod tests {
         first.refresh_due();
 
         let second_http = Arc::new(StubHttp::default());
-        for _ in 0..3 {
+        for _ in 0..4 {
             second_http.push(FetchResponse {
                 status: StatusCode::NOT_MODIFIED,
                 etag: None,
@@ -892,7 +1030,7 @@ mod tests {
         failed.refresh_due();
         assert_eq!(
             failed_http.request_count(),
-            3,
+            4,
             "failure backoff prevents immediate retry"
         );
         assert_eq!(
@@ -910,6 +1048,7 @@ mod tests {
         let directory = tempdir().unwrap();
         let good_http = Arc::new(StubHttp::default());
         good_http.push(response(br#"{"fetched-model":{"input_cost_per_token":0.000005,"output_cost_per_token":0.00001}}"#));
+        good_http.push(response(br#"{"data":[{"id":"openai/or-test","pricing":{"prompt":"0.000002","completion":"0.000008"}}]}"#));
         good_http.push(response(
             br#"{"x":{"models":{"fetched-dev":{"cost":{"input":1,"output":2}}}}}"#,
         ));
@@ -925,7 +1064,7 @@ mod tests {
         good.refresh_due();
 
         let garbage_http = Arc::new(StubHttp::default());
-        for _ in 0..3 {
+        for _ in 0..4 {
             garbage_http.push(response(b"not json"));
         }
         let later = now + TimeDelta::hours(25);

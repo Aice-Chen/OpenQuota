@@ -619,7 +619,8 @@ fn credits_remaining(credit_grants: Option<&Value>, stripe: f64) -> Option<f64> 
         0.0
     };
     let total = if valid_grants { grant_total } else { 0.0 } + stripe;
-    (total > 0.0).then(|| (total - grant_used).max(0.0))
+    let remaining = (total - grant_used).max(0.0);
+    (remaining > 0.0).then_some(remaining)
 }
 
 fn billing_cycle(usage: &Value) -> (Option<DateTime<Utc>>, u64) {

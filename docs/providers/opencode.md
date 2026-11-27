@@ -1,34 +1,41 @@
 # OpenCode
 
-OpenQuota combines OpenCode Go quota information with usage recorded by local OpenCode sessions.
+---
 
-## What it tracks
+## English
 
-| Metric                           | Meaning                                           |
-| -------------------------------- | ------------------------------------------------- |
-| Session                          | OpenCode Go rolling-window usage                  |
-| Weekly                           | OpenCode Go weekly usage                           |
-| Monthly                          | OpenCode Go monthly usage                          |
-| Today / Yesterday / Last 30 Days | Local hosted usage and spend recorded by OpenCode |
-| Usage Trend                      | Recent local usage over time                      |
+### Overview
 
-Go quota rows appear when a compatible OpenCode Go login is available. Local history can still be
-shown when OpenCode has been used without that plan.
+OpenQuota combines cloud-enforced OpenCode Go spend windows with local session usage recorded in OpenCode's local database.
 
-The Go meters come from OpenCode's account usage endpoint, so they include usage from all devices
-and reflect the limits enforced by OpenCode. Local usage history remains separate and is read from
-the OpenCode data directory.
+### Tracked Metrics
 
-## Sign-in and local data
+| Metric                             | Description                                          |
+| ---------------------------------- | ---------------------------------------------------- |
+| `Session` / `Weekly` / `Monthly`   | OpenCode Go rolling spend windows across all devices |
+| `Today / Yesterday / Last 30 Days` | Local hosted token usage and spend from OpenCode DB  |
+| `Usage Trend`                      | 30-day local usage trend                             |
 
-Sign in to OpenCode Go or use OpenCode locally first. OpenQuota reads OpenCode's local authentication
-file and databases from its data directory. `OPENCODE_DATA_DIR` and `XDG_DATA_HOME` are respected
-when present.
+### Authentication & Local Data
 
-## Troubleshooting
+Sign in to OpenCode Go or run a local OpenCode session. OpenQuota reads authentication files and SQLite databases from the OpenCode data directory (`OPENCODE_DATA_DIR` and `XDG_DATA_HOME` are respected).
 
-- **OpenCode was not detected** — sign in to OpenCode Go or complete a local OpenCode session.
-- **Login data could not be read** — sign in to OpenCode Go again.
-- **Data directory could not be read** — check the configured data directory and its permissions.
-- **Local usage unavailable** — check that the OpenCode data directory and database are readable,
-  then refresh.
+---
+
+## 简体中文
+
+### 概述
+
+OpenQuota 同时整合 OpenCode Go 的跨设备云端限额窗口与本地 OpenCode 数据库记录的会话消耗历史。
+
+### 监控指标
+
+| 指标                               | 说明                                       |
+| ---------------------------------- | ------------------------------------------ |
+| `Session` / `Weekly` / `Monthly`   | OpenCode Go 的滚动会话、周度与月度消费限额 |
+| `Today / Yesterday / Last 30 Days` | 从本地 OpenCode 数据库汇总的 Token 与费用  |
+| `Usage Trend`（用量趋势）          | 近 30 天本地用量趋势图                     |
+
+### 认证与本地数据
+
+登录 OpenCode Go 或在本地运行一次 OpenCode 会话即可自动识别；支持读取 `OPENCODE_DATA_DIR` 与 `XDG_DATA_HOME` 指定的自定义数据目录。

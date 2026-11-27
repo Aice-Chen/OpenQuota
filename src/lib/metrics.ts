@@ -11,6 +11,7 @@ export class ProviderCatalogIndex {
   readonly #metricsById: Map<string, MetricDefinition>;
   readonly #apiKeyProviderIds: Set<string>;
   readonly #multiAccountProviderIds: Set<string>;
+  readonly #folderImportProviderIds: Set<string>;
   readonly #removableProviderIds: Set<string>;
 
   constructor(catalog: ProviderCatalog) {
@@ -19,6 +20,7 @@ export class ProviderCatalogIndex {
     this.#metricsById = new Map();
     this.#apiKeyProviderIds = new Set(catalog.apiKeyProviderIds ?? []);
     this.#multiAccountProviderIds = new Set(catalog.multiAccountProviderIds ?? []);
+    this.#folderImportProviderIds = new Set(catalog.folderImportProviderIds ?? []);
     this.#removableProviderIds = new Set(catalog.removableProviderIds ?? []);
 
     for (const provider of catalog.providers) {
@@ -59,6 +61,10 @@ export class ProviderCatalogIndex {
 
   supportsMultiAccount(id: string) {
     return this.#multiAccountProviderIds.has(id);
+  }
+
+  supportsFolderImport(id: string) {
+    return this.#folderImportProviderIds.has(id);
   }
 
   isRemovable(id: string) {

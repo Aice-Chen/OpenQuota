@@ -14,9 +14,10 @@ use tauri_plugin_opener::OpenerExt;
 use crate::{
     apply_shortcut_change, autostart_is_enabled, child_process,
     desktop_integration::DesktopIntegration,
-    models::{AppSettings, SettingsViewState},
+    models::{AppSettings, PricingStatus, SettingsViewState},
     notifications::{finish_refresh, permission as notification_permission},
     pacing::NotificationEvaluator,
+    pricing::PricingStore,
     providers::{detect_local_credentials, ProviderRegistry},
     service::ProviderService,
     set_autostart,
@@ -489,6 +490,39 @@ pub fn open_notification_settings() -> Result<(), String> {
 #[tauri::command]
 pub fn get_log_path() -> String {
     crate::logging::log_path().to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+pub fn get_pricing_status(pricing: State<'_, Arc<PricingStore>>) -> PricingStatus {
+    pricing.status()
+}
+
+#[tauri::command]
+pub async fn refresh_pricing(
+    app: AppHandle,
+    pricing: State<'_, Arc<PricingStore>>,
+    service: State<'_, Arc<ProviderService>>,
+    settings: State<'_, Arc<SettingsService>>,
+    notifications: State<'_, Arc<NotificationEvaluator>>,
+) -> Result<PricingStatus, String> {
+    let pricing = pricing.inner().clone();
+    let status = tauri::async_runtime::spawn_blocking(move || pricing.force_refresh())
+        .await
+        .map_err(|_| {
+            "Could not refresh pricing catalogs. Check your internet connection.".to_owned()
+        })??;
+    let enabled = settings.enabled_provider_ids();
+    if !enabled.is_empty() {
+        let progress_app = app.clone();
+        let usage = service
+            .refresh_enabled_with_progress(&enabled, true, move |state| {
+                let _ = progress_app.emit("usage-state", state);
+            })
+            .await;
+        let _ = app.emit("usage-state", &usage);
+        finish_refresh(&app, &usage, &settings, &notifications);
+    }
+    Ok(status)
 }
 
 #[tauri::command]

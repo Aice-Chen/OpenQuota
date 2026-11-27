@@ -15,9 +15,9 @@
     "MODEL_PLACEHOLDER_M9",
     "MODEL_PLACEHOLDER_M12"
   ],
-  "sessionAliases": ["5h", "5hr", "5-hour", "five-hour", "five hour", "session"],
-  "weeklyAliases": ["weekly", "week", "7d", "7-day", "7-days"],
-  "dailyAliases": ["daily", "day", "24h", "24hr", "1d"],
+  "sessionAliases": ["5h", "5hr", "5-hour", "five-hour", "five hour", "session", "5 小时", "5小时"],
+  "weeklyAliases": ["weekly", "week", "7d", "7-day", "7-days", "每周"],
+  "dailyAliases": ["daily", "day", "24h", "24hr", "1d", "每日"],
   "geminiKeywords": ["gemini"],
   "claudeKeywords": ["3p", "third-party", "claude", "gpt"]
 }

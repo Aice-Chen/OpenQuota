@@ -26,25 +26,20 @@ struct CreditsConfig {
 pub fn map_credits(response: &GrokResponse) -> Result<GrokMetrics, GrokError> {
     require_success(response.status)?;
     let config = decode_credits(&response.body)?;
-    let status_metrics = vec![StatusMetric {
-        id: "payAsYouGo".into(),
-        label: "Pay as you go".into(),
-        text: if config.on_demand_cap > 0.0 {
-            format!("{} cap", format_units(config.on_demand_cap))
-        } else {
-            "Disabled".into()
-        },
-        tone: if config.on_demand_cap > 0.0 {
-            StatusTone::Positive
-        } else {
-            StatusTone::Neutral
-        },
-        subtitle: None,
-    }];
+    let status_metrics = (config.on_demand_cap > 0.0)
+        .then(|| StatusMetric {
+            id: "payAsYouGo".into(),
+            label: "Pay as you go".into(),
+            text: format!("{} cap", format_units(config.on_demand_cap)),
+            tone: StatusTone::Positive,
+            subtitle: None,
+        })
+        .into_iter()
+        .collect();
     let quotas = (config.period_type == WEEKLY_PERIOD_TYPE)
         .then(|| QuotaWindow {
             id: "weekly".into(),
-            label: "Weekly".into(),
+            label: "Grok · Week".into(),
             used_percent: config.used_percent.clamp(0.0, 100.0),
             resets_at: Some(config.period_end),
             period_seconds: config
@@ -193,7 +188,7 @@ mod tests {
     }
 
     #[test]
-    fn captured_weekly_payload_maps_meter_and_disabled_status() {
+    fn captured_weekly_payload_maps_meter_and_omits_disabled_status() {
         let mapped = map_credits(&response(captured())).unwrap();
 
         assert_eq!(mapped.quotas.len(), 1);
@@ -205,8 +200,7 @@ mod tests {
             weekly.resets_at.unwrap().to_rfc3339(),
             "2026-07-07T21:36:52.140114+00:00"
         );
-        assert_eq!(mapped.status_metrics[0].text, "Disabled");
-        assert_eq!(mapped.status_metrics[0].tone, StatusTone::Neutral);
+        assert!(mapped.status_metrics.is_empty());
     }
 
     #[test]
@@ -232,7 +226,7 @@ mod tests {
         .unwrap();
 
         assert!(mapped.quotas.is_empty());
-        assert_eq!(mapped.status_metrics[0].text, "Disabled");
+        assert!(mapped.status_metrics.is_empty());
     }
 
     #[test]

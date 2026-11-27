@@ -34,7 +34,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         metrics: vec![
             MetricDefinition::quota(
                 "devin.daily",
-                "Daily",
+                "Devin · Day",
                 "daily",
                 false,
                 true,
@@ -44,7 +44,7 @@ pub(crate) fn definition() -> ProviderDefinition {
             ),
             MetricDefinition::quota(
                 "devin.weekly",
-                "Weekly",
+                "Devin · Week",
                 "weekly",
                 false,
                 true,

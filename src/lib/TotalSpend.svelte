@@ -40,7 +40,7 @@
     return formatSpendValue(value, settings.totalSpendMetric);
   }
   function ringCenter(value: number | null) {
-    if (value === null) return { primary: '—', unit: '' };
+    if (value === null) return '—';
     return totalSpendRingCenter(value, settings.totalSpendMetric);
   }
   function centerTooltip(value: number | null) {
@@ -71,7 +71,7 @@
   class="total-spend-section"
   aria-label={t('spend.totalSpend')}
   data-total-spend
-  style={`--total-card-padding-x:${TOTAL_SPEND_GEOMETRY.cardPaddingX}px;--total-card-padding-y:${TOTAL_SPEND_GEOMETRY.cardPaddingY}px;--total-switcher-height:${TOTAL_SPEND_GEOMETRY.switcherHeight}px;--total-period-size:${TOTAL_SPEND_GEOMETRY.periodFontSize}px;--total-body-gap:${TOTAL_SPEND_GEOMETRY.bodyGap}px;--total-legend-gap:${TOTAL_SPEND_GEOMETRY.legendGap}px;--total-ring-size:${TOTAL_SPEND_GEOMETRY.ringDiameter}px;--total-center-size:${TOTAL_SPEND_GEOMETRY.centerFontSize}px;--total-center-unit-size:${TOTAL_SPEND_GEOMETRY.centerUnitFontSize}px;--total-legend-size:${TOTAL_SPEND_GEOMETRY.legendFontSize}px;`}
+  style={`--total-card-padding-x:${TOTAL_SPEND_GEOMETRY.cardPaddingX}px;--total-card-padding-y:${TOTAL_SPEND_GEOMETRY.cardPaddingY}px;--total-switcher-height:${TOTAL_SPEND_GEOMETRY.switcherHeight}px;--total-period-size:${TOTAL_SPEND_GEOMETRY.periodFontSize}px;--total-body-gap:${TOTAL_SPEND_GEOMETRY.bodyGap}px;--total-legend-gap:${TOTAL_SPEND_GEOMETRY.legendGap}px;--total-ring-size:${TOTAL_SPEND_GEOMETRY.ringDiameter}px;--total-center-size:${TOTAL_SPEND_GEOMETRY.centerFontSize}px;--total-legend-size:${TOTAL_SPEND_GEOMETRY.legendFontSize}px;`}
 >
   <div class="total-card__header">
     <div class="total-card__title">
@@ -142,9 +142,7 @@
             {/each}
           </svg>
           <div class="spend-ring__label" data-tooltip={centerTooltip(projection.centerValue)}>
-            <strong>{ringCenter(projection.centerValue).primary}</strong><span
-              >{ringCenter(projection.centerValue).unit}</span
-            >
+            <strong>{ringCenter(projection.centerValue)}</strong>
           </div>
         </div>
         <div class="spend-legend">
@@ -260,7 +258,6 @@
       white-space: nowrap;
     }
 
-    .spend-ring span,
     .spend-legend small {
       color: var(--secondary);
       font-size: 8px;
@@ -325,9 +322,9 @@
     }
 
     .total-card__header {
-      min-height: 24px;
+      min-height: 22px;
       margin-bottom: 4px;
-      padding: 0 4px 2px;
+      padding: 0 2px;
     }
 
     .total-card__title {
@@ -383,7 +380,7 @@
 
     .total-card {
       margin: 0;
-      padding: var(--total-card-padding-y) var(--total-card-padding-x);
+      padding: 11px var(--total-card-padding-x);
     }
 
     .period-switcher {
@@ -406,29 +403,25 @@
     }
 
     .total-card__body {
-      gap: var(--total-legend-gap);
-      padding-top: var(--total-body-gap);
+      gap: 16px;
+      padding-top: 10px;
     }
 
     .spend-ring {
-      width: var(--total-ring-size);
-      height: var(--total-ring-size);
-      flex-basis: var(--total-ring-size);
+      width: 96px;
+      height: 96px;
+      flex-basis: 96px;
       padding: 0;
     }
 
     .spend-ring strong {
-      max-width: 68px;
+      max-width: 66px;
       font-size: var(--total-center-size);
-    }
-
-    .spend-ring span {
-      font-size: var(--total-center-unit-size);
     }
 
     .spend-legend {
       align-content: center;
-      gap: 7px 8px;
+      gap: 6px 8px;
       font-size: var(--total-legend-size);
     }
 
@@ -457,31 +450,49 @@
     }
 
     :root[data-density='compact'] .total-card {
-      padding: 10px 12px;
+      padding: 8px 12px;
+    }
+
+    :root[data-density='compact'] .period-switcher {
+      height: 24px;
+      padding: 2px;
+    }
+
+    :root[data-density='compact'] .period-switcher__selection {
+      top: 2px;
+      bottom: 2px;
+      left: 2px;
+      width: calc((100% - 4px) / 3);
     }
 
     :root[data-density='compact'] .period-switcher button {
-      min-height: 21px;
-      padding: 3px 10px;
+      min-height: 20px;
+      padding: 0 10px;
     }
 
     :root[data-density='compact'] .total-card__body {
-      gap: 14px;
-      padding-top: 8px;
+      gap: 12px;
+      padding-top: 6px;
     }
 
     :root[data-density='compact'] .spend-ring {
-      width: 88px;
-      height: 88px;
-      flex-basis: 88px;
+      width: 82px;
+      height: 82px;
+      flex-basis: 82px;
     }
 
     :root[data-density='compact'] .spend-ring strong {
-      max-width: 58px;
+      max-width: 54px;
+      font-size: 13px;
+    }
+
+    :root[data-density='compact'] .spend-legend {
+      gap: 5px 8px;
+      font-size: 11.5px;
     }
 
     :root[data-density='compact'] .total-card__empty {
-      min-height: 64px;
+      min-height: 60px;
     }
   }
 </style>

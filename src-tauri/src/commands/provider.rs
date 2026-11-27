@@ -1,6 +1,6 @@
 use std::{collections::HashSet, sync::Arc};
 
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
@@ -9,11 +9,14 @@ use crate::{
     models::{ApiKeyMutationOutcome, ApiKeyStatus, ProviderApiKeyState, ProviderLink},
     notifications::finish_refresh,
     pacing::NotificationEvaluator,
-    providers::{antigravity, provider_family, ProviderRegistry, UsageProvider},
+    popup::PopupDismissGuard,
+    providers::{ProviderRegistry, UsageProvider},
     service::ProviderService,
     settings::SettingsService,
     storage::Storage,
-    tray_presentation, AppDataDir,
+    tray_presentation,
+    window::MAIN_WINDOW,
+    AppDataDir,
 };
 
 fn resolve_provider_link(
@@ -22,7 +25,9 @@ fn resolve_provider_link(
     link_index: usize,
 ) -> Result<ProviderLink, String> {
     registry
-        .definition(provider_id)
+        .runtime(provider_id)
+        .map(|runtime| runtime.definition())
+        .or_else(|| registry.definition(provider_id))
         .and_then(|provider| provider.links.get(link_index).cloned())
         .ok_or_else(|| "That provider link is unavailable.".to_owned())
 }
@@ -300,11 +305,10 @@ pub async fn add_provider_account(
     label: Option<String>,
     credential: Option<String>,
 ) -> Result<BootstrapState, String> {
-    if !registry.supports_multi_account_management(&provider_id) {
-        return Err("That provider does not support managing additional accounts.".to_owned());
-    }
-    let family = provider_family(&provider_id).to_owned();
-    if family != "antigravity" {
+    let runtime = registry
+        .runtime(&provider_id)
+        .ok_or_else(|| "Unknown provider.".to_owned())?;
+    if !runtime.supports_multi_account_management() {
         return Err("That provider does not support managing additional accounts.".to_owned());
     }
 
@@ -321,8 +325,8 @@ pub async fn add_provider_account(
         .collect::<HashSet<_>>();
     let storage_for_add = storage.inner().clone();
     let data_dir_for_add = app_data_dir.0.clone();
-    let added = tauri::async_runtime::spawn_blocking(move || {
-        antigravity::create_account(
+    let added_list = tauri::async_runtime::spawn_blocking(move || {
+        runtime.add_accounts(
             &storage_for_add,
             &data_dir_for_add,
             &existing_ids,
@@ -333,28 +337,51 @@ pub async fn add_provider_account(
     .await
     .map_err(|_| "Account metadata could not be saved.".to_owned())??;
 
-    let added_provider_id = added.provider_id.clone();
-    let catalog = match registry.register(added.runtime) {
-        Ok(catalog) => catalog,
-        Err(error) => {
-            let _ = antigravity::remove_account(&storage, &app_data_dir.0, &added_provider_id);
-            return Err(error.to_string());
-        }
-    };
-    service.register_provider(&added_provider_id);
-    let updated_settings = match settings.register_account_provider(
-        &added_provider_id,
-        added.custom_name.as_deref(),
-        true,
-    ) {
-        Ok(updated) => updated,
-        Err(error) => {
-            let _ = registry.unregister(&added_provider_id);
-            service.unregister_provider(&added_provider_id);
-            let _ = antigravity::remove_account(&storage, &app_data_dir.0, &added_provider_id);
-            return Err(error);
-        }
-    };
+    let mut registered_ids = Vec::<String>::with_capacity(added_list.len());
+    let mut registered_runtimes = Vec::<Arc<dyn UsageProvider>>::with_capacity(added_list.len());
+    let mut catalog = registry.catalog();
+    let mut updated_settings = settings.get();
+
+    for added in added_list {
+        let added_provider_id = added.provider_id.clone();
+        let added_runtime = added.runtime.clone();
+        catalog = match registry.register(added.runtime) {
+            Ok(next_catalog) => next_catalog,
+            Err(error) => {
+                let _ = added_runtime.remove_account(&storage, &app_data_dir.0);
+                for (prev_id, prev_rt) in registered_ids.iter().zip(registered_runtimes.iter()) {
+                    let _ = registry.unregister(prev_id);
+                    service.unregister_provider(prev_id);
+                    let _ = settings.unregister_account_provider(prev_id);
+                    let _ = prev_rt.remove_account(&storage, &app_data_dir.0);
+                }
+                return Err(error.to_string());
+            }
+        };
+        service.register_provider(&added_provider_id);
+        updated_settings = match settings.register_account_provider(
+            &added_provider_id,
+            added.custom_name.as_deref(),
+            true,
+        ) {
+            Ok(updated) => updated,
+            Err(error) => {
+                let _ = registry.unregister(&added_provider_id);
+                service.unregister_provider(&added_provider_id);
+                let _ = added_runtime.remove_account(&storage, &app_data_dir.0);
+                for (prev_id, prev_rt) in registered_ids.iter().zip(registered_runtimes.iter()) {
+                    let _ = registry.unregister(prev_id);
+                    service.unregister_provider(prev_id);
+                    let _ = settings.unregister_account_provider(prev_id);
+                    let _ = prev_rt.remove_account(&storage, &app_data_dir.0);
+                }
+                return Err(error);
+            }
+        };
+        crate::app_info!("config", "added account provider {added_provider_id}");
+        registered_ids.push(added_provider_id);
+        registered_runtimes.push(added_runtime);
+    }
 
     let usage = service.state();
     let settings_view = settings_view_state(&app, &settings);
@@ -369,9 +396,10 @@ pub async fn add_provider_account(
     let refresh_service = service.inner().clone();
     let refresh_settings = settings.inner().clone();
     let refresh_notifications = notifications.inner().clone();
-    let refresh_provider_id = added_provider_id.clone();
     tauri::async_runtime::spawn(async move {
-        refresh_service.refresh(&refresh_provider_id, true).await;
+        for refresh_provider_id in registered_ids {
+            refresh_service.refresh(&refresh_provider_id, true).await;
+        }
         let next_usage = refresh_service.state();
         let _ = refresh_app.emit("usage-state", &next_usage);
         finish_refresh(
@@ -382,7 +410,6 @@ pub async fn add_provider_account(
         );
     });
 
-    crate::app_info!("config", "added account provider {added_provider_id}");
     Ok(BootstrapState {
         usage,
         settings: settings_view,
@@ -402,10 +429,10 @@ pub async fn remove_provider_account(
     notifications: State<'_, Arc<NotificationEvaluator>>,
     provider_id: String,
 ) -> Result<BootstrapState, String> {
-    if !registry.is_removable_account(&provider_id) {
-        return Err("That account cannot be removed.".to_owned());
-    }
-    if provider_family(&provider_id) != "antigravity" {
+    let runtime = registry
+        .runtime(&provider_id)
+        .ok_or_else(|| "That account cannot be removed.".to_owned())?;
+    if !runtime.is_removable_account() {
         return Err("That account cannot be removed.".to_owned());
     }
 
@@ -413,24 +440,35 @@ pub async fn remove_provider_account(
     let command_guard = settings.lock_command_mutation().await;
     settings.record_provider_credential_mutation();
 
+    let companion_ids = runtime.companion_account_ids_on_remove(&storage);
     let storage_for_remove = storage.inner().clone();
     let data_dir_for_remove = app_data_dir.0.clone();
-    let provider_for_remove = provider_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        antigravity::remove_account(
-            &storage_for_remove,
-            &data_dir_for_remove,
-            &provider_for_remove,
-        )
+        runtime.remove_account(&storage_for_remove, &data_dir_for_remove)
     })
     .await
     .map_err(|_| "Account metadata could not be removed.".to_owned())??;
 
-    let catalog = registry
+    let mut catalog = registry
         .unregister(&provider_id)
         .map_err(|error| error.to_string())?;
     service.unregister_provider(&provider_id);
-    let updated_settings = settings.unregister_account_provider(&provider_id)?;
+    let mut updated_settings = settings.unregister_account_provider(&provider_id)?;
+
+    for companion_id in companion_ids {
+        if let Some(companion_runtime) = registry.runtime(&companion_id) {
+            if companion_runtime.is_removable_account() {
+                let _ = companion_runtime.remove_account(&storage, &app_data_dir.0);
+                if let Ok(next_catalog) = registry.unregister(&companion_id) {
+                    catalog = next_catalog;
+                }
+                service.unregister_provider(&companion_id);
+                if let Ok(next_settings) = settings.unregister_account_provider(&companion_id) {
+                    updated_settings = next_settings;
+                }
+            }
+        }
+    }
     notifications.prune(&updated_settings);
 
     let usage = service.state();
@@ -448,6 +486,207 @@ pub async fn remove_provider_account(
         settings: settings_view,
         catalog,
     })
+}
+
+pub async fn sync_dynamic_provider_accounts(app: &AppHandle) {
+    let Some(registry) = app.try_state::<Arc<ProviderRegistry>>() else {
+        return;
+    };
+    let Some(service) = app.try_state::<Arc<ProviderService>>() else {
+        return;
+    };
+    let Some(settings) = app.try_state::<Arc<SettingsService>>() else {
+        return;
+    };
+    let Some(storage) = app.try_state::<Arc<Storage>>() else {
+        return;
+    };
+    let Some(app_data_dir) = app.try_state::<AppDataDir>() else {
+        return;
+    };
+
+    let multi_ids = registry.catalog().multi_account_provider_ids;
+    if multi_ids.is_empty() {
+        return;
+    }
+
+    let mut existing_ids = registry
+        .catalog()
+        .providers
+        .into_iter()
+        .map(|provider| provider.id)
+        .collect::<HashSet<_>>();
+    let mut existing_identities = registry.all_account_identities();
+    let mut discovered = Vec::new();
+
+    for manager_id in multi_ids {
+        let Some(runtime) = registry.runtime(&manager_id) else {
+            continue;
+        };
+        let storage_clone = storage.inner().clone();
+        let data_dir_clone = app_data_dir.0.clone();
+        let ids_snapshot = existing_ids.clone();
+        let identities_snapshot = existing_identities.clone();
+        if let Ok(batch) = tauri::async_runtime::spawn_blocking(move || {
+            runtime.sync_dynamic_accounts(
+                &storage_clone,
+                &data_dir_clone,
+                &ids_snapshot,
+                &identities_snapshot,
+            )
+        })
+        .await
+        {
+            for item in batch {
+                existing_ids.insert(item.provider_id.clone());
+                if let Some(id_key) = item.runtime.account_identity() {
+                    existing_identities.insert(id_key.to_owned());
+                }
+                discovered.push(item);
+            }
+        }
+    }
+
+    if discovered.is_empty() {
+        return;
+    }
+
+    let _credential_guard = settings.lock_credential_mutation().await;
+    let _command_guard = settings.lock_command_mutation().await;
+    let mut any_registered = false;
+    let mut latest_catalog = None;
+    let mut latest_settings = None;
+
+    for added in discovered {
+        let added_id = added.provider_id.clone();
+        if let Ok(next_catalog) = registry.register(added.runtime) {
+            service.register_provider(&added_id);
+            if let Ok(updated) =
+                settings.register_account_provider(&added_id, added.custom_name.as_deref(), true)
+            {
+                any_registered = true;
+                latest_catalog = Some(next_catalog);
+                latest_settings = Some(updated);
+                crate::app_info!("config", "dynamically synced account provider {added_id}");
+            } else {
+                let _ = registry.unregister(&added_id);
+                service.unregister_provider(&added_id);
+            }
+        }
+    }
+
+    if any_registered {
+        if let Some(catalog) = latest_catalog {
+            let _ = app.emit("catalog-state", &catalog);
+        }
+        let settings_view = settings_view_state(app, &settings);
+        let _ = app.emit("settings-state", &settings_view);
+        if let Some(updated) = latest_settings {
+            tray_presentation::update(app, &service.state(), &updated, settings.registry());
+        }
+    }
+}
+
+struct ModalDismissScope<'a> {
+    guard: &'a PopupDismissGuard,
+}
+
+impl<'a> ModalDismissScope<'a> {
+    fn enter(guard: &'a PopupDismissGuard) -> Self {
+        guard.begin_modal();
+        Self { guard }
+    }
+}
+
+impl Drop for ModalDismissScope<'_> {
+    fn drop(&mut self) {
+        self.guard.end_modal();
+    }
+}
+
+#[tauri::command]
+pub async fn pick_account_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let guard = app.state::<PopupDismissGuard>();
+    let _modal_scope = ModalDismissScope::enter(guard.inner());
+    #[cfg(target_os = "windows")]
+    let parent_hwnd = app
+        .get_webview_window(MAIN_WINDOW)
+        .and_then(|window| window.hwnd().ok())
+        .map(|hwnd| hwnd.0 as isize)
+        .unwrap_or(0);
+    #[cfg(not(target_os = "windows"))]
+    let parent_hwnd = 0_isize;
+
+    let selected = pick_folder_native(parent_hwnd).await;
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = window.set_focus();
+    }
+    selected
+}
+
+#[cfg(target_os = "windows")]
+async fn pick_folder_native(parent_hwnd: isize) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use windows::{
+            core::PWSTR,
+            Win32::{
+                Foundation::{ERROR_CANCELLED, HWND},
+                System::Com::{
+                    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+                },
+                UI::Shell::{
+                    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+                    FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+                },
+            },
+        };
+
+        std::thread::spawn(move || unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let should_uninit = hr.is_ok();
+            let result = (|| -> Result<Option<String>, String> {
+                let dialog: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                        .map_err(|_| "Folder picker is unavailable.".to_owned())?;
+                let options = dialog
+                    .GetOptions()
+                    .map_err(|_| "Folder picker is unavailable.".to_owned())?;
+                dialog
+                    .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                    .map_err(|_| "Folder picker is unavailable.".to_owned())?;
+                let owner = HWND(parent_hwnd as *mut core::ffi::c_void);
+                if let Err(err) = dialog.Show(Some(owner)) {
+                    if err.code() == ERROR_CANCELLED.to_hresult() {
+                        return Ok(None);
+                    }
+                    return Ok(None);
+                }
+                let item = dialog
+                    .GetResult()
+                    .map_err(|_| "Selected folder could not be read.".to_owned())?;
+                let raw_path: PWSTR = item
+                    .GetDisplayName(SIGDN_FILESYSPATH)
+                    .map_err(|_| "Selected folder could not be read.".to_owned())?;
+                let path_string = raw_path.to_string().ok();
+                CoTaskMemFree(Some(raw_path.0 as *const core::ffi::c_void));
+                Ok(path_string)
+            })();
+            if should_uninit {
+                CoUninitialize();
+            }
+            result
+        })
+        .join()
+        .map_err(|_| "Folder picker stopped unexpectedly.".to_owned())?
+    })
+    .await
+    .map_err(|_| "Folder picker stopped unexpectedly.".to_owned())?
+}
+
+#[cfg(not(target_os = "windows"))]
+async fn pick_folder_native(_parent_hwnd: isize) -> Result<Option<String>, String> {
+    Ok(None)
 }
 
 #[cfg(test)]

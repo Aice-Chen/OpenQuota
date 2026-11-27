@@ -163,7 +163,9 @@
         >
       </div>
       {#if availabilityError}
-        <div class="api-key-error availability-error" role="alert">{availabilityError}</div>
+        <div class="ui-inline-alert ui-inline-alert--error availability-error" role="alert">
+          <Icon name="alert-circle" size={13} strokeWidth={2.1} /><span>{availabilityError}</span>
+        </div>
       {/if}
       {#if open}
         <div class="api-key-editor">
@@ -267,8 +269,12 @@
               {/if}
             {/if}
           {/key}
-          {#if error}<div class="api-key-error" role="alert">{error}</div>{/if}
-          {#if notice}<div class="api-key-notice" role="status">{notice}</div>{/if}
+          {#if error}<div class="ui-inline-alert ui-inline-alert--error" role="alert">
+              <Icon name="alert-circle" size={13} strokeWidth={2.1} /><span>{error}</span>
+            </div>{/if}
+          {#if notice}<div class="ui-inline-alert ui-inline-alert--info" role="status">
+              <Icon name="about" size={13} strokeWidth={2.1} /><span>{notice}</span>
+            </div>{/if}
         </div>
       {/if}
     </div>
@@ -448,22 +454,6 @@
     color: var(--tray);
     background: var(--error);
     font-weight: 600;
-  }
-
-  .api-key-error {
-    padding: 6px 7px;
-    border-radius: 7px;
-    color: var(--error);
-    background: var(--error-bg);
-    font-size: 10px;
-  }
-
-  .api-key-notice {
-    padding: 6px 7px;
-    border-radius: 7px;
-    color: var(--text);
-    background: var(--button-hover);
-    font-size: 10px;
   }
 
   .availability-error {

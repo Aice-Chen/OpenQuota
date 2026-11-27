@@ -57,6 +57,47 @@ pub(super) fn map_usage(body: &Value) -> Result<CopilotMappedUsage, CopilotError
             quotas.push(quota);
         }
     }
+    if let Some(snapshots) = snapshots {
+        let mut extra_keys = snapshots
+            .keys()
+            .filter(|key| {
+                !matches!(
+                    key.as_str(),
+                    "premium_interactions" | "premium_requests" | "chat" | "completions"
+                )
+            })
+            .collect::<Vec<_>>();
+        extra_keys.sort();
+        for key in extra_keys {
+            let Some(snapshot) = snapshots.get(key) else {
+                continue;
+            };
+            let label = key
+                .split(['_', '-'])
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    chars
+                        .next()
+                        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let slug = key.to_ascii_lowercase().replace('_', "-");
+            if !label.is_empty() && !slug.is_empty() {
+                if let Some(quota) = snapshot_quota(
+                    &format!("dyn:{slug}"),
+                    &label,
+                    "requests",
+                    snapshot,
+                    resets_at,
+                ) {
+                    quotas.push(quota);
+                }
+            }
+        }
+    }
 
     if quotas.is_empty() && value_metrics.is_empty() {
         let limited = body.get("limited_user_quotas").and_then(Value::as_object);

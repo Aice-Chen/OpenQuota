@@ -1,5 +1,6 @@
 <script lang="ts">
-  import type { PanelHeightMode } from './backend';
+  import { onMount } from 'svelte';
+  import { getPricingStatus, refreshPricing, type PanelHeightMode } from './backend';
   import Icon from './Icon.svelte';
   import { t, translateBackendText, translateUpdateFailure } from './i18n.svelte';
   import type { DesktopPlatform } from './platform';
@@ -7,6 +8,7 @@
   import type {
     AppSettings,
     NotificationPreferences,
+    PricingStatus,
     SettingsViewState,
     UpdateFailure,
   } from './types';
@@ -45,11 +47,46 @@
   }: Props = $props();
   let recording = $state(false);
   let logActionError = $state<string | null>(null);
+  let pricingStatus = $state<PricingStatus | null>(null);
+  let refreshingPricing = $state(false);
+  let pricingMessage = $state<string | null>(null);
+  let pricingError = $state<string | null>(null);
   let customUpdateSource = $state(false);
   let updateEndpointDraft = $state('');
   let updateEndpointInvalid = $state(false);
   let lastSavedUpdateEndpoint: string | null | undefined;
   const settings = $derived(settingsView.settings);
+
+  onMount(() => {
+    void getPricingStatus()
+      .then((status) => {
+        if (status && typeof status.modelCount === 'number') {
+          pricingStatus = status;
+        }
+      })
+      .catch(() => undefined);
+  });
+
+  async function handleRefreshPricing() {
+    if (refreshingPricing) return;
+    refreshingPricing = true;
+    pricingError = null;
+    pricingMessage = null;
+    try {
+      const updated = await refreshPricing();
+      pricingStatus = updated;
+      pricingMessage = t('settings.modelPricingUpdated', { count: updated.modelCount });
+    } catch (cause) {
+      pricingError =
+        typeof cause === 'string'
+          ? translateBackendText(cause)
+          : cause instanceof Error && cause.message
+            ? translateBackendText(cause.message)
+            : t('settings.modelPricingFailed');
+    } finally {
+      refreshingPricing = false;
+    }
+  }
   $effect(() => {
     const saved = settings.updateEndpoint ?? null;
     if (saved !== lastSavedUpdateEndpoint) {
@@ -180,9 +217,17 @@
 </script>
 
 <section class="screen settings-screen" aria-label={t('common.settings')}>
-  {#if settingsView.integrationError}<p class="notice" role="alert">
-      {translateBackendText(settingsView.integrationError)}
-    </p>{/if}
+  {#if settingsView.integrationError}<div
+      class="ui-callout ui-callout--warning settings-top-alert"
+      role="alert"
+    >
+      <span class="ui-callout__icon" aria-hidden="true"
+        ><Icon name="warning" size={14} strokeWidth={2} /></span
+      >
+      <span class="ui-callout__body"
+        ><strong>{translateBackendText(settingsView.integrationError)}</strong></span
+      >
+    </div>{/if}
 
   {#if settingsView.platformSummary}<div class="settings-section">
       <h2>{t('settings.linux')}</h2>
@@ -374,6 +419,18 @@
       />
     </div>
     <div class="setting-row">
+      <span><b>{t('settings.accountDisplay')}</b></span><SelectMenu
+        label={t('settings.accountDisplay')}
+        value={settings.accountDisplay ?? 'first'}
+        options={[
+          { value: 'first', label: t('settings.accountDisplayFirst') },
+          { value: 'lowestAvailable', label: t('settings.accountDisplayLowest') },
+          { value: 'active', label: t('settings.accountDisplayActive') },
+        ]}
+        onChange={(value) => patch({ accountDisplay: value as AppSettings['accountDisplay'] })}
+      />
+    </div>
+    <div class="setting-row">
       <span><b>{t('settings.resetTimes')}</b></span><SelectMenu
         label={t('settings.resetTimes')}
         value={settings.resetDisplay}
@@ -403,7 +460,9 @@
   <div class="settings-section">
     <h2>
       {t('settings.notifications')}
-      {#if notificationsNeedAttention}<span class="permission-warning">!</span>{/if}
+      {#if notificationsNeedAttention}<span class="permission-warning" aria-hidden="true"
+          ><Icon name="warning" size={12} strokeWidth={2.1} /></span
+        >{/if}
     </h2>
     <label class="setting-row"
       ><span
@@ -449,28 +508,32 @@
     >
     {#if notificationsNeedAttention}
       <div class="notification-actions">
-        <div class="notification-attention" role="status">
-          <span
-            ><b
+        <div class="ui-callout ui-callout--warning" role="status">
+          <span class="ui-callout__icon" aria-hidden="true"
+            ><Icon name="warning" size={14} strokeWidth={2} /></span
+          >
+          <span class="ui-callout__body"
+            ><strong
               >{settingsView.notificationPermission === 'denied'
                 ? t('settings.notificationsBlocked')
-                : t('settings.permissionRequired')}</b
+                : t('settings.permissionRequired')}</strong
             ><small
               >{settingsView.notificationPermission === 'denied'
                 ? t('settings.enableNotificationsSystem')
                 : t('settings.allowNotificationsAbove')}</small
             ></span
           >
-          <button
-            class="secondary-button"
-            type="button"
-            onclick={settingsView.notificationPermission === 'denied'
-              ? onOpenNotificationSettings
-              : onRequestNotifications}
-            >{settingsView.notificationPermission === 'denied'
-              ? t('settings.openSettings')
-              : t('settings.allow')}</button
-          >
+          <span class="ui-callout__actions">
+            <button
+              type="button"
+              onclick={settingsView.notificationPermission === 'denied'
+                ? onOpenNotificationSettings
+                : onRequestNotifications}
+              >{settingsView.notificationPermission === 'denied'
+                ? t('settings.openSettings')
+                : t('settings.allow')}</button
+            >
+          </span>
         </div>
       </div>
     {/if}
@@ -478,6 +541,31 @@
 
   <div class="settings-section">
     <h2>{t('settings.advanced')}</h2>
+    <div class="setting-row">
+      <span
+        ><b>{t('settings.modelPricing')}</b>{#if pricingStatus}<small
+            >{t('settings.modelPricingSummary', { count: pricingStatus.modelCount })}</small
+          >{/if}</span
+      ><button
+        class="secondary-button"
+        type="button"
+        disabled={refreshingPricing}
+        onclick={() => void handleRefreshPricing()}
+        >{refreshingPricing
+          ? t('settings.modelPricingRefreshing')
+          : t('settings.modelPricingRefresh')}</button
+      >
+    </div>
+    {#if pricingMessage}<div class="settings-alert-slot">
+        <div class="ui-inline-alert ui-inline-alert--info" role="status">
+          <Icon name="about" size={13} strokeWidth={2.1} /><span>{pricingMessage}</span>
+        </div>
+      </div>{/if}
+    {#if pricingError}<div class="settings-alert-slot">
+        <div class="ui-inline-alert ui-inline-alert--error" role="alert">
+          <Icon name="alert-circle" size={13} strokeWidth={2.1} /><span>{pricingError}</span>
+        </div>
+      </div>{/if}
     <div class="setting-row">
       <span><b>{t('settings.logLevel')}</b></span><SelectMenu
         label={t('settings.logLevel')}
@@ -501,9 +589,11 @@
         >{revealLogLabel}</button
       >
     </div>
-    {#if logActionError}<p class="settings-note log-action-error" role="alert">
-        {logActionError}
-      </p>{/if}
+    {#if logActionError}<div class="settings-alert-slot">
+        <div class="ui-inline-alert ui-inline-alert--error" role="alert">
+          <Icon name="alert-circle" size={13} strokeWidth={2.1} /><span>{logActionError}</span>
+        </div>
+      </div>{/if}
     <div class="setting-row setting-row--button">
       <button
         class="secondary-button settings-wide-button settings-reset-button"
@@ -575,8 +665,15 @@
       >
     </div>
     {#if updateError}{@const localizedUpdateError = translateUpdateFailure(updateError)}
-      <div class="settings-update-error" role="alert">
-        <b>{localizedUpdateError.message}</b><small>{localizedUpdateError.action}</small>
+      <div class="settings-alert-slot">
+        <div class="ui-callout ui-callout--error" role="alert">
+          <span class="ui-callout__icon" aria-hidden="true"
+            ><Icon name="alert-circle" size={14} strokeWidth={2} /></span
+          >
+          <span class="ui-callout__body"
+            ><b>{localizedUpdateError.message}</b><small>{localizedUpdateError.action}</small></span
+          >
+        </div>
       </div>{/if}
   </div>
 
@@ -594,8 +691,14 @@
 
 <style>
   :global {
-    .settings-section {
+    .settings-top-alert {
       margin-bottom: 10px;
+    }
+
+    .settings-section {
+      margin-bottom: 14px;
+      overflow: visible;
+      background: transparent;
     }
 
     .setting-row {
@@ -604,13 +707,23 @@
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding: 6px 10px;
-      border-top: 1px solid var(--separator);
-      font-size: 11px;
+      padding: 9px 12px;
+      border: 0;
+      background: var(--card);
+      font-size: 13px;
     }
 
-    .settings-section h2 + .setting-row {
-      border-top: 0;
+    .settings-section > h2 + .setting-row {
+      border-radius: 12px 12px 0 0;
+    }
+
+    .settings-section > .setting-row:last-child,
+    .settings-section > .settings-alert-slot:last-child {
+      border-radius: 0 0 12px 12px;
+    }
+
+    .settings-section > h2 + .setting-row:last-child {
+      border-radius: 12px;
     }
 
     .setting-row > span {
@@ -621,19 +734,49 @@
     }
 
     .setting-row b {
-      font-weight: 550;
+      font-weight: 400;
+    }
+
+    .setting-row .select-menu__trigger {
+      font-size: 13px;
     }
 
     .setting-row small {
       color: var(--secondary);
-      font-size: 9px;
+      font-size: 10px;
       line-height: 12px;
     }
 
     input[type='checkbox'] {
-      width: 15px;
-      height: 15px;
-      accent-color: var(--meter-fill);
+      width: 28px;
+      height: 16px;
+      flex: 0 0 auto;
+      margin: 0;
+      appearance: none;
+      border-radius: 9px;
+      background: var(--meter-track);
+      cursor: pointer;
+      transition: background-color 160ms ease;
+    }
+
+    input[type='checkbox']::after {
+      display: block;
+      width: 12px;
+      height: 12px;
+      margin: 2px;
+      border-radius: 50%;
+      background: white;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+      content: '';
+      transition: transform 160ms ease;
+    }
+
+    input[type='checkbox']:checked {
+      background: var(--meter-fill);
+    }
+
+    input[type='checkbox']:checked::after {
+      transform: translateX(12px);
     }
 
     input[type='checkbox']:focus-visible {
@@ -703,109 +846,24 @@
     }
 
     .permission-warning {
-      display: inline-grid;
-      width: 13px;
-      height: 13px;
-      margin-left: 3px;
-      border-radius: 50%;
-      color: white;
-      background: var(--warning);
-      font-size: 8px;
-      place-items: center;
-    }
-
-    .settings-note,
-    .version-row {
-      margin: 0;
-      padding: 6px 10px 9px;
+      display: inline-flex;
+      align-items: center;
+      margin-left: 4px;
       color: var(--warning);
-      font-size: 9px;
+      vertical-align: -1.5px;
     }
 
-    .version-row {
-      padding: 3px 0 8px;
-      color: var(--tertiary);
-      text-align: center;
-    }
-
-    .settings-section {
-      margin-bottom: 14px;
-      overflow: visible;
-      background: transparent;
-    }
-
-    .settings-section > .setting-row {
-      border-top: 0;
+    .settings-alert-slot {
+      padding: 2px 12px 10px;
       background: var(--card);
     }
 
-    .settings-section > h2 + .setting-row {
-      border-radius: 12px 12px 0 0;
-    }
-
-    .settings-section > .setting-row:last-child,
-    .settings-section > .settings-note:last-child {
-      border-radius: 0 0 12px 12px;
-    }
-
-    .settings-section > h2 + .setting-row:last-child {
-      border-radius: 12px;
-    }
-
-    .setting-row {
-      min-height: 40px;
-      padding: 9px 12px;
-      border: 0;
-      font-size: 13px;
-    }
-
-    .setting-row b {
-      font-weight: 400;
-    }
-
-    .setting-row .select-menu__trigger {
-      font-size: 13px;
-    }
-
-    .setting-row small {
-      font-size: 10px;
-      line-height: 12px;
-    }
-
-    input[type='checkbox'] {
-      width: 28px;
-      height: 16px;
-      flex: 0 0 auto;
-      margin: 0;
-      appearance: none;
-      border-radius: 9px;
-      background: var(--meter-track);
-      cursor: pointer;
-      transition: background-color 160ms ease;
-    }
-
-    input[type='checkbox']::after {
-      display: block;
-      width: 12px;
-      height: 12px;
-      margin: 2px;
-      border-radius: 50%;
-      background: white;
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-      content: '';
-      transition: transform 160ms ease;
-    }
-
-    input[type='checkbox']:checked {
-      background: var(--meter-fill);
-    }
-
-    input[type='checkbox']:checked::after {
-      transform: translateX(12px);
-    }
-
     .version-row {
+      margin: 0;
+      padding: 3px 0 8px;
+      color: var(--tertiary);
       font-size: 10px;
+      text-align: center;
     }
 
     .setting-row > span:has(.setting-info) {
@@ -865,10 +923,6 @@
       font-size: 12px;
     }
 
-    .settings-note.log-action-error {
-      background: var(--card);
-    }
-
     .notification-actions {
       padding: 8px 12px 10px;
       border-top: 1px solid var(--separator);
@@ -876,63 +930,14 @@
       background: var(--card);
     }
 
-    .notification-attention {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      color: var(--warning);
-    }
-
-    .notification-attention > span {
-      display: flex;
-      min-width: 0;
-      flex: 1;
-      flex-direction: column;
-      gap: 2px;
-    }
-
-    .notification-attention b {
-      font-size: 11px;
-      font-weight: 600;
-      line-height: 13px;
-    }
-
-    .notification-attention small {
-      color: var(--secondary);
-      font-size: 9px;
-      line-height: 12px;
-    }
-
-    .notification-attention .secondary-button {
-      flex: 0 0 auto;
-    }
-
-    .settings-update-error {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      margin: 0 12px 8px;
-      padding: 8px;
-      border-radius: 8px;
-      color: var(--error);
-      background: var(--error-bg);
-    }
-
-    .settings-update-error b {
-      font-size: 11px;
-      line-height: 14px;
-    }
-
-    .settings-update-error small {
-      color: var(--error);
-      font-size: 9px;
-      line-height: 12px;
-    }
-
     :root[data-density='compact'] .setting-row {
       gap: 8px;
       padding-right: 10px;
       padding-left: 10px;
+    }
+
+    :root[data-density='compact'] .settings-alert-slot {
+      padding: 2px 10px 8px;
     }
 
     :root[data-density='compact'] .screen-cross-link {

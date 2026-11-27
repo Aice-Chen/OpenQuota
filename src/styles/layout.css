@@ -82,18 +82,6 @@
     padding: 14px 0;
   }
 
-  .notice,
-  .warning {
-    margin: 0 0 9px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    color: var(--warning);
-    background: var(--warning-bg);
-    font-size: 11px;
-    line-height: 15px;
-    user-select: text;
-  }
-
   .screen {
     min-height: 100%;
   }

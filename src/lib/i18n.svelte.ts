@@ -7,6 +7,9 @@ export type Locale = 'en' | 'zh-CN';
 export type MessageKey = keyof typeof en;
 
 const METRIC_LABELS_ZH: Record<string, string> = sharedI18n.metricLabels;
+const METRIC_LABELS_LOWER_ZH: Record<string, string> = Object.fromEntries(
+  Object.entries(METRIC_LABELS_ZH).map(([key, value]) => [key.toLowerCase(), value]),
+);
 const LINK_LABELS_ZH: Record<string, string> = sharedI18n.linkLabels;
 const UNITS_ZH: Record<string, string> = sharedI18n.units;
 
@@ -21,6 +24,25 @@ const BACKEND_MESSAGES_ZH: Record<string, string> = {
     'Antigravity 凭据无效，请在 Antigravity 或 `agy` 中重新登录。',
   'Antigravity usage is temporarily unavailable. Try again shortly.':
     'Antigravity 用量暂时不可用，请稍后重试。',
+  'From your Antigravity local database (estimated)': '来自你的 Antigravity 本地对话数据库（估算）',
+  'From your Claude Cage usage history (estimated)': '来自你的 Claude Cage 用量历史（估算）',
+  'Cage sign-in required': '需在 Cage 中登录',
+  'Sign in to Claude inside Cage to load live quotas':
+    '请在 Cage 环境内登录 Claude 以获取实时订阅额度',
+  'Quota not yet synced': '订阅额度尚未同步',
+  'Open and unlock Cage to refresh subscription limits': '请启动并解锁 Cage 环境以刷新订阅限额',
+  'That Cage profile is already added.': '该 Cage 环境配置已添加过。',
+  'That folder does not contain a valid Claude Cage profile.':
+    '所选目录不包含有效的 Claude Cage 环境配置。',
+  'Folder picker is unavailable.': '无法打开系统文件夹选择器。',
+  'Selected folder could not be read.': '无法读取所选文件夹路径。',
+  'Folder picker stopped unexpectedly.': '文件夹选择器意外关闭。',
+  'The pasted credential is invalid. Paste a Codex auth.json payload or OAuth refresh token.':
+    '粘贴的凭据格式无效，请粘贴 Codex auth.json 内容或 OAuth 刷新令牌。',
+  'The pasted credential is invalid. Paste a Cage profile folder path or Claude .credentials.json.':
+    '粘贴的凭据格式无效，请粘贴 Cage 环境目录路径或 Claude .credentials.json 内容。',
+  'No additional Claude or Cage account was found. Add another account in Cage first, or paste a Cage profile path / credential JSON.':
+    '未发现其他未添加的 Claude 或 Cage 账号。请先在 Cage 中新增账号，或直接粘贴 Cage 环境路径 / 凭据 JSON。',
 
   // Claude & Codex special errors
   'Claude OAuth settings contain an invalid URL.': 'Claude OAuth 配置包含无效的 URL。',
@@ -96,6 +118,8 @@ const BACKEND_MESSAGES_ZH: Record<string, string> = {
     '无法从系统安全存储移除账号凭据。',
   'Account metadata could not be saved.': '无法保存账号配置信息。',
   'Account metadata could not be removed.': '无法移除账号配置信息。',
+  'Could not refresh pricing catalogs. Check your internet connection.':
+    '无法刷新模型价格库，请检查网络连接。',
 };
 
 const BACKEND_PATTERNS_ZH: Array<[RegExp, (...groups: string[]) => string]> = [
@@ -227,7 +251,7 @@ export function t(key: MessageKey, params?: Record<string, string | number>): st
 
 export function translateMetricLabel(label: string): string {
   if (i18n.locale !== 'zh-CN') return label;
-  return METRIC_LABELS_ZH[label] ?? label;
+  return METRIC_LABELS_ZH[label] ?? METRIC_LABELS_LOWER_ZH[label.toLowerCase()] ?? label;
 }
 
 export function translateLinkLabel(label: string): string {

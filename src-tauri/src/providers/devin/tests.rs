@@ -219,11 +219,14 @@ fn mapper_preserves_resets_zeroes_and_exact_metric_units() {
     assert!(!balance.values[0].estimated);
 
     let zero = map_user_status_response(&json!({
-        "userStatus": {"planStatus": {"overageBalanceMicros": "0"}}
+        "userStatus": {"planStatus": {
+            "dailyQuotaRemainingPercent": 80,
+            "overageBalanceMicros": "0"
+        }}
     }))
     .unwrap();
     assert_eq!(zero.plan.as_deref(), Some("Unknown"));
-    assert_eq!(zero.value_metrics[0].values[0].number, 0.0);
+    assert!(zero.value_metrics.is_empty());
 }
 
 #[test]

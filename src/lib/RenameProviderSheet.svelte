@@ -4,11 +4,12 @@
 
   interface Props {
     initialValue: string;
+    title?: string;
     onRename: (name: string) => void;
     onCancel: () => void;
   }
 
-  let { initialValue, onRename, onCancel }: Props = $props();
+  let { initialValue, title, onRename, onCancel }: Props = $props();
   let draft = $state('');
   let sheet = $state<HTMLElement>();
   let input = $state<HTMLInputElement>();
@@ -66,7 +67,7 @@
         onRename(draft);
       }}
     >
-      <h1 id="rename-title">{t('rename.title')}</h1>
+      <h1 id="rename-title">{title ?? t('rename.title')}</h1>
       <input
         bind:this={input}
         bind:value={draft}

@@ -62,7 +62,7 @@ describe('native UI language contract', () => {
     const enValues = Object.values(dictionaries.en);
     for (const label of [
       'General',
-      'Show Total Spend',
+      'Show Top Summary',
       'Launch at Login',
       'Global Shortcut',
       'Icon Style',

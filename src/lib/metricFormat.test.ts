@@ -1,10 +1,15 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { i18n } from './i18n.svelte';
 import {
   formatMetricNumber,
   formatMetricValue,
   formatSpendValue,
   totalSpendRingCenter,
 } from './metricFormat';
+
+afterEach(() => {
+  i18n.setPreference('system');
+});
 
 describe('shared metric formatting', () => {
   it('keeps row values compact and tooltip values exact', () => {
@@ -16,16 +21,13 @@ describe('shared metric formatting', () => {
     );
   });
 
-  it('formats total spend consistently across its surfaces', () => {
+  it('formats total spend consistently across its surfaces as single-line primary values', () => {
+    i18n.setPreference('zhCn');
     expect(formatSpendValue(2059.07, 'cost')).toBe('$2.1K');
     expect(formatSpendValue(2059.07, 'cost', 'full')).toBe('$2,059.07');
-    expect(totalSpendRingCenter(2059.07, 'cost')).toEqual({
-      primary: '$2.1K',
-      unit: 'dollars',
-    });
-    expect(totalSpendRingCenter(461_800_000, 'tokens')).toEqual({
-      primary: '461.8',
-      unit: 'million',
-    });
+    expect(totalSpendRingCenter(795, 'cost')).toBe('$795');
+    expect(totalSpendRingCenter(2059.07, 'cost')).toBe('$2.1K');
+    expect(totalSpendRingCenter(17.5, 'costPerMillion')).toBe('$17.50');
+    expect(totalSpendRingCenter(461_800_000, 'tokens')).toBe('461.8M');
   });
 });

@@ -29,8 +29,6 @@ requireContracts('CI', ci, [
   'cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings',
   'cargo test --manifest-path src-tauri/Cargo.toml --all-targets',
   'Test Windows Credential Manager integration',
-  'pnpm build:installer',
-  'uses: ./.github/actions/platform-smoke',
 ]);
 
 requireContracts('Windows release workflow', release, [

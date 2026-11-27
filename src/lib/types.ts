@@ -116,6 +116,8 @@ export interface ProviderViewState {
   error: string | null;
   errorKind: ProviderErrorKind | null;
   lastAttemptAt: string | null;
+  accountLabel?: string | null;
+  activeAccount?: boolean;
 }
 
 export interface UsageViewState {
@@ -180,6 +182,7 @@ export interface ProviderCatalog {
   providers: ProviderDefinition[];
   apiKeyProviderIds?: string[];
   multiAccountProviderIds?: string[];
+  folderImportProviderIds?: string[];
   removableProviderIds?: string[];
 }
 
@@ -206,11 +209,14 @@ export interface NotificationPreferences {
 
 export type LanguagePreference = 'system' | 'en' | 'zhCn';
 
+export type AccountDisplayStrategy = 'first' | 'lowestAvailable' | 'active';
+
 export interface AppSettings {
   schemaVersion: number;
   providers: ProviderLayout[];
   knownProviderIds: string[];
   providerNames: Record<string, string>;
+  accountNames?: Record<string, string>;
   showTotalSpend: boolean;
   language: LanguagePreference;
   theme: 'system' | 'light' | 'dark';
@@ -220,6 +226,7 @@ export interface AppSettings {
   panelWidth: number;
   menuBarStyle: 'text' | 'bars';
   usageDisplay: 'used' | 'left';
+  accountDisplay?: AccountDisplayStrategy;
   resetDisplay: 'countdown' | 'exact';
   timeFormat: 'system' | 'twelveHour' | 'twentyFourHour';
   alwaysShowPacing: boolean;
@@ -275,4 +282,10 @@ export interface BootstrapState {
   usage: UsageViewState;
   settings: SettingsViewState;
   catalog: ProviderCatalog;
+}
+
+export interface PricingStatus {
+  modelCount: number;
+  openrouterModelCount: number;
+  lastUpdatedAt: string | null;
 }

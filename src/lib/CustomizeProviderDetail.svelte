@@ -8,6 +8,7 @@
     MetricLayout,
     MetricSection,
     ProviderLayout,
+    UsageViewState,
   } from './types';
   import Icon from './Icon.svelte';
   import { t, translateMetricLabel } from './i18n.svelte';
@@ -22,9 +23,11 @@
     settings: AppSettings;
     providerId: string;
     catalog: ProviderCatalogIndex;
+    viewState?: UsageViewState;
     renamableProviderIds: string[];
     onChange: (settings: AppSettings) => void;
     onNameChange: (settings: AppSettings) => void;
+    onRenameAccount?: (accountId: string) => void;
     onAccountAdded?: (bootstrap: BootstrapState) => void;
     onAccountRemoved?: (bootstrap: BootstrapState, removedId: string) => void;
     onReorderStart: () => void;
@@ -35,9 +38,11 @@
     settings,
     providerId,
     catalog,
+    viewState,
     renamableProviderIds,
     onChange,
     onNameChange,
+    onRenameAccount,
     onAccountAdded,
     onAccountRemoved,
     onReorderStart,
@@ -246,6 +251,11 @@
       providerName={providerDisplayName(provider.id)}
       canAddAccount={catalog.supportsMultiAccount(provider.id)}
       canRemoveAccount={catalog.isRemovable(provider.id)}
+      {settings}
+      {viewState}
+      {catalog}
+      onSettingsChange={onChange}
+      {onRenameAccount}
       {onAccountAdded}
       {onAccountRemoved}
     />

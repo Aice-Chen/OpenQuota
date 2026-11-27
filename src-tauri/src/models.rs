@@ -22,6 +22,14 @@ pub struct ProviderApiKeyState {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct PricingStatus {
+    pub model_count: usize,
+    pub openrouter_model_count: usize,
+    pub last_updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ApiKeyMutationOutcome {
     #[serde(flatten)]
     pub state: ProviderApiKeyState,
@@ -237,6 +245,10 @@ pub struct ProviderViewState {
     pub error: Option<String>,
     pub error_kind: Option<ProviderErrorKind>,
     pub last_attempt_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub active_account: bool,
 }
 
 impl Default for ProviderViewState {
@@ -249,6 +261,8 @@ impl Default for ProviderViewState {
             error: None,
             error_kind: None,
             last_attempt_at: None,
+            account_label: None,
+            active_account: false,
         }
     }
 }
@@ -564,6 +578,8 @@ pub struct ProviderCatalog {
     #[serde(default)]
     pub multi_account_provider_ids: Vec<String>,
     #[serde(default)]
+    pub folder_import_provider_ids: Vec<String>,
+    #[serde(default)]
     pub removable_provider_ids: Vec<String>,
 }
 
@@ -691,6 +707,16 @@ pub enum UsagePeriodSelection {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub enum AccountDisplayStrategy {
+    LowestAvailable,
+    Active,
+    #[default]
+    #[serde(other)]
+    First,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub enum WindowMode {
     Floating,
     #[default]
@@ -713,6 +739,7 @@ pub struct AppSettings {
     pub providers: Vec<ProviderLayout>,
     pub known_provider_ids: Vec<String>,
     pub provider_names: BTreeMap<String, String>,
+    pub account_names: BTreeMap<String, String>,
     pub show_total_spend: bool,
     pub language: LanguagePreference,
     pub theme: ThemePreference,
@@ -722,6 +749,7 @@ pub struct AppSettings {
     pub panel_width: u32,
     pub menu_bar_style: MenuBarStyle,
     pub usage_display: UsageDisplay,
+    pub account_display: AccountDisplayStrategy,
     pub reset_display: ResetDisplay,
     pub time_format: TimeFormatPreference,
     pub always_show_pacing: bool,
@@ -746,6 +774,7 @@ impl Default for AppSettings {
             providers: Vec::new(),
             known_provider_ids: Vec::new(),
             provider_names: BTreeMap::new(),
+            account_names: BTreeMap::new(),
             show_total_spend: true,
             language: LanguagePreference::System,
             theme: ThemePreference::System,
@@ -755,6 +784,7 @@ impl Default for AppSettings {
             panel_width: 320,
             menu_bar_style: MenuBarStyle::Text,
             usage_display: UsageDisplay::Left,
+            account_display: AccountDisplayStrategy::First,
             reset_display: ResetDisplay::Countdown,
             time_format: TimeFormatPreference::System,
             always_show_pacing: false,
@@ -813,6 +843,7 @@ mod tests {
         object.remove("language");
         object.remove("logLevel");
         object.remove("providerNames");
+        object.remove("accountNames");
         object.remove("windowMode");
         object.remove("panelWidth");
         object.remove("reduceAnimations");

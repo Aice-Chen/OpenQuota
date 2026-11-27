@@ -103,8 +103,81 @@ pub fn catalog_from_models_dev(data: &[u8]) -> Result<PricingCatalog, PricingCod
     })
 }
 
+pub fn catalog_from_openrouter(data: &[u8]) -> Result<PricingCatalog, PricingCodecError> {
+    let root = serde_json::from_slice::<Value>(data)?;
+    let models = root
+        .as_object()
+        .ok_or(PricingCodecError::NotAnObject)?
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or(PricingCodecError::NoUsableEntries)?;
+    let mut parsed = Vec::new();
+    for entry in models {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let Some(id) = object
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && !value.contains(':'))
+        else {
+            continue;
+        };
+        let Some(pricing) = object.get("pricing").and_then(Value::as_object) else {
+            continue;
+        };
+        let (Some(prompt), Some(completion)) = (
+            non_negative_number(pricing.get("prompt")),
+            non_negative_number(pricing.get("completion")),
+        ) else {
+            continue;
+        };
+        if prompt == 0.0 && completion == 0.0 {
+            continue;
+        }
+        let mut rates = ModelRates::new(prompt * 1_000_000.0, completion * 1_000_000.0);
+        rates.cache_write_per_million =
+            non_negative_number(pricing.get("input_cache_write")).unwrap_or(prompt) * 1_000_000.0;
+        let cache_read = non_negative_number(pricing.get("input_cache_read"));
+        rates.cache_read_per_million = cache_read.unwrap_or(prompt * 0.1) * 1_000_000.0;
+        rates.cache_read_is_explicit = cache_read.is_some();
+        parsed.push((id.to_owned(), rates));
+    }
+    parsed.sort_by(|(left, _), (right, _)| left.cmp(right));
+
+    let mut entries = HashMap::new();
+    for (id, rates) in &parsed {
+        entries.insert(id.clone(), *rates);
+    }
+    for (id, rates) in parsed {
+        if let Some((_, bare)) = id.split_once('/') {
+            if !bare.is_empty() && !bare.contains(':') && !entries.contains_key(bare) {
+                entries.insert(bare.to_owned(), rates);
+            }
+        }
+    }
+    if entries.is_empty() {
+        return Err(PricingCodecError::NoUsableEntries);
+    }
+    Ok(PricingCatalog {
+        entries,
+        retrieved_at: None,
+    })
+}
+
 fn number(value: Option<&Value>) -> Option<f64> {
     value?.as_f64()
+}
+
+fn non_negative_number(value: Option<&Value>) -> Option<f64> {
+    value
+        .and_then(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+        })
+        .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -224,5 +297,42 @@ mod tests {
         let catalog = super::catalog_from_compact(legacy).unwrap();
 
         assert!(catalog.entries["gpt-test"].cache_read_is_explicit);
+    }
+
+    #[test]
+    fn parses_openrouter_models_and_skips_dynamic_router_sentinels() {
+        let feed = br#"{
+          "data": [
+            {
+              "id": "openrouter/auto",
+              "pricing": { "prompt": "-1", "completion": "-1" }
+            },
+            {
+              "id": "anthropic/claude-opus-4.6",
+              "pricing": {
+                "prompt": "0.000005",
+                "completion": "0.000025",
+                "input_cache_read": "0.0000005",
+                "input_cache_write": "0.00000625"
+              }
+            },
+            {
+              "id": "google/gemini-3-pro:free",
+              "pricing": { "prompt": "0", "completion": "0" }
+            }
+          ]
+        }"#;
+        let catalog = super::catalog_from_openrouter(feed).unwrap();
+        assert!(!catalog.entries.contains_key("openrouter/auto"));
+        let opus = catalog.entries["anthropic/claude-opus-4.6"];
+        assert_eq!(opus.input_per_million, 5.0);
+        assert_eq!(opus.output_per_million, 25.0);
+        assert_eq!(opus.cache_read_per_million, 0.5);
+        assert_eq!(opus.cache_write_per_million, 6.25);
+        assert!(opus.cache_read_is_explicit);
+        assert_eq!(catalog.entries["claude-opus-4.6"], opus);
+        assert!(!catalog.entries.contains_key("google/gemini-3-pro:free"));
+        assert!(!catalog.entries.contains_key("gemini-3-pro:free"));
+        assert!(!catalog.entries.contains_key("gemini-3-pro:free"));
     }
 }

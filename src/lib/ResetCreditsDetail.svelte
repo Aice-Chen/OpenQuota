@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import { SvelteMap } from 'svelte/reactivity';
   import { claimCodexResetCredit } from './backend';
+  import Icon from './Icon.svelte';
   import { t } from './i18n.svelte';
   import { formatExpiryParts } from './pacing';
   import type { ResetClaimOutcome } from './types';
@@ -140,11 +141,16 @@
   <div class="reset-detail-body">
     {#if resultMessage}
       <div
-        class:reset-result-error={result?.outcome === 'failed'}
-        class="reset-result"
+        class="ui-inline-alert {result?.outcome === 'failed'
+          ? 'ui-inline-alert--error'
+          : 'ui-inline-alert--info'} reset-result"
         role="status"
       >
-        {resultMessage}
+        <Icon
+          name={result?.outcome === 'failed' ? 'alert-circle' : 'about'}
+          size={13}
+          strokeWidth={2.1}
+        /><span>{resultMessage}</span>
       </div>
     {/if}
     {#if entries.length > 0}
@@ -248,16 +254,6 @@
 
     .reset-result {
       margin-bottom: 8px;
-      padding: 7px 8px;
-      border-radius: 7px;
-      color: var(--text);
-      background: color-mix(in srgb, var(--meter-fill) 16%, transparent);
-      font-size: 10px;
-    }
-
-    .reset-result-error {
-      color: var(--error);
-      background: var(--error-bg);
     }
 
     .reset-entry-shell {

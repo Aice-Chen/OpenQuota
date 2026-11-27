@@ -30,7 +30,7 @@
     display: grid;
     grid-template-columns: repeat(var(--provider-link-columns), minmax(0, 1fr));
     gap: 6px;
-    padding: 7px 6px;
+    padding: 5px 9px 4px;
   }
 
   button {
@@ -69,7 +69,7 @@
 
   :global(html[data-density='compact']) .provider-links {
     gap: 5px;
-    padding-block: 5px;
+    padding: 4px 8px 3px;
   }
 
   :global(html[data-density='compact']) button {

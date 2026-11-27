@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::OnceLock};
+use std::{borrow::Cow, collections::HashMap, sync::OnceLock};
 
 use serde::Deserialize;
 
@@ -112,15 +112,21 @@ fn windows_ui_language_is_zh() -> bool {
     (lang_id & 0x03ff) == 0x04
 }
 
-pub fn translate_metric_label(label: &str, zh: bool) -> &str {
+pub fn translate_metric_label<'a>(label: &'a str, zh: bool) -> Cow<'a, str> {
     if !zh {
-        return label;
+        return Cow::Borrowed(label);
     }
-    shared()
+    if let Some(exact) = shared().metric_labels.get(label) {
+        return Cow::Borrowed(exact.as_str());
+    }
+    if let Some((_, matched)) = shared()
         .metric_labels
-        .get(label)
-        .map(String::as_str)
-        .unwrap_or(label)
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(label))
+    {
+        return Cow::Borrowed(matched.as_str());
+    }
+    Cow::Borrowed(label)
 }
 
 pub fn translate_unit(unit: &str, zh: bool) -> &str {
@@ -182,8 +188,13 @@ mod tests {
     fn shared_dictionary_drives_locale_labels_and_alerts() {
         assert!(is_zh(LanguagePreference::ZhCn));
         assert!(!is_zh(LanguagePreference::En));
-        assert_eq!(translate_metric_label("Session", true), "会话");
+        assert_eq!(translate_metric_label("Session", true), "5h");
+        assert_eq!(translate_metric_label("Weekly", true), "Week");
         assert_eq!(translate_metric_label("Web Searches", true), "联网搜索");
+        assert_eq!(
+            translate_metric_label("Claude & GPT · Week", true),
+            "Claude & GPT · Week"
+        );
         assert_eq!(translate_metric_label("Session", false), "Session");
         assert_eq!(translate_unit("requests", true), "次请求");
         assert_eq!(translate_unit("requests", false), "requests");

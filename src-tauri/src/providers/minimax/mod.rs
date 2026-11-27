@@ -27,7 +27,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         display_name: "MiniMax".into(),
         short_name: "M".into(),
         fallback_enabled: false,
-        dynamic_quotas: false,
+        dynamic_quotas: true,
         local_usage_source_note: None,
         links: vec![
             ProviderLink::new("Dashboard", "https://platform.minimax.io/console/plan"),
@@ -36,7 +36,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         metrics: vec![
             MetricDefinition::quota(
                 "minimax.session",
-                "Session",
+                "MiniMax · 5h",
                 "session",
                 false,
                 true,
@@ -46,7 +46,7 @@ pub(crate) fn definition() -> ProviderDefinition {
             ),
             MetricDefinition::quota(
                 "minimax.weekly",
-                "Weekly",
+                "MiniMax · Week",
                 "weekly",
                 false,
                 true,
@@ -272,7 +272,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["session", "weekly"]
         );
-        assert_eq!(snapshot.quotas[1].label, "Weekly (Unlimited)");
+        assert_eq!(snapshot.quotas[1].label, "MiniMax · Week (Unlimited)");
     }
 
     #[test]

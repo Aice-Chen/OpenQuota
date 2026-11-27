@@ -31,7 +31,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 6px 14px;
+      padding: 5px 9px;
       font-size: 12px;
       line-height: 15px;
     }
@@ -73,7 +73,7 @@
     }
 
     :root[data-density='compact'] .status-row {
-      padding: 3px 14px;
+      padding: 3px 8px;
       font-size: 11px;
     }
   }

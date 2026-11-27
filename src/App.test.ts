@@ -123,7 +123,7 @@ describe('OpenQuota dashboard', () => {
       '32',
     );
     expect(screen.getByRole('progressbar', { name: 'Weekly used' })).toBeInTheDocument();
-    expect(screen.getByRole('region', { name: 'Total Spend' })).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: 'Top Summary' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Usage Trend' })).toBeInTheDocument();
     expect(container.querySelector('.spend-ring__label')).toHaveAttribute(
       'data-tooltip',
@@ -327,10 +327,10 @@ describe('OpenQuota dashboard', () => {
     render(App);
     expect(await screen.findByRole('heading', { name: 'Claude' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Antigravity' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '$37.50 left' })).toBeInTheDocument();
-    expect(screen.getAllByRole('progressbar')).toHaveLength(6);
+    expect(screen.getByText('$12.50 / $50')).toBeInTheDocument();
+    expect(screen.getAllByRole('progressbar')).toHaveLength(5);
     expect(
-      within(screen.getByRole('region', { name: 'Total Spend' })).getByRole('img', {
+      within(screen.getByRole('region', { name: 'Top Summary' })).getByRole('img', {
         name: 'Only includes Claude and Codex',
       }),
     ).toBeInTheDocument();
@@ -489,10 +489,10 @@ describe('OpenQuota dashboard', () => {
     });
   });
 
-  it('persists Total Spend metric and period choices', async () => {
+  it('persists Top Summary metric and period choices', async () => {
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByRole('combobox', { name: 'Total Spend Metric' }));
+    await fireEvent.click(screen.getByRole('combobox', { name: 'Top Summary Metric' }));
     await fireEvent.click(screen.getByRole('option', { name: 'Tokens' }));
     await fireEvent.click(screen.getByRole('button', { name: '30 Days' }));
     await waitFor(() =>
@@ -536,14 +536,13 @@ describe('OpenQuota dashboard', () => {
       return Promise.resolve(liveState);
     });
     render(App);
-    const totalSpend = await screen.findByRole('region', { name: 'Total Spend' });
+    const totalSpend = await screen.findByRole('region', { name: 'Top Summary' });
     expect(within(totalSpend).getByText('No cost data for this period')).toBeInTheDocument();
-    await fireEvent.click(within(totalSpend).getByRole('combobox', { name: 'Total Spend Metric' }));
+    await fireEvent.click(within(totalSpend).getByRole('combobox', { name: 'Top Summary Metric' }));
     await fireEvent.click(screen.getByRole('option', { name: 'Tokens' }));
     expect(within(totalSpend).getByText('Codex')).toBeInTheDocument();
-    expect(within(totalSpend).getByText('2.1')).toBeInTheDocument();
-    expect(within(totalSpend).getByText('million')).toBeInTheDocument();
-    expect(within(totalSpend).getByText('2.1M')).toBeInTheDocument();
+    expect(within(totalSpend).getAllByText('2.1M')).toHaveLength(2);
+    expect(within(totalSpend).queryByText('million')).not.toBeInTheDocument();
     expect(within(totalSpend).queryByText('No data')).not.toBeInTheDocument();
   });
 
@@ -624,7 +623,20 @@ describe('OpenQuota dashboard', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(toggle).not.toHaveTextContent('On Demand');
     expect(screen.queryByRole('button', { name: 'Status, opens in browser' })).toBeNull();
-    await fireEvent.click(toggle);
+    const grip = within(providerHeader).getByRole('button', { name: 'Move Codex' });
+    await fireEvent.click(grip);
+    expect(screen.queryByRole('button', { name: 'Status, opens in browser' })).toBeNull();
+    await fireEvent.click(within(providerHeader).getByRole('heading', { name: 'Codex' }));
+    expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Show less' }));
+    expect(screen.getByRole('button', { name: 'Show more' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    await fireEvent.click(screen.getByRole('button', { name: 'Show more' }));
     expect(screen.getByRole('button', { name: 'Show less' })).toHaveAttribute(
       'aria-expanded',
       'true',
@@ -664,9 +676,9 @@ describe('OpenQuota dashboard', () => {
     expect(screen.getByRole('button', { name: 'Dashboard, opens in browser' })).toBeInTheDocument();
   });
 
-  it('renders the Total Spend ring as separated rounded SVG sectors', async () => {
+  it('renders the Top Summary ring as separated rounded SVG sectors', async () => {
     render(App);
-    expect(await screen.findByRole('region', { name: 'Total Spend' })).toBeInTheDocument();
+    expect(await screen.findByRole('region', { name: 'Top Summary' })).toBeInTheDocument();
     await waitFor(() => expect(document.querySelector('.spend-ring svg')).not.toBeNull());
     const segment = document.querySelector('.spend-ring__segment');
     expect(segment?.tagName).toBe('path');
@@ -1136,7 +1148,7 @@ describe('OpenQuota dashboard', () => {
       ...claudeState,
       snapshot: {
         ...claudeState.snapshot!,
-        quotas: claudeState.snapshot!.quotas.filter((quota) => quota.id !== 'extra'),
+        valueMetrics: claudeState.snapshot!.valueMetrics.filter((metric) => metric.id !== 'extra'),
       },
     };
     const initialState: UsageViewState = { providers: { claude: initialClaude } };
@@ -1180,8 +1192,7 @@ describe('OpenQuota dashboard', () => {
     render(App);
     const provider = await screen.findByRole('group', { name: 'Claude provider' });
     const card = within(provider).getByRole('region', { name: 'Claude usage' });
-    const extraRow = within(provider).getByRole('group', { name: 'Extra Usage options' });
-    expect(within(extraRow).getByText('No data')).toBeInTheDocument();
+    expect(within(provider).queryByRole('group', { name: 'Extra Usage options' })).toBeNull();
     const statusSlot = provider.querySelector('.provider-status-slot');
     expect(statusSlot).toBeInTheDocument();
     expect(statusSlot).not.toHaveClass('active');
@@ -1190,12 +1201,11 @@ describe('OpenQuota dashboard', () => {
     expect(await within(provider).findByLabelText('Refreshing')).toBeInTheDocument();
     expect(statusSlot).toHaveClass('active');
     expect(within(provider).getByRole('region', { name: 'Claude usage' })).toBe(card);
-    expect(within(provider).getByRole('group', { name: 'Extra Usage options' })).toBe(extraRow);
 
     finishRefresh?.(refreshedState);
-    await waitFor(() => expect(within(extraRow).queryByText('No data')).not.toBeInTheDocument());
+    const extraRow = await within(provider).findByRole('group', { name: 'Extra Usage options' });
+    expect(within(extraRow).queryByText('No data')).not.toBeInTheDocument();
     expect(within(provider).getByRole('region', { name: 'Claude usage' })).toBe(card);
-    expect(within(provider).getByRole('group', { name: 'Extra Usage options' })).toBe(extraRow);
     expect(statusSlot).not.toHaveClass('active');
   });
 
@@ -1258,7 +1268,7 @@ describe('OpenQuota dashboard', () => {
     expect(within(session).getByText('No data')).toBeInTheDocument();
     expect(within(weekly).getByText('No data')).toBeInTheDocument();
     expect(within(card).queryByText('Reading Claude usage…')).toBeNull();
-    const toggle = within(card).getByRole('button', { name: 'Show more' });
+    const toggle = within(provider).getByRole('button', { name: 'Show more' });
     expect(within(card).queryByRole('button', { name: 'Status, opens in browser' })).toBeNull();
 
     await fireEvent.click(toggle);
@@ -1317,7 +1327,11 @@ describe('OpenQuota dashboard', () => {
       within(provider).queryByRole('button', { name: 'Configure Codex' }),
     ).not.toBeInTheDocument();
     expect(within(provider).getByRole('button', { name: 'Retry Codex' })).toBeInTheDocument();
-    expect(provider.querySelector('.provider-status-slot')).toHaveClass('active');
+    expect(provider.querySelector('.provider-error-row')).toHaveClass(
+      'ui-callout',
+      'ui-callout--error',
+    );
+    expect(provider.querySelector('.provider-status-slot')).not.toHaveClass('active');
     expect(
       within(within(card).getByRole('group', { name: 'Session options' })).getByText('No data'),
     ).toBeInTheDocument();

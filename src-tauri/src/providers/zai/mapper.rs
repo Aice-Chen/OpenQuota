@@ -143,8 +143,8 @@ fn percent_quota(
         .ok_or(ZaiError::InvalidResponse)?
         .clamp(0.0, 100.0);
     let (id, label) = match window.kind {
-        TokenWindowKind::Session => ("session", "Session"),
-        TokenWindowKind::Weekly => ("weekly", "Weekly"),
+        TokenWindowKind::Session => ("session", "Z.ai · 5h"),
+        TokenWindowKind::Weekly => ("weekly", "Z.ai · Week"),
     };
     Ok(QuotaWindow {
         id: id.into(),

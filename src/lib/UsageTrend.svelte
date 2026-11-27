@@ -137,6 +137,7 @@
       display: flex;
       width: clamp(90px, 48%, 150px);
       min-height: 18px;
+      flex: 1;
       align-items: center;
       justify-content: flex-end;
       margin: 0;
@@ -150,7 +151,7 @@
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 9px 14px 10px;
+      padding: 8px 9px 9px;
     }
 
     .trend-row > strong {
@@ -272,7 +273,7 @@
     }
 
     :root[data-density='compact'] .trend-row {
-      padding: 6px 14px;
+      padding: 5px 8px;
     }
 
     :root[data-density='compact'] .trend-bars {

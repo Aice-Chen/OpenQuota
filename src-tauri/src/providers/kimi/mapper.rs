@@ -56,13 +56,28 @@ fn title_case(value: &str) -> String {
 
 fn map_quotas(body: &Value) -> Result<Vec<QuotaWindow>, KimiError> {
     // Convention: the short rolling window is the Session quota and the main usage quota is the
-    // Weekly quota. Session is shown first.
+    // Weekly quota. Session is shown first; any extra server-reported windows appear dynamically.
     let mut quotas = Vec::new();
     if let Ok(Some(session)) = session_quota(body) {
         quotas.push(session);
     }
     if let Ok(weekly) = weekly_quota(body) {
         quotas.push(weekly);
+    }
+    if let Some(limits) = body.get("limits").and_then(Value::as_array) {
+        for entry in limits {
+            let Some(period_seconds) = window_period_seconds(entry) else {
+                continue;
+            };
+            if period_seconds == DEFAULT_WINDOW_PERIOD_SECONDS {
+                continue;
+            }
+            if let Ok(Some(extra)) = dynamic_limit_quota(entry, period_seconds) {
+                if !quotas.iter().any(|existing| existing.id == extra.id) {
+                    quotas.push(extra);
+                }
+            }
+        }
     }
     (!quotas.is_empty())
         .then_some(quotas)
@@ -87,7 +102,7 @@ fn weekly_quota(body: &Value) -> Result<QuotaWindow, KimiError> {
     };
     Ok(QuotaWindow {
         id: "weekly".into(),
-        label: "Weekly".into(),
+        label: "Kimi · Week".into(),
         used_percent,
         resets_at: iso_time(usage.get("resetTime")),
         period_seconds: WEEKLY_PERIOD_SECONDS,
@@ -132,7 +147,49 @@ fn session_quota(body: &Value) -> Result<Option<QuotaWindow>, KimiError> {
 
     Ok(Some(QuotaWindow {
         id: "session".into(),
-        label: "Session".into(),
+        label: "Kimi · 5h".into(),
+        used_percent,
+        resets_at: iso_time(detail.get("resetTime")),
+        period_seconds,
+        format: QuotaFormat::Percent,
+        used_value: None,
+        limit_value: None,
+        unit: None,
+        estimated: false,
+        source_note: None,
+    }))
+}
+
+fn dynamic_limit_quota(
+    entry: &Value,
+    period_seconds: u64,
+) -> Result<Option<QuotaWindow>, KimiError> {
+    let detail = entry
+        .get("detail")
+        .and_then(Value::as_object)
+        .ok_or(KimiError::InvalidResponse)?;
+    let limit = number(detail.get("limit"))
+        .filter(|value| *value >= 0.0)
+        .ok_or(KimiError::InvalidResponse)?;
+    let remaining = number(detail.get("remaining"))
+        .filter(|value| *value >= 0.0)
+        .ok_or(KimiError::InvalidResponse)?;
+    let used = (limit - remaining).max(0.0);
+    let used_percent = if limit > 0.0 {
+        (used / limit * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let cadence = match period_seconds {
+        86_400 => "Day".to_owned(),
+        WEEKLY_PERIOD_SECONDS => "Week".to_owned(),
+        2_592_000 => "Month".to_owned(),
+        secs if secs.is_multiple_of(3600) => format!("{}h", secs / 3600),
+        secs => format!("{}m", (secs / 60).max(1)),
+    };
+    Ok(Some(QuotaWindow {
+        id: format!("dyn:window-{period_seconds}"),
+        label: format!("Kimi · {cadence}"),
         used_percent,
         resets_at: iso_time(detail.get("resetTime")),
         period_seconds,

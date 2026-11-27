@@ -1,12 +1,18 @@
 mod accounts;
 pub mod auth;
+pub mod cage;
 mod client;
 mod local_usage;
 mod mapper;
 
 use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use chrono::{Duration, Utc};
@@ -32,7 +38,7 @@ fn definition_for(id: &str, display_name: &str, fallback_enabled: bool) -> Provi
         display_name: display_name.into(),
         short_name: "Cl".into(),
         fallback_enabled,
-        dynamic_quotas: false,
+        dynamic_quotas: true,
         local_usage_source_note: Some("From your Claude usage history (estimated)".into()),
         links: vec![
             ProviderLink::new("Status", "https://status.anthropic.com/"),
@@ -41,7 +47,7 @@ fn definition_for(id: &str, display_name: &str, fallback_enabled: bool) -> Provi
         metrics: vec![
             MetricDefinition::quota(
                 "claude.session",
-                "Session",
+                "Claude · 5h",
                 "session",
                 true,
                 true,
@@ -51,7 +57,7 @@ fn definition_for(id: &str, display_name: &str, fallback_enabled: bool) -> Provi
             ),
             MetricDefinition::quota(
                 "claude.weekly",
-                "Weekly",
+                "Claude · Week",
                 "weekly",
                 false,
                 true,
@@ -59,34 +65,24 @@ fn definition_for(id: &str, display_name: &str, fallback_enabled: bool) -> Provi
                 true,
                 "W",
             ),
-            MetricDefinition::quota(
-                "claude.sonnet",
-                "Sonnet",
-                "sonnet",
-                false,
-                false,
-                MetricSection::OnDemand,
-                false,
-                "Sn",
-            ),
-            MetricDefinition::quota(
-                "claude.fable",
-                "Fable",
-                "fable",
-                false,
-                false,
-                MetricSection::OnDemand,
-                false,
-                "F",
-            ),
             MetricDefinition::quota_or_value(
                 "claude.extra",
                 "Extra Usage",
                 "extra",
                 true,
-                MetricSection::AlwaysVisible,
+                MetricSection::OnDemand,
                 false,
                 "E",
+            ),
+            MetricDefinition::value(
+                "claude.rateLimitResets",
+                "Rate Limit Resets",
+                "rateLimitResets",
+                true,
+                MetricSection::OnDemand,
+                false,
+                "R",
+                Some("resets"),
             ),
             MetricDefinition::trend("claude.trend"),
             MetricDefinition::usage(
@@ -167,9 +163,17 @@ pub enum ClaudeError {
     AccountStore(#[from] crate::storage::StorageError),
 }
 
+const MANAGED_FAMILY: &str = "claude-managed";
+
 pub struct ClaudeProvider {
     definition: ProviderDefinition,
     credential_scope: ClaudeCredentialScope,
+    cage_target: Option<cage::CageAccountTarget>,
+    cage_backed: AtomicBool,
+    removable_dir: Option<PathBuf>,
+    removable_record: bool,
+    active_flag: AtomicBool,
+    cached_label: Mutex<Option<String>>,
     account_identity: Option<String>,
     log_roots: Vec<PathBuf>,
     include_standard_logs: bool,
@@ -185,19 +189,209 @@ pub struct ClaudeProvider {
 struct ClaudeRuntimeConfig {
     definition: ProviderDefinition,
     credential_scope: ClaudeCredentialScope,
+    cage_target: Option<cage::CageAccountTarget>,
+    removable_dir: Option<PathBuf>,
+    removable_record: bool,
+    active_account: bool,
+    account_label: Option<String>,
     account_identity: Option<String>,
     log_roots: Vec<PathBuf>,
     include_standard_logs: bool,
     include_pi: bool,
 }
 
+fn collect_known_cage_dirs(storage: &Storage) -> Vec<(PathBuf, bool, bool)> {
+    let mut seen = HashSet::new();
+    let mut dirs = Vec::new();
+    for (dir, is_active) in cage::discover_cage_config_dirs() {
+        if seen.insert(cage::normalized_cage_dir_key(&dir)) {
+            dirs.push((dir, is_active, false));
+        }
+    }
+    let managed_records = storage
+        .load_provider_account_records(MANAGED_FAMILY)
+        .unwrap_or_default();
+    for (_, _, payload_str) in &managed_records {
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(payload_str) {
+            if payload.get("kind").and_then(serde_json::Value::as_str) == Some("cage") {
+                if let Some(dir_str) = payload.get("configDir").and_then(serde_json::Value::as_str)
+                {
+                    if let Some(resolved) = cage::resolve_cage_config_dir(Path::new(dir_str)) {
+                        if seen.insert(cage::normalized_cage_dir_key(&resolved)) {
+                            dirs.push((resolved, false, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
+fn looks_like_filesystem_path(input: &str) -> bool {
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    (bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/'))
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with(".\\")
+}
+
 pub(crate) fn runtimes(
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
+    app_data_dir: &Path,
 ) -> Result<Vec<Arc<dyn crate::providers::UsageProvider>>, ClaudeError> {
     let discovery = accounts::discover(&storage)?;
     let client = ClaudeClient::new()?;
-    Ok(runtime_configs(discovery)
+    let mut configs = runtime_configs(discovery);
+
+    let mut occupied_ids = configs
+        .iter()
+        .map(|c| c.definition.id.clone())
+        .collect::<HashSet<_>>();
+    let mut occupied_identities = configs
+        .iter()
+        .filter_map(|c| c.account_identity.clone())
+        .collect::<HashSet<_>>();
+
+    let all_cage_dirs = collect_known_cage_dirs(&storage);
+    let cage_targets = cage::targets_from_dirs_detailed(&all_cage_dirs);
+    let mut managed_records = storage
+        .load_provider_account_records(MANAGED_FAMILY)
+        .unwrap_or_default();
+
+    let standard_cli_present = auth::has_local_credentials(&ClaudeCredentialScope::Standard);
+    let mut cage_iter = cage_targets.into_iter().peekable();
+
+    if !standard_cli_present {
+        if let Some(primary_slot) = configs
+            .iter_mut()
+            .find(|c| c.definition.id == "claude" && c.account_identity.is_none())
+        {
+            if let Some(first_cage) = cage_iter.next() {
+                occupied_identities.insert(first_cage.identity.clone());
+                primary_slot.account_label = Some(first_cage.label.clone());
+                primary_slot.active_account = first_cage.is_active_profile;
+                primary_slot.account_identity = Some(first_cage.identity.clone());
+                primary_slot.cage_target = Some(first_cage);
+                primary_slot.include_standard_logs = false;
+                primary_slot.include_pi = false;
+            }
+        }
+    }
+
+    for target in cage_iter {
+        if occupied_identities.contains(&target.identity) {
+            continue;
+        }
+        let managed_entry = managed_records
+            .iter()
+            .find(|(id_key, _, _)| id_key == &target.identity)
+            .cloned();
+        let provider_id = if let Some((_, pid, _)) = managed_entry
+            .as_ref()
+            .filter(|(_, pid, _)| !occupied_ids.contains(pid))
+        {
+            pid.clone()
+        } else {
+            let allocated = crate::providers::allocate_family_account_id(
+                "claude",
+                &managed_records,
+                &occupied_ids,
+                &target.identity,
+            );
+            let member_payload = serde_json::json!({
+                "kind": "cage_member",
+                "configDir": target.config_dir.to_string_lossy(),
+                "accountId": target.account_id,
+            })
+            .to_string();
+            let _ = storage.save_provider_account_record(
+                MANAGED_FAMILY,
+                &target.identity,
+                &allocated,
+                &member_payload,
+            );
+            managed_records.push((target.identity.clone(), allocated.clone(), member_payload));
+            allocated
+        };
+        let is_official_dir = cage::discover_cage_config_dirs().iter().any(|(d, _)| {
+            cage::normalized_cage_dir_key(d) == cage::normalized_cage_dir_key(&target.config_dir)
+        });
+        let is_removable = !is_official_dir
+            || managed_entry
+                .as_ref()
+                .and_then(|(_, _, p)| serde_json::from_str::<serde_json::Value>(p).ok())
+                .and_then(|v| {
+                    v.get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == Some("cage");
+        occupied_ids.insert(provider_id.clone());
+        occupied_identities.insert(target.identity.clone());
+        configs.push(ClaudeRuntimeConfig {
+            definition: definition_for(&provider_id, "Claude", false),
+            credential_scope: ClaudeCredentialScope::Standard,
+            account_label: Some(target.label.clone()),
+            active_account: target.is_active_profile,
+            account_identity: Some(target.identity.clone()),
+            cage_target: Some(target),
+            removable_dir: None,
+            removable_record: is_removable,
+            log_roots: Vec::new(),
+            include_standard_logs: false,
+            include_pi: false,
+        });
+    }
+
+    for (identity, provider_id, payload_str) in managed_records {
+        if occupied_ids.contains(&provider_id) || occupied_identities.contains(&identity) {
+            continue;
+        }
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_str) else {
+            continue;
+        };
+        if payload.get("kind").and_then(serde_json::Value::as_str) != Some("saved_cli") {
+            continue;
+        }
+        let auth_dir = saved_cli_dir(app_data_dir, &provider_id);
+        if !auth_dir.join(".credentials.json").is_file() {
+            continue;
+        }
+        occupied_ids.insert(provider_id.clone());
+        occupied_identities.insert(identity.clone());
+        let label = payload
+            .get("customName")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        configs.push(ClaudeRuntimeConfig {
+            definition: definition_for(&provider_id, "Claude", false),
+            credential_scope: ClaudeCredentialScope::ConfigDir {
+                path: auth_dir.clone(),
+                keychain_literal: auth_dir.to_string_lossy().into_owned(),
+            },
+            cage_target: None,
+            removable_dir: Some(auth_dir),
+            removable_record: true,
+            active_account: false,
+            account_label: label,
+            account_identity: Some(identity),
+            log_roots: Vec::new(),
+            include_standard_logs: false,
+            include_pi: false,
+        });
+    }
+
+    Ok(configs
         .into_iter()
         .map(|config| {
             Arc::new(ClaudeProvider::new_scoped(
@@ -222,6 +416,11 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
         configs.push(ClaudeRuntimeConfig {
             definition: definition_for(&account.id, &account.display_name, true),
             credential_scope: ClaudeCredentialScope::Standard,
+            cage_target: None,
+            removable_dir: None,
+            removable_record: false,
+            active_account: true,
+            account_label: account.label,
             account_identity: Some(account.identity),
             log_roots: account.log_roots,
             include_standard_logs: true,
@@ -231,6 +430,11 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
         configs.push(ClaudeRuntimeConfig {
             definition: definition(),
             credential_scope: ClaudeCredentialScope::Standard,
+            cage_target: None,
+            removable_dir: None,
+            removable_record: false,
+            active_account: true,
+            account_label: None,
             account_identity: None,
             log_roots: Vec::new(),
             include_standard_logs: true,
@@ -241,6 +445,11 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
         configs.push(ClaudeRuntimeConfig {
             definition: definition_for(&account.id, &account.display_name, false),
             credential_scope: account.credential_scope,
+            cage_target: None,
+            removable_dir: None,
+            removable_record: false,
+            active_account: false,
+            account_label: account.label,
             account_identity: Some(account.identity),
             log_roots: account.log_roots,
             include_standard_logs: false,
@@ -250,6 +459,13 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
     configs
 }
 
+fn apply_cage_isolation(definition: &mut ProviderDefinition) {
+    // Strict host isolation: Cage accounts run inside an isolated VM/proxy environment
+    // and must never expose host-browser quick links to claude.ai or anthropic.com.
+    definition.links.clear();
+    definition.local_usage_source_note = Some(cage::CAGE_USAGE_SOURCE_NOTE.into());
+}
+
 impl ClaudeProvider {
     #[cfg(test)]
     pub fn new(storage: Arc<Storage>, pricing: Arc<PricingStore>) -> Result<Self, ClaudeError> {
@@ -257,6 +473,11 @@ impl ClaudeProvider {
             ClaudeRuntimeConfig {
                 definition: definition(),
                 credential_scope: ClaudeCredentialScope::Standard,
+                cage_target: None,
+                removable_dir: None,
+                removable_record: false,
+                active_account: true,
+                account_label: None,
                 account_identity: None,
                 log_roots: Vec::new(),
                 include_standard_logs: true,
@@ -269,14 +490,24 @@ impl ClaudeProvider {
     }
 
     fn new_scoped(
-        config: ClaudeRuntimeConfig,
+        mut config: ClaudeRuntimeConfig,
         storage: Arc<Storage>,
         pricing: Arc<PricingStore>,
         client: ClaudeClient,
     ) -> Self {
+        let is_cage = config.cage_target.is_some();
+        if is_cage {
+            apply_cage_isolation(&mut config.definition);
+        }
         Self {
             definition: config.definition,
             credential_scope: config.credential_scope,
+            cage_target: config.cage_target,
+            cage_backed: AtomicBool::new(is_cage),
+            removable_dir: config.removable_dir,
+            removable_record: config.removable_record,
+            active_flag: AtomicBool::new(config.active_account),
+            cached_label: Mutex::new(config.account_label),
             account_identity: config.account_identity,
             log_roots: config.log_roots,
             include_standard_logs: config.include_standard_logs,
@@ -295,6 +526,26 @@ impl ClaudeProvider {
     }
 
     fn refresh_inner(&self) -> Result<ProviderSnapshot, ClaudeError> {
+        if let Some(target) = &self.cage_target {
+            let known_dirs = collect_known_cage_dirs(&self.storage)
+                .into_iter()
+                .map(|(dir, _, _)| dir)
+                .collect::<Vec<_>>();
+            let pricing = self.pricing.current();
+            let (snapshot, dynamic_label, active) = cage::refresh_cage_target_in_context(
+                self.provider_id(),
+                target,
+                &known_dirs,
+                &pricing,
+                Utc::now(),
+            )
+            .map_err(|_| ClaudeError::NotLoggedIn)?;
+            self.active_flag.store(active, Ordering::Relaxed);
+            if let Ok(mut guard) = self.cached_label.lock() {
+                *guard = Some(dynamic_label);
+            }
+            return Ok(snapshot);
+        }
         let config = oauth_config()?;
         self.refresh_inner_with_config(&config)
     }
@@ -329,6 +580,38 @@ impl ClaudeProvider {
         self.ensure_account_identity_current()?;
         let candidates = load_candidates(&self.credential_scope);
         if candidates.is_empty() {
+            if matches!(self.credential_scope, ClaudeCredentialScope::Standard)
+                && self.provider_id() == "claude"
+            {
+                let all_cage_dirs = collect_known_cage_dirs(&self.storage);
+                let known_dirs = all_cage_dirs
+                    .iter()
+                    .map(|(dir, _, _)| dir.clone())
+                    .collect::<Vec<_>>();
+                if let Some(target) = cage::targets_from_dirs_detailed(&all_cage_dirs)
+                    .into_iter()
+                    .next()
+                {
+                    self.cage_backed.store(true, Ordering::Relaxed);
+                    let pricing = self.pricing.current();
+                    if let Ok((snapshot, dynamic_label, active)) =
+                        cage::refresh_cage_target_in_context(
+                            self.provider_id(),
+                            &target,
+                            &known_dirs,
+                            &pricing,
+                            Utc::now(),
+                        )
+                    {
+                        self.active_flag.store(active, Ordering::Relaxed);
+                        if let Ok(mut guard) = self.cached_label.lock() {
+                            *guard = Some(dynamic_label);
+                        }
+                        return Ok(snapshot);
+                    }
+                    return Err(ClaudeError::NotLoggedIn);
+                }
+            }
             crate::app_info!("auth:claude", "no reusable CLI credentials found");
             return Err(
                 if matches!(self.credential_scope, ClaudeCredentialScope::Standard)
@@ -681,13 +964,392 @@ fn plan_name(credential: &ClaudeCredential) -> Option<String> {
     })
 }
 
+fn saved_cli_dir(app_data_dir: &Path, provider_id: &str) -> PathBuf {
+    let suffix = provider_id
+        .split_once('@')
+        .map(|(_, suffix)| suffix)
+        .unwrap_or(provider_id);
+    app_data_dir
+        .join("claude")
+        .join("accounts")
+        .join(format!("cli_{suffix}"))
+}
+
+fn normalize_claude_credential_json(input: &str) -> Option<String> {
+    let trimmed = input.trim().trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if value.get("claudeAiOauth").is_some() {
+            return Some(trimmed.to_owned());
+        }
+        let access = value
+            .get("accessToken")
+            .or_else(|| value.get("access_token"))
+            .and_then(serde_json::Value::as_str);
+        let refresh = value
+            .get("refreshToken")
+            .or_else(|| value.get("refresh_token"))
+            .and_then(serde_json::Value::as_str);
+        if access.is_some() || refresh.is_some() {
+            let wrapped = serde_json::json!({
+                "claudeAiOauth": {
+                    "accessToken": access.unwrap_or(""),
+                    "refreshToken": refresh.unwrap_or(""),
+                    "expiresAt": 0,
+                    "scopes": ["user:profile"]
+                }
+            });
+            return serde_json::to_string_pretty(&wrapped).ok();
+        }
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.len() < 16 || stripped.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let wrapped = serde_json::json!({
+        "claudeAiOauth": {
+            "accessToken": "",
+            "refreshToken": stripped,
+            "expiresAt": 0,
+            "scopes": ["user:profile"]
+        }
+    });
+    serde_json::to_string_pretty(&wrapped).ok()
+}
+
+impl ClaudeProvider {
+    fn create_managed_accounts(
+        &self,
+        storage: &Storage,
+        app_data_dir: &Path,
+        existing_ids: &HashSet<String>,
+        label: Option<&str>,
+        raw_credential: Option<&str>,
+    ) -> Result<Vec<crate::providers::AddedAccountRuntime>, String> {
+        let custom_name = label
+            .map(|value| value.trim().chars().take(48).collect::<String>())
+            .filter(|value| !value.is_empty());
+        let mut records = storage
+            .load_provider_account_records(MANAGED_FAMILY)
+            .map_err(|_| "Account metadata could not be saved.".to_owned())?;
+        let mut occupied_ids = existing_ids.clone();
+        let trimmed_input = raw_credential.map(str::trim).filter(|s| !s.is_empty());
+
+        if let Some(input) = trimmed_input {
+            if let Some(config_dir) = cage::resolve_cage_config_dir(Path::new(input)) {
+                let mut combined_dirs = collect_known_cage_dirs(storage);
+                let target_dir_key = cage::normalized_cage_dir_key(&config_dir);
+                if !combined_dirs
+                    .iter()
+                    .any(|(d, _, _)| cage::normalized_cage_dir_key(d) == target_dir_key)
+                {
+                    combined_dirs.push((config_dir.clone(), false, true));
+                }
+                let all_targets = cage::targets_from_dirs_detailed(&combined_dirs);
+                let new_targets = all_targets
+                    .into_iter()
+                    .filter(|t| {
+                        cage::normalized_cage_dir_key(&t.config_dir) == target_dir_key
+                            && self.account_identity.as_deref() != Some(t.identity.as_str())
+                            && !records
+                                .iter()
+                                .any(|(k, pid, _)| k == &t.identity && occupied_ids.contains(pid))
+                    })
+                    .collect::<Vec<_>>();
+                if new_targets.is_empty() {
+                    return Err("That Cage profile is already added.".to_owned());
+                }
+
+                let client = ClaudeClient::new().map_err(|e| e.to_string())?;
+                let mut added_runtimes = Vec::with_capacity(new_targets.len());
+                for (idx, target) in new_targets.into_iter().enumerate() {
+                    let provider_id = crate::providers::allocate_family_account_id(
+                        "claude",
+                        &records,
+                        &occupied_ids,
+                        &target.identity,
+                    );
+                    occupied_ids.insert(provider_id.clone());
+                    let item_custom_name = if idx == 0 { custom_name.clone() } else { None };
+                    let payload = if target.is_primary_in_profile {
+                        serde_json::json!({
+                            "kind": "cage",
+                            "configDir": config_dir.to_string_lossy(),
+                            "customName": item_custom_name,
+                        })
+                    } else {
+                        serde_json::json!({
+                            "kind": "cage_member",
+                            "configDir": config_dir.to_string_lossy(),
+                            "accountId": target.account_id,
+                        })
+                    };
+                    let payload_str = payload.to_string();
+                    storage
+                        .save_provider_account_record(
+                            MANAGED_FAMILY,
+                            &target.identity,
+                            &provider_id,
+                            &payload_str,
+                        )
+                        .map_err(|_| "Account metadata could not be saved.".to_owned())?;
+                    records.push((target.identity.clone(), provider_id.clone(), payload_str));
+                    let effective_name = item_custom_name.or_else(|| Some(target.label.clone()));
+                    let runtime = Self::new_scoped(
+                        ClaudeRuntimeConfig {
+                            definition: definition_for(&provider_id, "Claude", false),
+                            credential_scope: ClaudeCredentialScope::Standard,
+                            account_label: Some(target.label.clone()),
+                            active_account: target.is_active_profile,
+                            account_identity: Some(target.identity.clone()),
+                            cage_target: Some(target),
+                            removable_dir: None,
+                            removable_record: true,
+                            log_roots: Vec::new(),
+                            include_standard_logs: false,
+                            include_pi: false,
+                        },
+                        self.storage.clone(),
+                        self.pricing.clone(),
+                        client.clone(),
+                    );
+                    added_runtimes.push(crate::providers::AddedAccountRuntime {
+                        provider_id,
+                        custom_name: effective_name,
+                        runtime: Arc::new(runtime),
+                    });
+                }
+                return Ok(added_runtimes);
+            }
+
+            if looks_like_filesystem_path(input) {
+                return Err("That folder does not contain a valid Claude Cage profile.".to_owned());
+            }
+
+            let cred_json = normalize_claude_credential_json(input).ok_or_else(|| {
+                "The pasted credential is invalid. Paste a Cage profile folder path or Claude .credentials.json.".to_owned()
+            })?;
+            let identity = crate::hashing::sha256_hex(cred_json.as_bytes());
+            if records.iter().any(|(k, _, _)| k == &identity) {
+                return Err("That account is already added.".to_owned());
+            }
+            let provider_id = crate::providers::allocate_family_account_id(
+                "claude",
+                &records,
+                &occupied_ids,
+                &identity,
+            );
+            let auth_dir = saved_cli_dir(app_data_dir, &provider_id);
+            fs::create_dir_all(&auth_dir)
+                .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+            fs::write(auth_dir.join(".credentials.json"), cred_json.as_bytes())
+                .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+            let payload = serde_json::json!({
+                "kind": "saved_cli",
+                "customName": custom_name,
+            });
+            if storage
+                .save_provider_account_record(
+                    MANAGED_FAMILY,
+                    &identity,
+                    &provider_id,
+                    &payload.to_string(),
+                )
+                .is_err()
+            {
+                let _ = fs::remove_dir_all(&auth_dir);
+                return Err("Account metadata could not be saved.".to_owned());
+            }
+            let client = ClaudeClient::new().map_err(|e| e.to_string())?;
+            let runtime = Self::new_scoped(
+                ClaudeRuntimeConfig {
+                    definition: definition_for(&provider_id, "Claude", false),
+                    credential_scope: ClaudeCredentialScope::ConfigDir {
+                        path: auth_dir.clone(),
+                        keychain_literal: auth_dir.to_string_lossy().into_owned(),
+                    },
+                    cage_target: None,
+                    removable_dir: Some(auth_dir),
+                    removable_record: true,
+                    active_account: false,
+                    account_label: custom_name.clone(),
+                    account_identity: Some(identity),
+                    log_roots: Vec::new(),
+                    include_standard_logs: false,
+                    include_pi: false,
+                },
+                self.storage.clone(),
+                self.pricing.clone(),
+                client,
+            );
+            return Ok(vec![crate::providers::AddedAccountRuntime {
+                provider_id,
+                custom_name,
+                runtime: Arc::new(runtime),
+            }]);
+        }
+
+        let known_dirs = collect_known_cage_dirs(storage);
+        for target in cage::targets_from_dirs_detailed(&known_dirs) {
+            let candidate_id = format!("claude@{}", &target.identity[..8]);
+            if self.account_identity.as_deref() == Some(target.identity.as_str())
+                || occupied_ids.contains(&candidate_id)
+                || records
+                    .iter()
+                    .any(|(k, pid, _)| k == &target.identity && occupied_ids.contains(pid))
+            {
+                continue;
+            }
+            let provider_id = crate::providers::allocate_family_account_id(
+                "claude",
+                &records,
+                &occupied_ids,
+                &target.identity,
+            );
+            let payload = if target.is_primary_in_profile {
+                serde_json::json!({
+                    "kind": "cage",
+                    "configDir": target.config_dir.to_string_lossy(),
+                    "customName": custom_name,
+                })
+            } else {
+                serde_json::json!({
+                    "kind": "cage_member",
+                    "configDir": target.config_dir.to_string_lossy(),
+                    "accountId": target.account_id,
+                })
+            };
+            storage
+                .save_provider_account_record(
+                    MANAGED_FAMILY,
+                    &target.identity,
+                    &provider_id,
+                    &payload.to_string(),
+                )
+                .map_err(|_| "Account metadata could not be saved.".to_owned())?;
+            let client = ClaudeClient::new().map_err(|e| e.to_string())?;
+            let effective_name = custom_name.or_else(|| Some(target.label.clone()));
+            let runtime = Self::new_scoped(
+                ClaudeRuntimeConfig {
+                    definition: definition_for(&provider_id, "Claude", false),
+                    credential_scope: ClaudeCredentialScope::Standard,
+                    account_label: Some(target.label.clone()),
+                    active_account: target.is_active_profile,
+                    account_identity: Some(target.identity.clone()),
+                    cage_target: Some(target),
+                    removable_dir: None,
+                    removable_record: true,
+                    log_roots: Vec::new(),
+                    include_standard_logs: false,
+                    include_pi: false,
+                },
+                self.storage.clone(),
+                self.pricing.clone(),
+                client,
+            );
+            return Ok(vec![crate::providers::AddedAccountRuntime {
+                provider_id,
+                custom_name: effective_name,
+                runtime: Arc::new(runtime),
+            }]);
+        }
+
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from);
+        if let Some(cred_path) = home
+            .map(|h| h.join(".claude").join(".credentials.json"))
+            .filter(|p| p.is_file())
+        {
+            let bytes = fs::read(&cred_path)
+                .map_err(|_| "Claude CLI credentials could not be read.".to_owned())?;
+            let identity = crate::hashing::sha256_hex(&bytes);
+            if records.iter().any(|(k, _, _)| k == &identity) {
+                return Err("That account is already added.".to_owned());
+            }
+            let provider_id = crate::providers::allocate_family_account_id(
+                "claude",
+                &records,
+                &occupied_ids,
+                &identity,
+            );
+            let auth_dir = saved_cli_dir(app_data_dir, &provider_id);
+            fs::create_dir_all(&auth_dir)
+                .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+            fs::write(auth_dir.join(".credentials.json"), &bytes)
+                .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+            let payload = serde_json::json!({
+                "kind": "saved_cli",
+                "customName": custom_name,
+            });
+            storage
+                .save_provider_account_record(
+                    MANAGED_FAMILY,
+                    &identity,
+                    &provider_id,
+                    &payload.to_string(),
+                )
+                .map_err(|_| "Account metadata could not be saved.".to_owned())?;
+            let client = ClaudeClient::new().map_err(|e| e.to_string())?;
+            let runtime = Self::new_scoped(
+                ClaudeRuntimeConfig {
+                    definition: definition_for(&provider_id, "Claude", false),
+                    credential_scope: ClaudeCredentialScope::ConfigDir {
+                        path: auth_dir.clone(),
+                        keychain_literal: auth_dir.to_string_lossy().into_owned(),
+                    },
+                    cage_target: None,
+                    removable_dir: Some(auth_dir),
+                    removable_record: true,
+                    active_account: false,
+                    account_label: custom_name.clone(),
+                    account_identity: Some(identity),
+                    log_roots: Vec::new(),
+                    include_standard_logs: false,
+                    include_pi: false,
+                },
+                self.storage.clone(),
+                self.pricing.clone(),
+                client,
+            );
+            return Ok(vec![crate::providers::AddedAccountRuntime {
+                provider_id,
+                custom_name,
+                runtime: Arc::new(runtime),
+            }]);
+        }
+
+        Err(
+            "No additional Claude or Cage account was found. Add another account in Cage first, or paste a Cage profile path / credential JSON."
+                .to_owned(),
+        )
+    }
+}
+
 impl crate::providers::UsageProvider for ClaudeProvider {
     fn definition(&self) -> ProviderDefinition {
-        self.definition.clone()
+        let mut def = self.definition.clone();
+        if self.cage_target.is_some() || self.cage_backed.load(Ordering::Relaxed) {
+            apply_cage_isolation(&mut def);
+        }
+        def
     }
 
     fn has_local_credentials(&self) -> bool {
+        if let Some(target) = &self.cage_target {
+            return cage::has_cage_data(target);
+        }
         auth::has_local_credentials(&self.credential_scope)
+            || (matches!(self.credential_scope, ClaudeCredentialScope::Standard)
+                && self.provider_id() == "claude"
+                && !cage::discover_cage_targets().is_empty())
     }
 
     fn cache_identity(&self) -> crate::providers::CacheIdentity<'_> {
@@ -701,8 +1363,192 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         true
     }
 
+    fn supports_multi_account_management(&self) -> bool {
+        self.provider_id() == "claude"
+    }
+
+    fn supports_folder_account_import(&self) -> bool {
+        self.provider_id() == "claude"
+    }
+
+    fn is_removable_account(&self) -> bool {
+        self.removable_record && crate::providers::is_account_provider_id(self.provider_id())
+    }
+
     fn account_identity(&self) -> Option<&str> {
         self.account_identity.as_deref()
+    }
+
+    fn account_label(&self) -> Option<String> {
+        self.cached_label.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn is_active_account(&self) -> bool {
+        self.active_flag.load(Ordering::Relaxed)
+    }
+
+    fn add_account(
+        &self,
+        storage: &Storage,
+        app_data_dir: &Path,
+        existing_ids: &HashSet<String>,
+        label: Option<&str>,
+        credential: Option<&str>,
+    ) -> Result<crate::providers::AddedAccountRuntime, String> {
+        self.add_accounts(storage, app_data_dir, existing_ids, label, credential)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Account metadata could not be saved.".to_owned())
+    }
+
+    fn add_accounts(
+        &self,
+        storage: &Storage,
+        app_data_dir: &Path,
+        existing_ids: &HashSet<String>,
+        label: Option<&str>,
+        credential: Option<&str>,
+    ) -> Result<Vec<crate::providers::AddedAccountRuntime>, String> {
+        if self.provider_id() != "claude" {
+            return Err("That provider does not support managing additional accounts.".to_owned());
+        }
+        self.create_managed_accounts(storage, app_data_dir, existing_ids, label, credential)
+    }
+
+    fn sync_dynamic_accounts(
+        &self,
+        storage: &Storage,
+        _app_data_dir: &Path,
+        existing_ids: &HashSet<String>,
+        existing_identities: &HashSet<String>,
+    ) -> Vec<crate::providers::AddedAccountRuntime> {
+        if self.provider_id() != "claude" {
+            return Vec::new();
+        }
+        let Ok(client) = ClaudeClient::new() else {
+            return Vec::new();
+        };
+        let all_cage_dirs = collect_known_cage_dirs(storage);
+        let cage_targets = cage::targets_from_dirs_detailed(&all_cage_dirs);
+        let mut records = storage
+            .load_provider_account_records(MANAGED_FAMILY)
+            .unwrap_or_default();
+        let mut occupied_ids = existing_ids.clone();
+        let mut occupied_identities = existing_identities.clone();
+
+        let primary_claims_first = self.account_identity.is_none()
+            && !auth::has_local_credentials(&ClaudeCredentialScope::Standard);
+        let mut added = Vec::new();
+
+        for (index, target) in cage_targets.into_iter().enumerate() {
+            if index == 0 && primary_claims_first {
+                occupied_identities.insert(target.identity);
+                continue;
+            }
+            if occupied_identities.contains(&target.identity) {
+                continue;
+            }
+            let provider_id = records
+                .iter()
+                .find(|(k, pid, _)| k == &target.identity && !occupied_ids.contains(pid))
+                .map(|(_, pid, _)| pid.clone())
+                .unwrap_or_else(|| {
+                    crate::providers::allocate_family_account_id(
+                        "claude",
+                        &records,
+                        &occupied_ids,
+                        &target.identity,
+                    )
+                });
+            let payload = serde_json::json!({
+                "kind": "cage_member",
+                "configDir": target.config_dir.to_string_lossy(),
+                "accountId": target.account_id,
+            })
+            .to_string();
+            let _ = storage.save_provider_account_record(
+                MANAGED_FAMILY,
+                &target.identity,
+                &provider_id,
+                &payload,
+            );
+            records.push((target.identity.clone(), provider_id.clone(), payload));
+            occupied_ids.insert(provider_id.clone());
+            occupied_identities.insert(target.identity.clone());
+            let is_official_dir = cage::discover_cage_config_dirs().iter().any(|(d, _)| {
+                cage::normalized_cage_dir_key(d)
+                    == cage::normalized_cage_dir_key(&target.config_dir)
+            });
+            let runtime = Self::new_scoped(
+                ClaudeRuntimeConfig {
+                    definition: definition_for(&provider_id, "Claude", false),
+                    credential_scope: ClaudeCredentialScope::Standard,
+                    account_label: Some(target.label.clone()),
+                    active_account: target.is_active_profile,
+                    account_identity: Some(target.identity.clone()),
+                    cage_target: Some(target),
+                    removable_dir: None,
+                    removable_record: !is_official_dir,
+                    log_roots: Vec::new(),
+                    include_standard_logs: false,
+                    include_pi: false,
+                },
+                self.storage.clone(),
+                self.pricing.clone(),
+                client.clone(),
+            );
+            added.push(crate::providers::AddedAccountRuntime {
+                provider_id,
+                custom_name: None,
+                runtime: Arc::new(runtime),
+            });
+        }
+        added
+    }
+
+    fn companion_account_ids_on_remove(&self, storage: &Storage) -> Vec<String> {
+        let Some(target) = &self.cage_target else {
+            return Vec::new();
+        };
+        if !target.is_primary_in_profile {
+            return Vec::new();
+        }
+        let target_dir_key = cage::normalized_cage_dir_key(&target.config_dir);
+        let is_official_dir = cage::discover_cage_config_dirs()
+            .iter()
+            .any(|(d, _)| cage::normalized_cage_dir_key(d) == target_dir_key);
+        if is_official_dir {
+            return Vec::new();
+        }
+        storage
+            .load_provider_account_records(MANAGED_FAMILY)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(_, pid, payload_str)| {
+                if pid == self.provider_id() {
+                    return None;
+                }
+                let payload = serde_json::from_str::<serde_json::Value>(&payload_str).ok()?;
+                let dir_str = payload
+                    .get("configDir")
+                    .and_then(serde_json::Value::as_str)?;
+                let resolved = cage::resolve_cage_config_dir(Path::new(dir_str))
+                    .unwrap_or_else(|| PathBuf::from(dir_str));
+                (cage::normalized_cage_dir_key(&resolved) == target_dir_key).then_some(pid)
+            })
+            .collect()
+    }
+
+    fn remove_account(&self, storage: &Storage, _app_data_dir: &Path) -> Result<(), String> {
+        if !self.is_removable_account() {
+            return Err("That account cannot be removed.".to_owned());
+        }
+        if let Some(dir) = &self.removable_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        let _ = storage.delete_provider_account_record(MANAGED_FAMILY, self.provider_id());
+        let _ = storage.delete_snapshot(self.provider_id());
+        Ok(())
     }
 
     fn refresh(&self) -> Result<ProviderSnapshot, crate::providers::ProviderError> {
@@ -955,6 +1801,11 @@ mod tests {
                 definition: definition(),
                 account_identity: accounts::identity_for_scope(&credential_scope),
                 credential_scope,
+                cage_target: None,
+                removable_dir: None,
+                removable_record: false,
+                active_account: false,
+                account_label: None,
                 log_roots: vec![account_root],
                 include_standard_logs: false,
                 include_pi: false,
@@ -989,5 +1840,47 @@ mod tests {
         let authorization = server.join().unwrap();
         assert!(matches!(error, ClaudeError::AccountChanged));
         assert_eq!(authorization, "Bearer account-a");
+    }
+
+    #[test]
+    fn cage_backed_runtime_strips_host_browser_links_for_isolation() {
+        use crate::providers::UsageProvider;
+
+        let directory = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let pricing = Arc::new(PricingStore::new(directory.path().join("pricing")).unwrap());
+        let target = super::cage::CageAccountTarget {
+            config_dir: directory.path().join("US04").join("Config"),
+            account_id: Some("acct-1".into()),
+            guest_id: "acct-1".into(),
+            identity: "cage-identity-1".into(),
+            label: "US04 · acct".into(),
+            is_primary_in_profile: true,
+            is_active_profile: true,
+        };
+        let provider = ClaudeProvider::new_scoped(
+            ClaudeRuntimeConfig {
+                definition: definition(),
+                credential_scope: ClaudeCredentialScope::Standard,
+                cage_target: Some(target),
+                removable_dir: None,
+                removable_record: false,
+                active_account: true,
+                account_label: Some("US04 · acct".into()),
+                account_identity: Some("cage-identity-1".into()),
+                log_roots: Vec::new(),
+                include_standard_logs: false,
+                include_pi: false,
+            },
+            storage,
+            pricing,
+            ClaudeClient::new().unwrap(),
+        );
+        let def = provider.definition();
+        assert!(def.links.is_empty());
+        assert_eq!(
+            def.local_usage_source_note.as_deref(),
+            Some(super::cage::CAGE_USAGE_SOURCE_NOTE)
+        );
     }
 }

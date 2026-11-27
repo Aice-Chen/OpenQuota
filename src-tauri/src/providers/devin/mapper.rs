@@ -62,7 +62,7 @@ fn map_user_status(
         if let Some(remaining) = daily_remaining {
             quotas.push(quota(
                 "daily",
-                "Daily",
+                "Devin · Day",
                 remaining,
                 daily_reset,
                 DAY_PERIOD_SECONDS,
@@ -72,7 +72,7 @@ fn map_user_status(
     if let Some(remaining) = weekly_remaining {
         quotas.push(quota(
             "weekly",
-            "Weekly",
+            "Devin · Week",
             remaining,
             weekly_reset,
             WEEK_PERIOD_SECONDS,
@@ -81,7 +81,7 @@ fn map_user_status(
         if let Some(remaining) = daily_remaining {
             quotas.push(quota(
                 "weekly",
-                "Weekly",
+                "Devin · Week",
                 remaining,
                 weekly_reset,
                 WEEK_PERIOD_SECONDS,
@@ -92,7 +92,8 @@ fn map_user_status(
     let balance = plan_status
         .and_then(|status| status.get("overageBalanceMicros"))
         .and_then(number)
-        .map(|micros| micros.max(0.0) / 1_000_000.0);
+        .map(|micros| micros.max(0.0) / 1_000_000.0)
+        .filter(|balance| *balance > 0.0);
     let value_metrics = balance
         .map(|balance| {
             vec![ValueMetric {

@@ -46,6 +46,36 @@ pub fn is_claude_account_provider_id(provider_id: &str) -> bool {
     provider_id.starts_with("claude@") && is_account_provider_id(provider_id)
 }
 
+pub fn allocate_family_account_id(
+    family: &str,
+    records: &[(String, String, String)],
+    existing_ids: &std::collections::HashSet<String>,
+    identity: &str,
+) -> String {
+    let mut occupied = records
+        .iter()
+        .map(|(_, provider_id, _)| provider_id.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    for id in existing_ids {
+        occupied.insert(id.as_str());
+    }
+    for salt in 0_u32.. {
+        let suffix = if salt == 0
+            && identity.len() >= 8
+            && identity.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            identity[..8].to_ascii_lowercase()
+        } else {
+            crate::hashing::sha256_hex(format!("{identity}:{salt}").as_bytes())[..8].to_owned()
+        };
+        let candidate = format!("{family}@{suffix}");
+        if !occupied.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
 pub fn remember_default_account(
     storage: &crate::storage::Storage,
     family: &str,
@@ -151,6 +181,12 @@ impl ProviderError {
     }
 }
 
+pub struct AddedAccountRuntime {
+    pub provider_id: String,
+    pub custom_name: Option<String>,
+    pub runtime: std::sync::Arc<dyn UsageProvider>,
+}
+
 pub trait UsageProvider: Send + Sync {
     fn definition(&self) -> ProviderDefinition;
     fn has_local_credentials(&self) -> bool;
@@ -177,6 +213,10 @@ pub trait UsageProvider: Send + Sync {
         false
     }
 
+    fn supports_folder_account_import(&self) -> bool {
+        false
+    }
+
     fn is_removable_account(&self) -> bool {
         false
     }
@@ -187,6 +227,14 @@ pub trait UsageProvider: Send + Sync {
 
     fn account_identity(&self) -> Option<&str> {
         None
+    }
+
+    fn account_label(&self) -> Option<String> {
+        None
+    }
+
+    fn is_active_account(&self) -> bool {
+        false
     }
 
     fn api_key_status(&self) -> Option<Result<ApiKeyStatus, ProviderError>> {
@@ -205,6 +253,51 @@ pub trait UsageProvider: Send + Sync {
             ProviderErrorKind::Internal,
             "That provider does not accept an API key.",
         ))
+    }
+
+    fn add_account(
+        &self,
+        _storage: &crate::storage::Storage,
+        _app_data_dir: &std::path::Path,
+        _existing_ids: &std::collections::HashSet<String>,
+        _label: Option<&str>,
+        _credential: Option<&str>,
+    ) -> Result<AddedAccountRuntime, String> {
+        Err("That provider does not support managing additional accounts.".to_owned())
+    }
+
+    fn add_accounts(
+        &self,
+        storage: &crate::storage::Storage,
+        app_data_dir: &std::path::Path,
+        existing_ids: &std::collections::HashSet<String>,
+        label: Option<&str>,
+        credential: Option<&str>,
+    ) -> Result<Vec<AddedAccountRuntime>, String> {
+        self.add_account(storage, app_data_dir, existing_ids, label, credential)
+            .map(|added| vec![added])
+    }
+
+    fn sync_dynamic_accounts(
+        &self,
+        _storage: &crate::storage::Storage,
+        _app_data_dir: &std::path::Path,
+        _existing_ids: &std::collections::HashSet<String>,
+        _existing_identities: &std::collections::HashSet<String>,
+    ) -> Vec<AddedAccountRuntime> {
+        Vec::new()
+    }
+
+    fn companion_account_ids_on_remove(&self, _storage: &crate::storage::Storage) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn remove_account(
+        &self,
+        _storage: &crate::storage::Storage,
+        _app_data_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        Err("That account cannot be removed.".to_owned())
     }
 }
 

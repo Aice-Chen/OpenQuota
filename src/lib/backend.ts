@@ -4,6 +4,7 @@ import type {
   ApiKeyMutationOutcome,
   AppSettings,
   BootstrapState,
+  PricingStatus,
   ProviderApiKeyState,
   ProviderCatalog,
   ResetClaimOutcome,
@@ -64,6 +65,10 @@ export function addProviderAccount(
 
 export function removeProviderAccount(providerId: string) {
   return invoke<BootstrapState>('remove_provider_account', { providerId });
+}
+
+export function pickAccountFolder() {
+  return invoke<string | null>('pick_account_folder');
 }
 
 export function getAppSettings() {
@@ -128,6 +133,14 @@ export function getLogPath() {
 
 export function openLogFolder() {
   return invoke<void>('open_log_folder');
+}
+
+export function getPricingStatus() {
+  return invoke<PricingStatus>('get_pricing_status');
+}
+
+export function refreshPricing() {
+  return invoke<PricingStatus>('refresh_pricing');
 }
 
 export function dismissMainWindow() {

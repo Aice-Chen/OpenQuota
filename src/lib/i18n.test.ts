@@ -37,7 +37,8 @@ describe('i18n localization', () => {
     i18n.setPreference('zhCn');
     expect(i18n.locale).toBe('zh-CN');
     expect(t('settings.appearance')).toBe('外观');
-    expect(translateMetricLabel('Session')).toBe('会话');
+    expect(translateMetricLabel('Session')).toBe('5h');
+    expect(translateMetricLabel('Weekly')).toBe('Week');
     expect(translateLinkLabel('Dashboard')).toBe('控制台');
     expect(translateBackendText('Start Antigravity or run `agy` and try again.')).toBe(
       '请先启动 Antigravity 或运行 `agy` 后重试。',
@@ -102,7 +103,7 @@ describe('i18n localization', () => {
       onToggleUsage: vi.fn(),
       onToggleReset: vi.fn(),
     });
-    expect(screen.getByText('会话')).toBeInTheDocument();
+    expect(screen.getByText('5h')).toBeInTheDocument();
     expect(screen.getByText('剩余 75%')).toBeInTheDocument();
     expect(screen.getByText('3小时后重置')).toBeInTheDocument();
   });

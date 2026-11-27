@@ -43,6 +43,137 @@ impl CodexAuthState {
             || keychain_document().is_some_and(|document| auth_document_has_credentials(&document))
     }
 
+    pub fn has_saved_file_credentials(path: &Path) -> bool {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| parse_auth_document(&text))
+            .is_some_and(|document| {
+                auth_document_has_credentials(&document)
+                    || string_at(&document, "/tokens/refresh_token")
+                        .is_some_and(|value| !value.trim().is_empty())
+            })
+    }
+
+    pub fn load_saved_file(path: &Path) -> Result<Self, CodexError> {
+        let text = fs::read_to_string(path).map_err(|_| CodexError::InvalidAuth)?;
+        let document = parse_auth_document(&text).ok_or(CodexError::InvalidAuth)?;
+        let access_token = string_at(&document, "/tokens/access_token").unwrap_or_default();
+        let refresh_token =
+            string_at(&document, "/tokens/refresh_token").filter(|v| !v.trim().is_empty());
+        if access_token.trim().is_empty() && refresh_token.is_none() {
+            return Err(CodexError::NotLoggedIn);
+        }
+        Ok(Self {
+            source: AuthSource::File(path.to_path_buf()),
+            refresh_token,
+            account_id: string_at(&document, "/tokens/account_id"),
+            last_refresh: string_at(&document, "/last_refresh"),
+            document,
+            access_token,
+        })
+    }
+
+    pub fn save_saved_file(path: &Path, document: &Value) -> Result<(), CodexError> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| CodexError::AuthWrite)?;
+        }
+        save_file_document(path, document)
+    }
+
+    pub fn parse_manual_credential(input: &str) -> Option<Value> {
+        let trimmed = input.trim().trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(mut doc) = parse_auth_document(trimmed) {
+            if doc.get("tokens").is_none() {
+                let access = doc
+                    .get("access_token")
+                    .or_else(|| doc.get("accessToken"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let refresh = doc
+                    .get("refresh_token")
+                    .or_else(|| doc.get("refreshToken"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let account_id = doc
+                    .get("account_id")
+                    .or_else(|| doc.get("accountId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if !access.trim().is_empty()
+                    || refresh.as_deref().is_some_and(|r| !r.trim().is_empty())
+                {
+                    let mut tokens = serde_json::Map::new();
+                    tokens.insert("access_token".into(), Value::String(access));
+                    if let Some(r) = refresh {
+                        tokens.insert("refresh_token".into(), Value::String(r));
+                    }
+                    if let Some(aid) = account_id {
+                        tokens.insert("account_id".into(), Value::String(aid));
+                    }
+                    doc = Value::Object({
+                        let mut root = serde_json::Map::new();
+                        root.insert("tokens".into(), Value::Object(tokens));
+                        root
+                    });
+                }
+            }
+            let has_access = auth_document_has_credentials(&doc);
+            let has_refresh = string_at(&doc, "/tokens/refresh_token")
+                .is_some_and(|value| !value.trim().is_empty());
+            return (has_access || has_refresh).then_some(doc);
+        }
+        let stripped = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+            .unwrap_or(trimmed)
+            .trim();
+        if stripped.len() < 16 || stripped.chars().any(char::is_whitespace) {
+            return None;
+        }
+        if stripped.matches('.').count() == 2 {
+            Some(serde_json::json!({
+                "tokens": { "access_token": stripped }
+            }))
+        } else {
+            Some(serde_json::json!({
+                "tokens": { "access_token": "", "refresh_token": stripped }
+            }))
+        }
+    }
+
+    pub fn short_email_label(&self) -> Option<String> {
+        let email = self
+            .document
+            .pointer("/tokens/id_token")
+            .and_then(Value::as_str)
+            .and_then(jwt_payload)
+            .and_then(|p| p.get("email").and_then(Value::as_str).map(str::to_owned))
+            .or_else(|| {
+                jwt_payload(&self.access_token).and_then(|p| {
+                    p.pointer("/https:~1~1api.openai.com~1profile/email")
+                        .or_else(|| p.get("email"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+            })?;
+        let trimmed = email.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(
+            trimmed
+                .split_once('@')
+                .map(|(local, _)| local)
+                .filter(|local| !local.is_empty())
+                .unwrap_or(trimmed)
+                .to_owned(),
+        )
+    }
+
     pub fn load_candidates() -> Result<Vec<Self>, CodexError> {
         let mut candidates = Vec::new();
         let mut api_key_only = false;
@@ -89,13 +220,6 @@ impl CodexAuthState {
         }
     }
 
-    pub fn observed_account_identity() -> Option<String> {
-        Self::load_candidates()
-            .ok()?
-            .into_iter()
-            .find_map(|state| state.account_identity())
-    }
-
     pub(super) fn account_identity(&self) -> Option<String> {
         self.account_id
             .as_deref()
@@ -124,6 +248,9 @@ impl CodexAuthState {
     }
 
     pub fn needs_refresh(&self, now: DateTime<Utc>) -> bool {
+        if self.access_token.trim().is_empty() {
+            return true;
+        }
         if let Some(expiry) = jwt_expiry(&self.access_token) {
             return expiry.signed_duration_since(now).num_seconds()
                 <= REFRESH_WINDOW.as_secs() as i64;

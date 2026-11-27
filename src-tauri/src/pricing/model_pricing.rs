@@ -5,19 +5,31 @@ use super::{ModelRates, PricingCatalog, PricingSupplement, TokenBreakdown};
 pub struct ModelPricing {
     pub supplement: PricingSupplement,
     pub primary: PricingCatalog,
+    pub openrouter: PricingCatalog,
     pub secondary: PricingCatalog,
     memo: Mutex<HashMap<String, Option<ModelRates>>>,
 }
 
 impl ModelPricing {
+    #[cfg(test)]
     pub fn new(
         supplement: PricingSupplement,
         primary: PricingCatalog,
         secondary: PricingCatalog,
     ) -> Self {
+        Self::with_openrouter(supplement, primary, PricingCatalog::default(), secondary)
+    }
+
+    pub fn with_openrouter(
+        supplement: PricingSupplement,
+        primary: PricingCatalog,
+        openrouter: PricingCatalog,
+        secondary: PricingCatalog,
+    ) -> Self {
         Self {
             supplement,
             primary,
+            openrouter,
             secondary,
             memo: Mutex::new(HashMap::new()),
         }
@@ -79,6 +91,9 @@ impl ModelPricing {
         if let Some((_, rates)) = self.primary.find_exact(name) {
             return Some(rates);
         }
+        if let Some((_, rates)) = self.openrouter.find_exact(name) {
+            return Some(rates);
+        }
         if let Some(rates) = self.fast_variant(name) {
             return Some(rates);
         }
@@ -86,6 +101,9 @@ impl ModelPricing {
             return self.secondary.find_exact(name).map(|(_, rates)| rates);
         }
         if let Some((_, rates)) = self.primary.find_fuzzy(name) {
+            return Some(rates);
+        }
+        if let Some((_, rates)) = self.openrouter.find_fuzzy(name) {
             return Some(rates);
         }
         self.secondary.find_exact(name).map(|(_, rates)| rates)
@@ -113,7 +131,9 @@ impl ModelPricing {
         }
         self.primary
             .find_exact(base)
+            .or_else(|| self.openrouter.find_exact(base))
             .or_else(|| self.primary.find_fuzzy(base))
+            .or_else(|| self.openrouter.find_fuzzy(base))
             .or_else(|| self.secondary.find_exact(base))
     }
 }

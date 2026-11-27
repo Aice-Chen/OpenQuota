@@ -675,7 +675,9 @@ impl SettingsService {
             .map(|value| value.trim().chars().take(48).collect::<String>())
             .filter(|value| !value.is_empty())
         {
-            next.provider_names.insert(provider_id.to_owned(), name);
+            next.provider_names
+                .insert(provider_id.to_owned(), name.clone());
+            next.account_names.insert(provider_id.to_owned(), name);
         }
         self.storage
             .save_settings(&next)
@@ -697,6 +699,7 @@ impl SettingsService {
         next.providers.retain(|provider| provider.id != provider_id);
         next.known_provider_ids.retain(|id| id != provider_id);
         next.provider_names.remove(provider_id);
+        next.account_names.remove(provider_id);
         let mut detected_set = detected_provider_set(&next);
         detected_set.remove(provider_id);
         let persisted_accounts = persisted_account_provider_ids(&self.storage)
@@ -863,6 +866,15 @@ fn normalize_with_persisted_accounts(
         .map(|shortcut| shortcut.trim().to_owned())
         .filter(|shortcut| !shortcut.is_empty());
     settings.provider_names.retain(|provider_id, name| {
+        if !registry.supports_account_names(provider_id)
+            && !persisted_accounts.contains(provider_id)
+        {
+            return false;
+        }
+        *name = name.trim().chars().take(48).collect();
+        !name.is_empty()
+    });
+    settings.account_names.retain(|provider_id, name| {
         if !registry.supports_account_names(provider_id)
             && !persisted_accounts.contains(provider_id)
         {
@@ -1883,7 +1895,7 @@ mod tests {
         codex.metrics.retain(|metric| {
             !matches!(
                 metric.id.as_str(),
-                "codex.spark" | "codex.sparkWeekly" | "codex.credits" | "codex.rateLimitResets"
+                "codex.credits" | "codex.rateLimitResets"
             )
         });
 
@@ -1901,12 +1913,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             &["codex.session", "codex.weekly"]
         );
-        for id in [
-            "codex.spark",
-            "codex.sparkWeekly",
-            "codex.credits",
-            "codex.rateLimitResets",
-        ] {
+        for id in ["codex.credits", "codex.rateLimitResets"] {
             let metric = codex.metrics.iter().find(|metric| metric.id == id).unwrap();
             assert!(metric.enabled);
             assert_eq!(metric.section, MetricSection::OnDemand);

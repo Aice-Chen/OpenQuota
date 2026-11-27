@@ -1,4 +1,4 @@
-import { t, translateUnit } from './i18n.svelte';
+import { translateUnit } from './i18n.svelte';
 import type { AppSettings } from './types';
 
 export type MetricNumberKind = 'percent' | 'dollars' | 'count';
@@ -67,27 +67,7 @@ export function formatSpendValue(
 }
 
 export function totalSpendRingCenter(value: number, metric: AppSettings['totalSpendMetric']) {
-  if (metric === 'cost') {
-    return { primary: formatMetricNumber(value, 'dollars', 'tray'), unit: t('spend.unitDollars') };
-  }
-  if (metric === 'costPerMillion') {
-    return { primary: formatMetricNumber(value, 'dollars', 'row'), unit: 'MTok' };
-  }
-  const magnitude = Math.abs(value);
-  if (magnitude >= 1_000_000_000) {
-    return {
-      primary: rowNumberFormatter.format(value / 1_000_000_000),
-      unit: t('spend.unitBillion'),
-    };
-  }
-  if (magnitude >= 1_000_000) {
-    return {
-      primary: rowNumberFormatter.format(value / 1_000_000),
-      unit: t('spend.unitMillion'),
-    };
-  }
-  if (magnitude >= 1_000) {
-    return { primary: rowNumberFormatter.format(value / 1_000), unit: t('spend.unitThousand') };
-  }
-  return { primary: rowNumberFormatter.format(value), unit: t('spend.unitTokens') };
+  if (metric === 'cost') return formatMetricNumber(value, 'dollars', 'tray');
+  if (metric === 'costPerMillion') return formatMetricNumber(value, 'dollars', 'row');
+  return formatMetricNumber(value, 'count', 'row');
 }

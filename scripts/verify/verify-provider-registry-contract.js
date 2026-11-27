@@ -8,6 +8,7 @@ const rustConsumers = [
   'src-tauri/src/pacing.rs',
   'src-tauri/src/notifications.rs',
   'src-tauri/src/commands/bootstrap.rs',
+  'src-tauri/src/commands/provider.rs',
   'src-tauri/src/commands/settings.rs',
 ];
 const frontendConsumers = [
@@ -16,6 +17,7 @@ const frontendConsumers = [
   'src/lib/CustomizeProviderList.svelte',
   'src/lib/Dashboard.svelte',
   'src/lib/MetricRenderer.svelte',
+  'src/lib/ProviderAccountsSection.svelte',
   'src/lib/StatusMetric.svelte',
   'src/lib/TotalSpend.svelte',
   'src/lib/metrics.ts',

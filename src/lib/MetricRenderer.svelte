@@ -36,7 +36,46 @@
   const valueMetric = $derived.by(() => {
     const source = definition?.source;
     if (source?.kind !== 'value' && source?.kind !== 'quotaOrValue') return null;
-    return snapshot.valueMetrics.find((item) => item.id === source.sourceId) ?? null;
+    const direct = snapshot.valueMetrics.find((item) => item.id === source.sourceId);
+    if (direct) return direct;
+    // Legacy cached snapshot compatibility: render dollar-denominated extra quota as single-line value.
+    if (
+      source.kind === 'quotaOrValue' &&
+      source.sourceId === 'extra' &&
+      quota?.format === 'dollars' &&
+      quota.usedValue !== null
+    ) {
+      return {
+        id: quota.id,
+        label: quota.label,
+        values:
+          quota.limitValue !== null && quota.limitValue > 0
+            ? [
+                {
+                  number: quota.usedValue,
+                  kind: 'dollars' as const,
+                  label: 'used',
+                  estimated: false,
+                },
+                {
+                  number: quota.limitValue,
+                  kind: 'dollars' as const,
+                  label: 'limit',
+                  estimated: false,
+                },
+              ]
+            : [
+                {
+                  number: quota.usedValue,
+                  kind: 'dollars' as const,
+                  label: 'spent',
+                  estimated: false,
+                },
+              ],
+        expiriesAt: [],
+      };
+    }
+    return null;
   });
   const statusMetric = $derived.by(() => {
     const source = definition?.source;
@@ -49,7 +88,15 @@
   const displayLabel = $derived(definition ? translateMetricLabel(definition.label) : '');
 </script>
 
-{#if (definition?.source.kind === 'quota' || definition?.source.kind === 'quotaOrValue') && quota}
+{#if definition?.source.kind === 'quotaOrValue' && valueMetric}
+  <ValueMetric
+    label={displayLabel}
+    metric={valueMetric}
+    {now}
+    resetDisplay={settings.resetDisplay}
+    timeFormat={settings.timeFormat}
+  />
+{:else if (definition?.source.kind === 'quota' || definition?.source.kind === 'quotaOrValue') && quota}
   <QuotaMetric
     {quota}
     {now}
@@ -68,14 +115,6 @@
         ...settings,
         resetDisplay: settings.resetDisplay === 'countdown' ? 'exact' : 'countdown',
       })}
-  />
-{:else if definition?.source.kind === 'quotaOrValue' && valueMetric}
-  <ValueMetric
-    label={displayLabel}
-    metric={valueMetric}
-    {now}
-    resetDisplay={settings.resetDisplay}
-    timeFormat={settings.timeFormat}
   />
 {:else if definition?.source.kind === 'quota' || definition?.source.kind === 'quotaOrValue'}
   <section class="metric metric--no-data" aria-label={t('quota.aria', { label: displayLabel })}>

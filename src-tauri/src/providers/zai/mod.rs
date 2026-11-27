@@ -39,7 +39,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         metrics: vec![
             MetricDefinition::quota(
                 "zai.session",
-                "Session",
+                "Z.ai · 5h",
                 "session",
                 false,
                 true,
@@ -49,7 +49,7 @@ pub(crate) fn definition() -> ProviderDefinition {
             ),
             MetricDefinition::quota(
                 "zai.weekly",
-                "Weekly",
+                "Z.ai · Week",
                 "weekly",
                 false,
                 true,

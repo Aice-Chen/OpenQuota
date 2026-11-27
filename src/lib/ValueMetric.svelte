@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from 'svelte';
   import { t } from './i18n.svelte';
-  import { formatMetricValue } from './metricFormat';
+  import { formatMetricNumber, formatMetricValue } from './metricFormat';
   import { formatExpiryParts } from './pacing';
   import Icon from './Icon.svelte';
   import ResetCreditsDetail from './ResetCreditsDetail.svelte';
@@ -23,15 +23,75 @@
   let detailTrigger = $state<HTMLButtonElement>();
   let restoringTriggerFocus = false;
   const showsResetDetail = $derived(metric?.id === 'rateLimitResets');
-  const hasEstimatedValue = $derived(metric?.values.some((value) => value.estimated) ?? false);
 
-  const reading = $derived(
-    metric?.values
-      .map((value) => formatMetricValue(value.number, value.kind, 'row', value.label ?? undefined))
-      .join(' · ') ?? t('common.noData'),
+  const creditsPair = $derived.by(() => {
+    if (metric?.id !== 'credits' || metric.values.length !== 2) return null;
+    const usd = metric.values.find((v) => v.kind === 'dollars');
+    const credits = metric.values.find((v) => v.kind === 'count' && v.label === 'credits');
+    return usd && credits ? { usd, credits } : null;
+  });
+
+  const cappedDollarPair = $derived.by(() => {
+    if (!metric || metric.values.length !== 2) return null;
+    const [first, second] = metric.values;
+    if (
+      first.kind === 'dollars' &&
+      first.label === 'used' &&
+      second.kind === 'dollars' &&
+      second.label === 'limit'
+    ) {
+      return { used: first.number, limit: second.number };
+    }
+    return null;
+  });
+
+  const hasEstimatedValue = $derived(
+    creditsPair ? false : (metric?.values.some((value) => value.estimated) ?? false),
   );
+
+  const reading = $derived.by(() => {
+    if (!metric) return t('common.noData');
+    if (creditsPair) {
+      return formatMetricValue(creditsPair.credits.number, 'count', 'row', 'credits');
+    }
+    if (cappedDollarPair) {
+      const usedText = formatMetricNumber(cappedDollarPair.used, 'dollars', 'row');
+      const roundedLimit = Math.round(cappedDollarPair.limit * 100) / 100;
+      const limitStyle =
+        Math.abs(roundedLimit) < 1000 && Number.isInteger(roundedLimit) ? 'tray' : 'row';
+      const limitText = formatMetricNumber(cappedDollarPair.limit, 'dollars', limitStyle);
+      return `${usedText} / ${limitText}`;
+    }
+    return metric.values
+      .map((value) => formatMetricValue(value.number, value.kind, 'row', value.label ?? undefined))
+      .join(' · ');
+  });
+
   const tooltip = $derived.by(() => {
     if (!metric) return undefined;
+    if (creditsPair) {
+      const approxUsd = `~${formatMetricNumber(creditsPair.usd.number, 'dollars', 'full')}`;
+      if (Math.abs(creditsPair.credits.number) >= 1000) {
+        const fullCredits = formatMetricValue(
+          creditsPair.credits.number,
+          'count',
+          'full',
+          'credits',
+        );
+        return `${fullCredits} · ${approxUsd}`;
+      }
+      return approxUsd;
+    }
+    if (cappedDollarPair) {
+      const used = formatMetricNumber(cappedDollarPair.used, 'dollars', 'full');
+      const remaining = formatMetricNumber(
+        Math.max(0, cappedDollarPair.limit - cappedDollarPair.used),
+        'dollars',
+        'full',
+      );
+      const limit = formatMetricNumber(cappedDollarPair.limit, 'dollars', 'full');
+      return t('value.monthlyCapTooltip', { used, remaining, limit });
+    }
     if (metric.expiriesAt.length && !showsResetDetail) {
       const sorted = [...metric.expiriesAt].sort();
       const lines = sorted.map((expiry, index) => {
@@ -180,7 +240,7 @@
       align-items: baseline;
       justify-content: space-between;
       gap: 8px;
-      padding: 6px 14px;
+      padding: 5px 9px;
       font-size: 12px;
       line-height: 15px;
     }
@@ -239,7 +299,7 @@
     }
 
     :root[data-density='compact'] .value-row {
-      padding: 3px 14px;
+      padding: 3.5px 8px;
       font-size: 11px;
     }
   }

@@ -252,17 +252,19 @@
       background: transparent;
       font: inherit;
       font-size: 13px;
-      line-height: 17px;
+      line-height: 16px;
     }
 
     .metric__heading .metric-estimate {
       display: inline-flex;
+      align-items: center;
       margin-left: 3px;
       color: var(--secondary);
-      vertical-align: -1px;
     }
 
     .metric__heading .pace-warning__icon {
+      display: inline-flex;
+      align-items: center;
       color: var(--meter-critical);
     }
 

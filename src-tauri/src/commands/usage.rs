@@ -52,6 +52,7 @@ pub async fn refresh_usage(
     settings: State<'_, Arc<SettingsService>>,
     notifications: State<'_, Arc<NotificationEvaluator>>,
 ) -> Result<UsageViewState, ()> {
+    crate::commands::provider::sync_dynamic_provider_accounts(&app).await;
     let progress_app = app.clone();
     let progress_settings = settings.inner().clone();
     let observed_account_revision = Arc::new(AtomicU64::new(settings.account_revision()));
@@ -80,6 +81,7 @@ pub async fn refresh_provider_usage(
     notifications: State<'_, Arc<NotificationEvaluator>>,
     provider_id: String,
 ) -> Result<UsageViewState, String> {
+    crate::commands::provider::sync_dynamic_provider_accounts(&app).await;
     if !settings.enabled_provider_ids().contains(&provider_id) {
         return Err("Provider is not enabled.".to_owned());
     }

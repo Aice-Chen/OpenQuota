@@ -50,8 +50,7 @@ export const TOTAL_SPEND_GEOMETRY = {
   legendRowHeight: 22,
   periodFontSize: 11,
   legendFontSize: 12,
-  centerFontSize: 13,
-  centerUnitFontSize: 9,
+  centerFontSize: 14,
 } as const;
 export const TOTAL_SPEND_OUTER_PADDING = TOTAL_SPEND_GEOMETRY.outerPadding;
 
@@ -127,19 +126,20 @@ export function buildProviderShareRows(
         rows.push(quotaShareRow(quota, settings, now));
       } else if (source.kind === 'quotaOrValue') {
         const valueMetric = snapshot.valueMetrics.find((item) => item.id === source.sourceId);
+        if (!valueMetric) continue;
         rows.push({
           kind: 'text',
           label: translateMetricLabel(definition.label),
-          value: valueMetric
-            ? valueMetric.values
-                .map((value) =>
-                  formatMetricValue(value.number, value.kind, 'row', value.label ?? undefined),
-                )
-                .join(' · ')
-            : t('common.noData'),
+          value: valueMetric.values
+            .map((value) =>
+              formatMetricValue(value.number, value.kind, 'row', value.label ?? undefined),
+            )
+            .join(' · '),
           condensed: previousTextSection === metric.section,
         });
         previousTextSection = metric.section;
+        continue;
+      } else if (snapshot.quotas.length > 0) {
         continue;
       } else {
         rows.push({
@@ -167,10 +167,11 @@ export function buildProviderShareRows(
 
     if (source.kind === 'status') {
       const statusMetric = snapshot.statusMetrics.find((item) => item.id === source.sourceId);
+      if (!statusMetric) continue;
       rows.push({
         kind: 'text',
         label: translateMetricLabel(definition.label),
-        value: statusMetric?.text ?? t('common.noData'),
+        value: statusMetric.text,
         condensed: previousTextSection === metric.section,
       });
       previousTextSection = metric.section;
@@ -179,16 +180,15 @@ export function buildProviderShareRows(
 
     if (source.kind === 'value') {
       const valueMetric = snapshot.valueMetrics.find((item) => item.id === source.sourceId);
+      if (!valueMetric) continue;
       rows.push({
         kind: 'text',
         label: translateMetricLabel(definition.label),
-        value: valueMetric
-          ? valueMetric.values
-              .map((value) =>
-                formatMetricValue(value.number, value.kind, 'row', value.label ?? undefined),
-              )
-              .join(' · ')
-          : t('common.noData'),
+        value: valueMetric.values
+          .map((value) =>
+            formatMetricValue(value.number, value.kind, 'row', value.label ?? undefined),
+          )
+          .join(' · '),
         condensed: previousTextSection === metric.section,
       });
       previousTextSection = metric.section;
@@ -656,10 +656,7 @@ function drawSpendBody(
   context.fillStyle = palette.text;
   context.font = `600 ${TOTAL_SPEND_GEOMETRY.centerFontSize}px system-ui`;
   context.textAlign = 'center';
-  context.fillText(center.primary, centerX, centerY - 1);
-  context.fillStyle = palette.secondary;
-  context.font = `600 ${TOTAL_SPEND_GEOMETRY.centerUnitFontSize}px system-ui`;
-  context.fillText(center.unit, centerX, centerY + 13);
+  context.fillText(center, centerX, centerY + 5);
   context.textAlign = 'left';
 
   const legendLeft =

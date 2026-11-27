@@ -219,10 +219,7 @@ fn resolved_groups(
         .filter(|provider| provider.enabled)
         .filter_map(|provider| {
             let definition = registry.definition(&provider.id)?;
-            let snapshot = state
-                .providers
-                .get(&provider.id)
-                .and_then(|state| state.snapshot.as_ref())?;
+            let snapshot = resolve_provider_snapshot(&provider.id, state, settings)?;
             let metrics = provider
                 .metrics
                 .iter()
@@ -231,7 +228,7 @@ fn resolved_groups(
                     let metric_definition = registry.metric(&metric.id)?;
                     let mut resolved = tray_metric_localized(
                         &metric_definition,
-                        snapshot,
+                        &snapshot,
                         settings.usage_display,
                         zh,
                     )?;
@@ -250,6 +247,132 @@ fn resolved_groups(
             })
         })
         .collect()
+}
+
+fn resolve_provider_snapshot<'a>(
+    provider_id: &str,
+    state: &'a UsageViewState,
+    settings: &'a AppSettings,
+) -> Option<std::borrow::Cow<'a, ProviderSnapshot>> {
+    use crate::models::AccountDisplayStrategy;
+    use crate::providers::{is_account_provider_id, provider_family};
+    use std::borrow::Cow;
+
+    if is_account_provider_id(provider_id) {
+        return state
+            .providers
+            .get(provider_id)
+            .and_then(|s| s.snapshot.as_ref())
+            .map(Cow::Borrowed);
+    }
+
+    let family = provider_family(provider_id);
+    let family_ids = settings
+        .providers
+        .iter()
+        .filter(|item| item.enabled && provider_family(&item.id) == family)
+        .map(|item| item.id.as_str())
+        .collect::<Vec<_>>();
+
+    if family_ids.len() <= 1 {
+        return state
+            .providers
+            .get(provider_id)
+            .and_then(|s| s.snapshot.as_ref())
+            .map(Cow::Borrowed);
+    }
+
+    let candidates = family_ids
+        .iter()
+        .filter_map(|id| {
+            let view = state.providers.get(*id)?;
+            let snapshot = view.snapshot.as_ref()?;
+            Some((*id, view, snapshot))
+        })
+        .collect::<Vec<_>>();
+
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let selected = match settings.account_display {
+        AccountDisplayStrategy::First => candidates.first().copied(),
+        AccountDisplayStrategy::Active => candidates
+            .iter()
+            .find(|(_, view, _)| view.active_account)
+            .or_else(|| candidates.first())
+            .copied(),
+        AccountDisplayStrategy::LowestAvailable => select_lowest_available_candidate(&candidates),
+    }?;
+
+    let (_, _, snapshot) = selected;
+    let usage_empty = snapshot.usage.today.is_none()
+        && snapshot.usage.yesterday.is_none()
+        && snapshot.usage.last_30_days.is_none()
+        && snapshot.usage.daily.is_empty();
+    if usage_empty {
+        if let Some(base_snap) = state
+            .providers
+            .get(provider_id)
+            .and_then(|s| s.snapshot.as_ref())
+        {
+            let mut merged = snapshot.clone();
+            merged.usage = base_snap.usage.clone();
+            return Some(Cow::Owned(merged));
+        }
+    }
+    Some(Cow::Borrowed(snapshot))
+}
+
+fn select_lowest_available_candidate<'a>(
+    candidates: &[(
+        &'a str,
+        &'a crate::models::ProviderViewState,
+        &'a ProviderSnapshot,
+    )],
+) -> Option<(
+    &'a str,
+    &'a crate::models::ProviderViewState,
+    &'a ProviderSnapshot,
+)> {
+    let min_remaining = |snap: &ProviderSnapshot| -> Option<f64> {
+        snap.quotas
+            .iter()
+            .filter(|q| q.format == QuotaFormat::Percent)
+            .map(|q| (100.0 - q.used_percent).clamp(0.0, 100.0))
+            .reduce(f64::min)
+    };
+
+    let available = candidates
+        .iter()
+        .filter_map(|entry| {
+            let rem = min_remaining(entry.2)?;
+            (rem > 0.0).then_some((*entry, rem))
+        })
+        .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(entry, _)| entry);
+
+    if available.is_some() {
+        return available;
+    }
+
+    candidates
+        .iter()
+        .filter_map(|entry| {
+            let rem = min_remaining(entry.2)?;
+            (rem <= 0.0).then(|| {
+                let earliest = entry.2.quotas.iter().filter_map(|q| q.resets_at).min();
+                (*entry, earliest)
+            })
+        })
+        .min_by(|((_, _, _), a), ((_, _, _), b)| match (a, b) {
+            (Some(ta), Some(tb)) => ta.cmp(tb),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        })
+        .map(|(entry, _)| entry)
+        .or_else(|| candidates.first().copied())
 }
 
 #[cfg(test)]
@@ -336,7 +459,7 @@ fn tray_metric_localized(
         MetricSource::Value { source_id } => value_metric(snapshot, source_id, suffix, zh),
         MetricSource::Status { source_id } => status_metric(snapshot, source_id, zh),
         MetricSource::Usage { period } => usage_metric(
-            crate::i18n::translate_metric_label(&definition.label, zh),
+            &crate::i18n::translate_metric_label(&definition.label, zh),
             usage_period(snapshot, *period),
         ),
         MetricSource::Trend => None,
@@ -374,22 +497,62 @@ fn value_metric(
         .value_metrics
         .iter()
         .find(|metric| metric.id == source_id)?;
-    let value = metric
-        .values
+    let label = crate::i18n::translate_metric_label(&metric.label, zh);
+
+    // Monthly capped dollar spend (e.g., Claude Extra Usage: $12.50 / $50)
+    if metric.values.len() == 2
+        && metric.values[0].kind == MetricValueKind::Dollars
+        && metric.values[0].label.as_deref() == Some("used")
+        && metric.values[1].kind == MetricValueKind::Dollars
+        && metric.values[1].label.as_deref() == Some("limit")
+    {
+        let used = metric.values[0].number.max(0.0);
+        let limit = metric.values[1].number.max(0.0);
+        let limit_str = if (limit.fract()).abs() < 0.005 {
+            format!("${limit:.0}")
+        } else {
+            format!("${limit:.2}")
+        };
+        let value = format!("${used:.0}/{limit_str}");
+        let detail = format!("{label} ${used:.2} / {limit_str}");
+        return Some(TrayMetric {
+            value,
+            detail,
+            gauge: None,
+        });
+    }
+
+    // Credit balance with USD estimate (Codex / Antigravity): keep primary credits count only
+    let display_values: Vec<&MetricValue> = if metric.id == "credits" && metric.values.len() == 2 {
+        let credits_only: Vec<&MetricValue> = metric
+            .values
+            .iter()
+            .filter(|v| !(v.kind == MetricValueKind::Dollars && v.estimated))
+            .collect();
+        if credits_only.is_empty() {
+            metric.values.iter().collect()
+        } else {
+            credits_only
+        }
+    } else {
+        metric.values.iter().collect()
+    };
+
+    let value = display_values
         .iter()
+        .copied()
         .map(format_tray_value)
         .collect::<Vec<_>>()
         .join(" · ");
-    let detail = metric
-        .values
+    let detail = display_values
         .iter()
+        .copied()
         .map(|item| format_detail_value(item, zh))
         .collect::<Vec<_>>()
         .join(" · ");
     let value = tray_suffix
         .map(|suffix| format!("{value} {suffix}"))
         .unwrap_or(value);
-    let label = crate::i18n::translate_metric_label(&metric.label, zh);
     Some(TrayMetric {
         value,
         detail: format!("{label} {detail}"),
@@ -859,8 +1022,8 @@ mod tests {
             crate::models::UsageDisplay::Left,
         )
         .unwrap();
-        assert_eq!(metric.value, "$33 · 821 credits");
-        assert_eq!(metric.detail, "Extra Usage $32.84 · 821 credits");
+        assert_eq!(metric.value, "821 credits");
+        assert_eq!(metric.detail, "Extra Usage 821 credits");
         assert_eq!(metric.gauge, None);
     }
 

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Cancels stale delayed dismissals when a tray click races a focus-loss event.
 ///
@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Default)]
 pub struct PopupDismissGuard {
     generation: AtomicU64,
+    modal_depth: AtomicUsize,
 }
 
 impl PopupDismissGuard {
@@ -21,6 +22,20 @@ impl PopupDismissGuard {
 
     pub fn is_current(&self, token: u64) -> bool {
         self.token() == token
+    }
+
+    pub fn begin_modal(&self) {
+        self.modal_depth.fetch_add(1, Ordering::SeqCst);
+        self.cancel_pending();
+    }
+
+    pub fn end_modal(&self) {
+        self.modal_depth.fetch_sub(1, Ordering::SeqCst);
+        self.cancel_pending();
+    }
+
+    pub fn is_modal_open(&self) -> bool {
+        self.modal_depth.load(Ordering::SeqCst) > 0
     }
 }
 

@@ -29,80 +29,159 @@ pub fn map_usage(
     append_window(
         &mut quotas,
         "session",
-        "Session",
+        "Claude · 5h",
         object.get("five_hour"),
         5 * 60 * 60,
     );
     append_window(
         &mut quotas,
         "weekly",
-        "Weekly",
+        "Claude · Week",
         object.get("seven_day"),
         7 * 24 * 60 * 60,
     );
-    append_window(
-        &mut quotas,
-        "sonnet",
-        "Sonnet",
-        object.get("seven_day_sonnet"),
-        7 * 24 * 60 * 60,
-    );
+    let mut seen_scoped = std::collections::HashSet::new();
+    let mut extra_keys = object.keys().collect::<Vec<_>>();
+    extra_keys.sort();
+    for key in extra_keys {
+        if let Some(model_raw) = key.strip_prefix("five_hour_") {
+            let display = title_case_slug(model_raw);
+            let slug = slugify(model_raw);
+            if !display.is_empty() && !slug.is_empty() && seen_scoped.insert((slug.clone(), "5h")) {
+                append_window(
+                    &mut quotas,
+                    &format!("dyn:{slug}"),
+                    &format!("{display} · 5h"),
+                    object.get(key),
+                    5 * 60 * 60,
+                );
+            }
+        } else if let Some(model_raw) = key.strip_prefix("seven_day_") {
+            let display = title_case_slug(model_raw);
+            let slug = slugify(model_raw);
+            if !display.is_empty() && !slug.is_empty() && seen_scoped.insert((slug.clone(), "Week"))
+            {
+                let id = if slug == "sonnet" {
+                    "sonnet".to_owned()
+                } else {
+                    format!("dyn:{slug}:weekly")
+                };
+                append_window(
+                    &mut quotas,
+                    &id,
+                    &format!("{display} · Week"),
+                    object.get(key),
+                    7 * 24 * 60 * 60,
+                );
+            }
+        }
+    }
     if let Some(limits) = object.get("limits").and_then(Value::as_array) {
-        if let Some(limit) = limits.iter().find(|limit| {
-            limit.get("kind").and_then(Value::as_str) == Some("weekly_scoped")
-                && limit
-                    .pointer("/scope/model/display_name")
-                    .and_then(Value::as_str)
-                    == Some("Fable")
-        }) {
+        for limit in limits {
+            let Some(display_name) = limit
+                .pointer("/scope/model/display_name")
+                .or_else(|| limit.pointer("/scope/display_name"))
+                .or_else(|| limit.get("display_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let slug = slugify(display_name);
+            if slug.is_empty() {
+                continue;
+            }
+            let kind = limit
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("weekly_scoped")
+                .to_ascii_lowercase();
+            let (cadence, period_seconds) =
+                if kind.contains("five_hour") || kind.contains("session") {
+                    ("5h", 5 * 60 * 60)
+                } else if kind.contains("daily") || kind.contains("day") {
+                    ("Day", 24 * 60 * 60)
+                } else {
+                    ("Week", 7 * 24 * 60 * 60)
+                };
+            if !seen_scoped.insert((slug.clone(), cadence)) {
+                continue;
+            }
+            let id = if slug == "fable" && cadence == "Week" {
+                "fable".to_owned()
+            } else if cadence == "5h" {
+                format!("dyn:{slug}")
+            } else {
+                format!("dyn:{slug}:{}", cadence.to_ascii_lowercase())
+            };
+            let percent = limit
+                .get("percent")
+                .or_else(|| limit.get("utilization"))
+                .and_then(number);
             append_percent(
                 &mut quotas,
-                "fable",
-                "Fable",
-                limit.get("percent").and_then(number),
+                &id,
+                &format!("{display_name} · {cadence}"),
+                percent,
                 limit.get("resets_at").and_then(reset_date),
-                7 * 24 * 60 * 60,
+                period_seconds,
             );
         }
     }
     if let Some(extra) = object.get("extra_usage").and_then(Value::as_object) {
         if extra.get("is_enabled").and_then(Value::as_bool) == Some(true) {
-            if let Some(used_cents) = extra.get("used_credits").and_then(number) {
-                let used = used_cents / 100.0;
-                let limit = extra
-                    .get("monthly_limit")
-                    .and_then(number)
-                    .map(|v| v / 100.0);
-                if limit.is_some_and(|value| value > 0.0) {
-                    let limit_value = limit.unwrap_or_default();
-                    quotas.push(QuotaWindow {
-                        id: "extra".into(),
-                        label: "Extra Usage".into(),
-                        used_percent: (used / limit_value * 100.0).clamp(0.0, 100.0),
-                        resets_at: None,
-                        period_seconds: 0,
-                        format: QuotaFormat::Dollars,
-                        used_value: Some(used),
-                        limit_value: Some(limit_value),
-                        unit: None,
-                        estimated: false,
-                        source_note: None,
-                    });
-                } else if used > 0.0 {
-                    value_metrics.push(ValueMetric {
-                        id: "extra".into(),
-                        label: "Extra Usage".into(),
-                        values: vec![MetricValue {
+            let used = extra
+                .get("used_credits")
+                .and_then(number)
+                .map(|cents| (cents / 100.0).max(0.0))
+                .unwrap_or(0.0);
+            let limit = extra
+                .get("monthly_limit")
+                .and_then(number)
+                .map(|v| v / 100.0);
+            if let Some(limit_value) = limit.filter(|value| *value > 0.0) {
+                value_metrics.push(ValueMetric {
+                    id: "extra".into(),
+                    label: "Extra Usage".into(),
+                    values: vec![
+                        MetricValue {
                             number: used,
                             kind: MetricValueKind::Dollars,
-                            label: Some("spent".into()),
+                            label: Some("used".into()),
                             estimated: false,
-                        }],
-                        expiries_at: Vec::new(),
-                    });
-                }
+                        },
+                        MetricValue {
+                            number: limit_value,
+                            kind: MetricValueKind::Dollars,
+                            label: Some("limit".into()),
+                            estimated: false,
+                        },
+                    ],
+                    expiries_at: Vec::new(),
+                });
+            } else if limit.is_none() && used > 0.0 {
+                value_metrics.push(ValueMetric {
+                    id: "extra".into(),
+                    label: "Extra Usage".into(),
+                    values: vec![MetricValue {
+                        number: used,
+                        kind: MetricValueKind::Dollars,
+                        label: Some("spent".into()),
+                        estimated: false,
+                    }],
+                    expiries_at: Vec::new(),
+                });
             }
         }
+    }
+    if let Some(resets_metric) = object
+        .get("rate_limit_resets")
+        .or_else(|| object.get("reset_vouchers"))
+        .or_else(|| object.get("reset_credits"))
+        .and_then(parse_rate_limit_resets)
+    {
+        value_metrics.push(resets_metric);
     }
     Ok(ClaudeMappedUsage {
         plan: format_plan(
@@ -160,6 +239,35 @@ fn append_percent(
     });
 }
 
+fn title_case_slug(raw: &str) -> String {
+    raw.split(['_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            chars
+                .next()
+                .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                .unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn slugify(raw: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    slug.trim_end_matches('-').to_owned()
+}
+
 fn number(value: &Value) -> Option<f64> {
     value
         .as_f64()
@@ -184,6 +292,81 @@ fn reset_date(value: &Value) -> Option<DateTime<Utc>> {
         raw / 1000.0
     };
     DateTime::from_timestamp_millis((seconds * 1000.0) as i64)
+}
+
+pub(super) fn parse_rate_limit_resets(value: &Value) -> Option<ValueMetric> {
+    if let Some(count) = number(value).map(f64::floor) {
+        if count <= 0.0 {
+            return None;
+        }
+        return Some(ValueMetric {
+            id: "rateLimitResets".into(),
+            label: "Rate Limit Resets".into(),
+            values: vec![MetricValue {
+                number: count,
+                kind: MetricValueKind::Count,
+                label: Some("available".into()),
+                estimated: false,
+            }],
+            expiries_at: Vec::new(),
+        });
+    }
+    if let Some(items) = value.as_array() {
+        if items.is_empty() {
+            return None;
+        }
+        let mut expiries_at = items
+            .iter()
+            .filter_map(|item| {
+                item.get("expires_at")
+                    .or_else(|| item.get("expiresAt"))
+                    .or_else(|| item.get("expiry"))
+                    .or(Some(item))
+                    .and_then(reset_date)
+            })
+            .collect::<Vec<_>>();
+        expiries_at.sort();
+        return Some(ValueMetric {
+            id: "rateLimitResets".into(),
+            label: "Rate Limit Resets".into(),
+            values: vec![MetricValue {
+                number: items.len() as f64,
+                kind: MetricValueKind::Count,
+                label: Some("available".into()),
+                estimated: false,
+            }],
+            expiries_at,
+        });
+    }
+    let obj = value.as_object()?;
+    let count = obj
+        .get("available")
+        .or_else(|| obj.get("count"))
+        .or_else(|| obj.get("remaining"))
+        .and_then(number)?
+        .floor();
+    if count <= 0.0 {
+        return None;
+    }
+    let mut expiries_at = obj
+        .get("expiries_at")
+        .or_else(|| obj.get("expiriesAt"))
+        .or_else(|| obj.get("expires_at"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(reset_date).collect::<Vec<_>>())
+        .unwrap_or_default();
+    expiries_at.sort();
+    Some(ValueMetric {
+        id: "rateLimitResets".into(),
+        label: "Rate Limit Resets".into(),
+        values: vec![MetricValue {
+            number: count,
+            kind: MetricValueKind::Count,
+            label: Some("available".into()),
+            estimated: false,
+        }],
+        expiries_at,
+    })
 }
 
 fn format_plan(subscription: Option<&str>, tier: Option<&str>) -> Option<String> {
@@ -236,10 +419,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mapped.plan.as_deref(), Some("Pro 5x"));
-        assert_eq!(mapped.quotas.len(), 5);
-        assert_eq!(mapped.quotas[4].used_percent, 25.0);
-        assert_eq!(mapped.quotas[4].used_value, Some(12.5));
-        assert!(mapped.value_metrics.is_empty());
+        assert_eq!(mapped.quotas.len(), 4);
+        assert_eq!(mapped.value_metrics.len(), 1);
+        assert_eq!(mapped.value_metrics[0].id, "extra");
+        assert_eq!(mapped.value_metrics[0].values[0].number, 12.5);
+        assert_eq!(
+            mapped.value_metrics[0].values[0].label.as_deref(),
+            Some("used")
+        );
+        assert_eq!(mapped.value_metrics[0].values[1].number, 50.0);
+        assert_eq!(
+            mapped.value_metrics[0].values[1].label.as_deref(),
+            Some("limit")
+        );
     }
 
     #[test]
@@ -274,5 +466,42 @@ mod tests {
             mapped.quotas[0].resets_at.unwrap().to_rfc3339(),
             "2099-06-01T12:00:00.123456+00:00"
         );
+    }
+
+    #[test]
+    fn maps_capped_extra_usage_and_omits_zero_uncapped_or_zero_resets() {
+        let body = serde_json::json!({
+            "extra_usage": {
+                "is_enabled": true,
+                "used_credits": 0,
+                "monthly_limit": 5000
+            },
+            "rate_limit_resets": {
+                "available": 2,
+                "expiries_at": ["2099-06-03T00:00:00Z", "2099-06-01T00:00:00Z"]
+            }
+        });
+        let mapped = map_usage(StatusCode::OK, &body, &ClaudeOAuth::default()).unwrap();
+        assert_eq!(mapped.value_metrics.len(), 2);
+        assert_eq!(mapped.value_metrics[0].id, "extra");
+        assert_eq!(mapped.value_metrics[0].values[0].number, 0.0);
+        assert_eq!(mapped.value_metrics[0].values[1].number, 50.0);
+        assert_eq!(mapped.value_metrics[1].id, "rateLimitResets");
+        assert_eq!(mapped.value_metrics[1].values[0].number, 2.0);
+        assert_eq!(mapped.value_metrics[1].expiries_at.len(), 2);
+
+        let zero_body = serde_json::json!({
+            "extra_usage": {
+                "is_enabled": true,
+                "used_credits": 0,
+                "monthly_limit": null
+            },
+            "rate_limit_resets": {
+                "available": 0,
+                "expiries_at": []
+            }
+        });
+        let zero_mapped = map_usage(StatusCode::OK, &zero_body, &ClaudeOAuth::default()).unwrap();
+        assert!(zero_mapped.value_metrics.is_empty());
     }
 }

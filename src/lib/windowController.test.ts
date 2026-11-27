@@ -247,4 +247,55 @@ describe('hybrid window controller', () => {
     await waitFor(() => expect(mocks.fitPanelToContent).toHaveBeenCalledWith(430));
     controller.dispose();
   });
+
+  it('fits immediately on explicit layout or navigation changes even while a provider is refreshing', async () => {
+    let activeScreen: 'dashboard' | 'settings' = 'dashboard';
+    const page = document.querySelector<HTMLElement>('.screen-page')!;
+    let renderedHeight = 460;
+    page.getBoundingClientRect = vi.fn(
+      () =>
+        ({
+          width: 292,
+          height: renderedHeight,
+          top: 0,
+          right: 292,
+          bottom: renderedHeight,
+          left: 0,
+          x: 0,
+          y: 0,
+        }) as DOMRect,
+    );
+    const controller = createWindowController({
+      screen: () => activeScreen,
+      refreshing: () => true,
+      reordering: () => false,
+      automatic: () => true,
+      reducedMotion: () => true,
+      onError: vi.fn(),
+    });
+
+    controller.requestImmediateFit();
+    await waitFor(() => expect(mocks.fitPanelToContent).toHaveBeenLastCalledWith(590));
+
+    activeScreen = 'settings';
+    page.dataset.screen = 'settings';
+    renderedHeight = 980;
+    controller.invalidateDashboardHeight();
+    mocks.getCurrentWindow.mockReturnValue({
+      scaleFactor: vi.fn().mockResolvedValue(1),
+      innerSize: vi.fn().mockResolvedValue({ width: 360, height: 590 }),
+    });
+    controller.requestImmediateFit();
+    await waitFor(() =>
+      expect(document.querySelector<HTMLElement>('.screen-stage')).toHaveStyle({ height: '980px' }),
+    );
+
+    activeScreen = 'dashboard';
+    page.dataset.screen = 'dashboard';
+    renderedHeight = 310;
+    controller.requestImmediateFit();
+    await waitFor(() => expect(mocks.fitPanelToContent).toHaveBeenLastCalledWith(440));
+    expect(document.querySelector<HTMLElement>('.screen-stage')).toHaveStyle({ height: '310px' });
+    controller.dispose();
+  });
 });

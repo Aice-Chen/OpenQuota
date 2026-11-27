@@ -35,15 +35,15 @@ pub fn map_usage(
         rate_limit,
         WindowMetricLabels {
             session_id: "session",
-            session_label: "Session",
+            session_label: "Codex · 5h",
             weekly_id: "weekly",
-            weekly_label: "Weekly",
+            weekly_label: "Codex · Week",
         },
         header_number(response, "x-codex-primary-used-percent"),
         header_number(response, "x-codex-secondary-used-percent"),
         now,
     );
-    quotas.extend(map_spark_windows(&response.body, now));
+    quotas.extend(map_additional_rate_limits(&response.body, now));
 
     let mut value_metrics = Vec::new();
     if let Some(metric) = map_reset_credits(&response.body, reset_credits) {
@@ -60,27 +60,112 @@ pub fn map_usage(
     })
 }
 
-fn map_spark_windows(body: &Value, now: DateTime<Utc>) -> Vec<QuotaWindow> {
-    let Some(entry) = body
-        .get("additional_rate_limits")
-        .and_then(Value::as_array)
-        .and_then(|entries| entries.iter().find(|entry| is_spark_entry(entry)))
-    else {
+fn map_additional_rate_limits(body: &Value, now: DateTime<Utc>) -> Vec<QuotaWindow> {
+    let Some(entries) = body.get("additional_rate_limits").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let rate_limit = entry.get("rate_limit");
-    map_classified_windows(
-        rate_limit,
-        WindowMetricLabels {
-            session_id: "spark",
-            session_label: "Spark",
-            weekly_id: "sparkWeekly",
-            weekly_label: "Spark Weekly",
-        },
-        None,
-        None,
-        now,
-    )
+    let mut quotas = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+    for entry in entries {
+        let Some(object) = entry.as_object() else {
+            continue;
+        };
+        let Some(rate_limit) = object.get("rate_limit").filter(|value| value.is_object()) else {
+            continue;
+        };
+        let (session_id, session_label, weekly_id, weekly_label) = if is_spark_entry(entry) {
+            (
+                "spark".to_owned(),
+                "Spark · 5h".to_owned(),
+                "sparkWeekly".to_owned(),
+                "Spark · Week".to_owned(),
+            )
+        } else {
+            let Some(label) = additional_limit_label(entry) else {
+                continue;
+            };
+            let slug = additional_limit_slug(entry, &label);
+            if slug.is_empty() {
+                continue;
+            }
+            (
+                format!("dyn:{slug}"),
+                format!("{label} · 5h"),
+                format!("dyn:{slug}:weekly"),
+                format!("{label} · Week"),
+            )
+        };
+        let mapped = map_classified_windows(
+            Some(rate_limit),
+            WindowMetricLabels {
+                session_id: &session_id,
+                session_label: &session_label,
+                weekly_id: &weekly_id,
+                weekly_label: &weekly_label,
+            },
+            None,
+            None,
+            now,
+        );
+        for quota in mapped {
+            if seen_ids.insert(quota.id.clone()) {
+                quotas.push(quota);
+            }
+        }
+    }
+    quotas
+}
+
+fn additional_limit_label(entry: &Value) -> Option<String> {
+    if let Some(name) = entry
+        .get("limit_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(name.to_owned());
+    }
+    entry
+        .get("metered_feature")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|feature| {
+            feature
+                .split(['_', '-'])
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    let mut chars = part.chars();
+                    chars
+                        .next()
+                        .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
+                        .unwrap_or_default()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+}
+
+fn additional_limit_slug(entry: &Value, fallback_label: &str) -> String {
+    let raw = entry
+        .get("metered_feature")
+        .or_else(|| entry.get("limit_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback_label);
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    slug.trim_end_matches('-').to_owned()
 }
 
 fn is_spark_entry(entry: &Value) -> bool {
@@ -244,8 +329,8 @@ fn map_window(
 
 fn map_reset_credits(body: &Value, dedicated: Option<&UsageResponse>) -> Option<ValueMetric> {
     let source = reset_credits_source(body, dedicated)?;
-    let count = number(source.get("available_count"))?;
-    if count < 0.0 {
+    let count = number(source.get("available_count"))?.floor();
+    if count <= 0.0 {
         return None;
     }
     let mut expiries_at = source
@@ -266,7 +351,7 @@ fn map_reset_credits(body: &Value, dedicated: Option<&UsageResponse>) -> Option<
         id: "rateLimitResets".into(),
         label: "Rate Limit Resets".into(),
         values: vec![MetricValue {
-            number: count.floor(),
+            number: count,
             kind: MetricValueKind::Count,
             label: Some("available".into()),
             estimated: false,
@@ -313,14 +398,14 @@ fn credits_metric(remaining: f64) -> ValueMetric {
 
 fn read_credits_remaining(response: &UsageResponse) -> Option<f64> {
     if let Some(credits) = response.body.get("credits") {
-        if let Some(balance) = number(credits.get("balance")) {
-            return Some(balance);
-        }
         if credits.get("has_credits").and_then(Value::as_bool) == Some(false) {
-            return Some(0.0);
+            return None;
+        }
+        if let Some(balance) = number(credits.get("balance")) {
+            return (balance.floor() > 0.0).then_some(balance);
         }
     }
-    header_number(response, "x-codex-credits-balance")
+    header_number(response, "x-codex-credits-balance").filter(|balance| balance.floor() > 0.0)
 }
 
 fn parse_expiry(value: Option<&Value>) -> Option<DateTime<Utc>> {
@@ -544,7 +629,7 @@ mod tests {
             now,
         );
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0].metric, "Session");
+        assert_eq!(alerts[0].metric, "Codex · 5h");
         assert_eq!(alerts[0].milestone, Milestone::WillRunOut);
     }
 
@@ -625,12 +710,19 @@ mod tests {
     }
 
     #[test]
-    fn ignores_non_spark_and_malformed_additional_limits() {
+    fn dynamically_maps_non_spark_additional_limits_and_ignores_malformed_entries() {
         let mapped = map_usage(
             &response(json!({
                 "additional_rate_limits": [
                     null,
-                    {"limit_name": "Some Other Model", "rate_limit": {"primary_window": {"used_percent": 50}}},
+                    {
+                        "limit_name": "GPT-5.4 Codex",
+                        "metered_feature": "gpt_5_4_codex",
+                        "rate_limit": {
+                            "primary_window": {"used_percent": 30, "limit_window_seconds": 18000},
+                            "secondary_window": {"used_percent": 50, "limit_window_seconds": 604800}
+                        }
+                    },
                     {"limit_name": "GPT-Codex-Spark"}
                 ]
             })),
@@ -638,7 +730,13 @@ mod tests {
             Utc::now(),
         )
         .unwrap();
-        assert!(mapped.quotas.is_empty());
+        assert_eq!(mapped.quotas.len(), 2);
+        assert_eq!(mapped.quotas[0].id, "dyn:gpt-5-4-codex");
+        assert_eq!(mapped.quotas[0].label, "GPT-5.4 Codex · 5h");
+        assert_eq!(mapped.quotas[0].used_percent, 30.0);
+        assert_eq!(mapped.quotas[1].id, "dyn:gpt-5-4-codex:weekly");
+        assert_eq!(mapped.quotas[1].label, "GPT-5.4 Codex · Week");
+        assert_eq!(mapped.quotas[1].used_percent, 50.0);
     }
 
     #[test]
@@ -655,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn credits_use_header_fallback_and_preserve_a_measured_zero() {
+    fn credits_use_header_fallback_and_omit_zero_or_disabled_balance() {
         let mut header = response(json!({}));
         header
             .headers
@@ -663,13 +761,13 @@ mod tests {
         let mapped = map_usage(&header, None, Utc::now()).unwrap();
         assert_eq!(value_metric(&mapped, "credits").values[1].number, 12.0);
 
-        let mapped = map_usage(
-            &response(json!({"credits": {"has_credits": false}})),
-            None,
-            Utc::now(),
-        )
-        .unwrap();
-        assert_eq!(value_metric(&mapped, "credits").values[1].number, 0.0);
+        for empty in [
+            json!({"credits": {"has_credits": false}}),
+            json!({"credits": {"balance": 0}}),
+        ] {
+            let mapped = map_usage(&response(empty), None, Utc::now()).unwrap();
+            assert!(mapped.value_metrics.iter().all(|m| m.id != "credits"));
+        }
     }
 
     #[test]
@@ -695,14 +793,14 @@ mod tests {
     }
 
     #[test]
-    fn unusable_dedicated_count_falls_back_and_zero_is_preserved() {
+    fn unusable_dedicated_count_falls_back_and_zero_is_omitted() {
         let usage = response(json!({"rate_limit_reset_credits": {"available_count": 0}}));
         let dedicated = response(json!({"available_count": null}));
         let mapped = map_usage(&usage, Some(&dedicated), Utc::now()).unwrap();
-        assert_eq!(
-            value_metric(&mapped, "rateLimitResets").values[0].number,
-            0.0
-        );
+        assert!(mapped
+            .value_metrics
+            .iter()
+            .all(|metric| metric.id != "rateLimitResets"));
     }
 
     #[test]

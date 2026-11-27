@@ -303,14 +303,17 @@ fn position_popup(window: &WebviewWindow) {
 pub fn show_main_window(window: &WebviewWindow) {
     finish_native_panel_resize(window);
     crate::webview_memory::set_inactive(window, false);
+    let configured_width = configured_panel_width(window);
     if window
         .app_handle()
         .state::<DesktopIntegration>()
         .is_floating()
     {
         let _ = window.unminimize();
+        let _ = ensure_window_width(window, configured_width);
         let _ = restore_manual_panel_height(window);
     } else {
+        let _ = ensure_window_width(window, configured_width);
         position_popup(window);
         let _ = restore_manual_panel_height(window);
     }
@@ -353,6 +356,8 @@ pub fn apply_window_mode(
     let result = {
         crate::webview_memory::set_inactive(window, false);
         let _ = window.unminimize();
+        let configured_width = configured_panel_width(window);
+        let _ = ensure_window_width(window, configured_width);
         if floating {
             if center_floating {
                 let _ = window.center();
@@ -553,11 +558,34 @@ fn configure_panel_size_constraints(window: &WebviewWindow) -> Result<u32, Strin
     let width = configured_panel_width(window);
     let maximum = panel_maximum_height(window)?;
     let minimum = PANEL_MIN_HEIGHT.min(maximum);
+    let _ = window.set_min_size(None::<LogicalSize<f64>>);
+    let _ = window.set_max_size(None::<LogicalSize<f64>>);
     window
-        .set_max_size(Some(LogicalSize::new(width, f64::from(maximum))))
-        .and_then(|_| window.set_min_size(Some(LogicalSize::new(width, f64::from(minimum)))))
+        .set_min_size(Some(LogicalSize::new(width, f64::from(minimum))))
+        .and_then(|_| window.set_max_size(Some(LogicalSize::new(width, f64::from(maximum)))))
         .map_err(|_| "OpenQuota panel size limits could not be applied.".to_owned())?;
     Ok(maximum)
+}
+
+fn ensure_window_width(window: &WebviewWindow, width: f64) -> Result<(), String> {
+    let current_inner = window
+        .inner_size()
+        .map_err(|_| "OpenQuota content size is unavailable.")?;
+    let scale = window
+        .scale_factor()
+        .map_err(|_| "OpenQuota display scale is unavailable.")?;
+    let current_logical_width = f64::from(current_inner.width) / scale;
+    if (current_logical_width - width).abs() < 0.5 {
+        return Ok(());
+    }
+    let height = (f64::from(current_inner.height) / scale)
+        .round()
+        .max(f64::from(PANEL_MIN_HEIGHT));
+    let _ = window.set_min_size(None::<LogicalSize<f64>>);
+    let _ = window.set_max_size(None::<LogicalSize<f64>>);
+    window
+        .set_size(LogicalSize::new(width, height))
+        .map_err(|_| "OpenQuota window could not be resized.".to_owned())
 }
 
 pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), String> {
@@ -570,11 +598,9 @@ pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), Strin
     let height = current_logical_height(&window.as_ref().window())
         .unwrap_or(minimum)
         .clamp(minimum, maximum);
-    window
-        .set_max_size(Some(LogicalSize::new(width, f64::from(maximum))))
-        .and_then(|_| window.set_min_size(Some(LogicalSize::new(width, f64::from(minimum)))))
-        .map_err(|_| "OpenQuota panel size limits could not be applied.".to_owned())?;
-    if window
+    let _ = window.set_min_size(None::<LogicalSize<f64>>);
+    let _ = window.set_max_size(None::<LogicalSize<f64>>);
+    let resize_result = if window
         .app_handle()
         .state::<DesktopIntegration>()
         .is_floating()
@@ -584,7 +610,12 @@ pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), Strin
             .map_err(|_| "OpenQuota window could not be resized.".to_owned())
     } else {
         resize_popup_anchored_with_width(window, width, height)
-    }
+    };
+    window
+        .set_min_size(Some(LogicalSize::new(width, f64::from(minimum))))
+        .and_then(|_| window.set_max_size(Some(LogicalSize::new(width, f64::from(maximum)))))
+        .map_err(|_| "OpenQuota panel size limits could not be applied.".to_owned())?;
+    resize_result
 }
 
 fn restore_manual_panel_height(window: &WebviewWindow) -> Result<(), String> {
@@ -731,7 +762,13 @@ fn resize_popup_anchored_with_width(
     let max_left = work_right
         .saturating_sub(i64::from(target_outer_width))
         .max(work_left);
-    let anchored_x = i64::from(outer_position.x)
+    let desired_left = if outer_size.width == target_outer_width {
+        i64::from(outer_position.x)
+    } else {
+        let current_center_x = i64::from(outer_position.x) + (i64::from(outer_size.width) / 2);
+        current_center_x - (i64::from(target_outer_width) / 2)
+    };
+    let anchored_x = desired_left
         .clamp(work_left, max_left)
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
     let anchored = anchored_vertical_frame(
@@ -745,6 +782,9 @@ fn resize_popup_anchored_with_width(
         },
         target_outer_height,
     );
+    if (i64::from(inner_size.width) - (target_inner_width as i64)).abs() > 1 {
+        let _ = window.set_size(LogicalSize::new(width, f64::from(height)));
+    }
     let result = unsafe {
         SetWindowPos(
             window
@@ -818,7 +858,7 @@ fn schedule_outside_click_dismiss(window: Window) {
             let guard = app_for_dismiss.state::<PopupDismissGuard>();
             let still_unfocused = window.is_focused().is_ok_and(|focused| !focused);
 
-            if guard.is_current(token) && still_unfocused {
+            if !guard.is_modal_open() && guard.is_current(token) && still_unfocused {
                 if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
                     session.finish(current_logical_height(&window));
                 }

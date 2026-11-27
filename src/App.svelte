@@ -43,7 +43,7 @@
   import OpenQuotaMark from './lib/OpenQuotaMark.svelte';
   import { horizontalPageTransition, shouldSlideBetweenScreens } from './lib/pageTransition';
   import { desktopPlatform, shortcutLabels } from './lib/platform';
-  import { withProviderName } from './lib/providerNames';
+  import { accountCustomName, withAccountName, withProviderName } from './lib/providerNames';
   import RenameProviderSheet from './lib/RenameProviderSheet.svelte';
   import {
     buildProviderShareRows,
@@ -109,7 +109,11 @@
   let panelHeightMode = $state<PanelHeightMode>('automatic');
   let panelHeightModeRequest = 0;
   let panelHeightModeMutation: Promise<void> = Promise.resolve();
-  let renameCard = $state<{ id: string; initialValue: string } | null>(null);
+  let renameCard = $state<{
+    id: string;
+    kind: 'provider' | 'account';
+    initialValue: string;
+  } | null>(null);
   let lastResizeGripPointerAt = Number.NEGATIVE_INFINITY;
   let panelResizeOperation: Promise<void> | null = null;
   const windowController = createWindowController({
@@ -147,8 +151,21 @@
     };
   });
 
+  let previousRefreshing = false;
+  $effect(() => {
+    const refreshingNow = anyRefreshing;
+    if (previousRefreshing && !refreshingNow) {
+      scheduleWindowFit();
+    }
+    previousRefreshing = refreshingNow;
+  });
+
   function scheduleWindowFit() {
     windowController.scheduleFit();
+  }
+
+  function requestImmediateWindowFit() {
+    windowController.requestImmediateFit();
   }
 
   function beginContentMorph() {
@@ -157,7 +174,7 @@
 
   function closeMainWindow() {
     resetTransientUi();
-    navigate('dashboard');
+    navigate('dashboard', false);
     void dismissMainWindow();
   }
   function resetTransientUi() {
@@ -181,11 +198,12 @@
     if (value.startsWith('provider:')) return 2;
     return value === 'dashboard' ? 0 : 1;
   }
-  function navigate(next: Screen) {
+  function navigate(next: Screen, animate = true) {
     if (next === screen) return;
-    slidePageTransition = shouldSlideBetweenScreens(screen, next);
+    slidePageTransition = animate && shouldSlideBetweenScreens(screen, next);
     slideDirection = screenRank(next) >= screenRank(screen) ? 1 : -1;
     screen = next;
+    requestImmediateWindowFit();
   }
   async function openProviderCustomization(providerId: string, focusBack = false) {
     navigate(`provider:${providerId}`);
@@ -200,12 +218,24 @@
   }
   function saveSettings(next: AppSettings) {
     settingsError = null;
-    const windowModeChanged = settingsState?.settings.windowMode !== next.windowMode;
-    const panelWidthChanged = settingsState?.settings.panelWidth !== next.panelWidth;
+    const current = settingsState?.settings;
+    const windowModeChanged = current?.windowMode !== next.windowMode;
+    const panelWidthChanged = current?.panelWidth !== next.panelWidth;
+    const dashboardLayoutChanged =
+      current?.showTotalSpend !== next.showTotalSpend ||
+      current?.density !== next.density ||
+      current?.providers !== next.providers;
+    if (dashboardLayoutChanged) {
+      windowController.invalidateDashboardHeight();
+      if (screen === 'dashboard') beginContentMorph();
+      else requestImmediateWindowFit();
+    }
     if (windowModeChanged || panelWidthChanged) beginContentMorph();
     const save = settingsController.save(next);
     if (windowModeChanged) void save.finally(updatePanelResizeEdge);
-    if (panelWidthChanged) void save.finally(scheduleWindowFit);
+    if (panelWidthChanged || dashboardLayoutChanged) {
+      void save.finally(requestImmediateWindowFit);
+    }
   }
 
   function toggleFloatingWindow() {
@@ -256,23 +286,36 @@
     if (!current) return;
     renameCard = {
       id: providerId,
+      kind: 'provider',
       initialValue: current.settings.providerNames[providerId] ?? '',
     };
   }
+  function openRenameAccount(accountId: string) {
+    const current = settingsState;
+    if (!current) return;
+    renameCard = {
+      id: accountId,
+      kind: 'account',
+      initialValue: accountCustomName(current.settings, accountId),
+    };
+  }
   async function closeRenameProvider() {
-    const providerId = renameCard?.id;
+    const target = renameCard;
     renameCard = null;
-    if (!providerId) return;
+    if (!target || target.kind !== 'provider') return;
     await tick();
     const provider = [...document.querySelectorAll<HTMLElement>('[data-provider-id]')].find(
-      (element) => element.dataset.providerId === providerId,
+      (element) => element.dataset.providerId === target.id,
     );
     provider?.querySelector<HTMLElement>('[data-reorder-touch-handle]')?.focus();
   }
   function renameProvider(name: string) {
     const current = settingsState;
     if (!current || !renameCard) return;
-    const changed = withProviderName(current.settings, renameCard.id, name);
+    const changed =
+      renameCard.kind === 'account'
+        ? withAccountName(current.settings, renameCard.id, name)
+        : withProviderName(current.settings, renameCard.id, name);
     if (changed !== current.settings) saveSettings(changed);
     void closeRenameProvider();
   }
@@ -444,12 +487,27 @@
     }
     showConfirmation(t('toast.copiedToClipboard'));
   }
-  async function shareProvider(providerId: string) {
+  async function shareProvider(providerId: string, accountProviderId?: string) {
     const current = settingsState;
     if (!current) return;
     const card = document.querySelector<HTMLElement>(`[data-provider-id="${providerId}"]`);
     if (!card) return;
-    const provider = viewState.providers[providerId]?.snapshot;
+    const targetId = accountProviderId ?? providerId;
+    const rawSnapshot = viewState.providers[targetId]?.snapshot;
+    const canonicalSnapshot = viewState.providers[providerId]?.snapshot;
+    const provider =
+      rawSnapshot && targetId !== providerId && canonicalSnapshot
+        ? {
+            ...rawSnapshot,
+            usage:
+              rawSnapshot.usage.today ||
+              rawSnapshot.usage.yesterday ||
+              rawSnapshot.usage.last30Days ||
+              rawSnapshot.usage.daily.length > 0
+                ? rawSnapshot.usage
+                : canonicalSnapshot.usage,
+          }
+        : rawSnapshot;
     const layout = current.settings.providers.find((item) => item.id === providerId);
     if (!provider || !layout) return;
     const snapshot = [providerDisplayName(providerId), card.innerText.trim()].join('\n');
@@ -685,7 +743,7 @@
       void settingsController.refreshIfIdle();
       updatePanelResizeEdge();
       updatePanelHeightMode();
-      scheduleWindowFit();
+      requestImmediateWindowFit();
     };
     updatePanelResizeEdge();
     updatePanelHeightMode();
@@ -770,7 +828,7 @@
     listeners.add(
       onMainWindowHidden(() => {
         resetTransientUi();
-        navigate('dashboard');
+        navigate('dashboard', false);
       }),
     );
     listeners.add(
@@ -875,8 +933,11 @@
       </header>
     {/if}
     <div class="content" class:content--chrome={screen !== 'dashboard'}>
-      {#if settingsError}<div class="notice notice--blocking" role="alert">
-          {settingsError}
+      {#if settingsError}<div class="ui-callout ui-callout--error app-top-alert" role="alert">
+          <span class="ui-callout__icon" aria-hidden="true"
+            ><Icon name="alert-circle" size={14} strokeWidth={2} /></span
+          >
+          <span class="ui-callout__body"><strong>{settingsError}</strong></span>
         </div>{/if}
       <div class="screen-stage">
         {#key screen}
@@ -906,6 +967,7 @@
                 onCustomize={() => navigate('customize')}
                 onOpenProviderCustomize={(id) => void openProviderCustomization(id, true)}
                 onRenameProvider={openRenameProvider}
+                onRenameAccount={openRenameAccount}
                 onShare={shareProvider}
                 onShareTotal={shareTotalSpend}
                 onRefresh={refreshProvider}
@@ -952,9 +1014,11 @@
                 settings={settingsState.settings}
                 providerId={screen.slice(9)}
                 {catalog}
+                {viewState}
                 renamableProviderIds={settingsState.renamableProviderIds}
                 onChange={saveCustomization}
                 onNameChange={saveSettings}
+                onRenameAccount={openRenameAccount}
                 onAccountAdded={handleAccountAdded}
                 onAccountRemoved={handleAccountRemoved}
                 onReorderStart={beginCustomizationGesture}
@@ -1112,6 +1176,7 @@
     {#if renameCard}
       <RenameProviderSheet
         initialValue={renameCard.initialValue}
+        title={renameCard.kind === 'account' ? t('rename.accountTitle') : t('rename.title')}
         onRename={renameProvider}
         onCancel={() => void closeRenameProvider()}
       />
@@ -1149,7 +1214,12 @@
   {:else}
     <div class="content">
       {#if settingsError}
-        <div class="notice notice--blocking" role="alert">{settingsError}</div>
+        <div class="ui-callout ui-callout--error app-top-alert" role="alert">
+          <span class="ui-callout__icon" aria-hidden="true"
+            ><Icon name="alert-circle" size={14} strokeWidth={2} /></span
+          >
+          <span class="ui-callout__body"><strong>{settingsError}</strong></span>
+        </div>
       {:else}
         <p class="empty-row">{t('app.loading')}</p>
       {/if}
@@ -1288,11 +1358,11 @@
     }
 
     .panel-resize-dragger--top {
-      box-shadow: 0 10px 18px -20px rgba(0, 0, 0, 0.7);
+      box-shadow: var(--chrome-edge-shadow-top);
     }
 
     .panel-resize-dragger--bottom {
-      box-shadow: 0 -10px 18px -20px rgba(0, 0, 0, 0.7);
+      box-shadow: var(--chrome-edge-shadow-bottom);
     }
 
     .content {
@@ -1426,17 +1496,16 @@
     }
 
     :root[data-density='compact'] .content {
-      padding: 9px 11px 7px;
+      padding: 5px 12px 8px;
     }
 
     :root[data-density='compact'] .footer {
-      min-height: 48px;
-      padding-top: 6px;
-      padding-bottom: 6px;
+      min-height: 40px;
+      padding: 6px 12px;
     }
 
     .content {
-      padding: 14px 14px 12px;
+      padding: 8px 14px 12px;
       scrollbar-width: none;
     }
 
@@ -1463,11 +1532,11 @@
     }
 
     .footer {
-      min-height: 52px;
-      padding: 12px 14px;
+      min-height: 48px;
+      padding: 10px 14px;
       border-top: 0;
-      background: color-mix(in srgb, var(--tray) 94%, transparent);
-      box-shadow: 0 -10px 18px -18px rgba(0, 0, 0, 0.65);
+      background: var(--tray);
+      box-shadow: var(--chrome-edge-shadow-bottom);
     }
 
     .identity {
@@ -1600,7 +1669,7 @@
       margin: 0 -14px 12px;
       padding: 0 14px;
       background: color-mix(in srgb, var(--tray) 94%, transparent);
-      box-shadow: 0 10px 18px -20px rgba(0, 0, 0, 0.8);
+      box-shadow: var(--chrome-edge-shadow-top);
       backdrop-filter: blur(18px);
     }
 
@@ -1824,22 +1893,21 @@
     }
 
     :root[data-density='compact'] .content {
-      padding: 10px 14px 8px;
+      padding: 5px 12px 8px;
     }
 
     :root[data-density='compact'] .content--chrome {
-      padding-top: 12px;
+      padding-top: 10px;
     }
 
-    .notice--blocking {
-      color: var(--error);
-      background: var(--error-bg);
+    .app-top-alert {
+      margin-bottom: 10px;
     }
 
     .popover {
       width: 100%;
       min-width: 0;
-      max-width: 320px;
+      max-width: var(--panel-width, 320px);
     }
   }
 </style>

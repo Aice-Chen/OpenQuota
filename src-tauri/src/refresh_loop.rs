@@ -15,6 +15,7 @@ pub fn spawn(
 ) {
     tauri::async_runtime::spawn(async move {
         loop {
+            crate::commands::provider::sync_dynamic_provider_accounts(&app).await;
             let provider_ids = settings.enabled_provider_ids();
             if !provider_ids.is_empty() {
                 let progress_app = app.clone();

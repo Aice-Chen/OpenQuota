@@ -1,8 +1,9 @@
 {
   "metricLabels": {
-    "Session": "会话",
-    "Weekly": "每周",
-    "Extra Usage": "额外用量",
+    "Session": "5h",
+    "Weekly": "Week",
+    "Extra Usage": "额外额度",
+    "On-demand": "额外额度",
     "Extra Balance": "额外余额",
     "Usage Trend": "用量趋势",
     "Today": "今日",
@@ -14,8 +15,8 @@
     "This Week": "本周",
     "This Month": "本月",
     "Key Limit": "密钥限额",
-    "Claude Weekly": "Claude 每周",
-    "Spark Weekly": "Spark 每周",
+    "Claude Weekly": "Claude · Week",
+    "Spark Weekly": "Spark · Week",
     "Requests": "请求数",
     "Auto": "自动",
     "Total": "总计",
@@ -29,9 +30,9 @@
     "Org Credits": "组织点数",
     "Org Spend": "组织支出",
     "Web Searches": "联网搜索",
-    "Monthly": "每月",
-    "Daily": "每日",
-    "5-Hour": "5 小时"
+    "Monthly": "Month",
+    "Daily": "Day",
+    "5-Hour": "5h"
   },
   "linkLabels": {
     "Status": "服务状态",
@@ -43,10 +44,11 @@
   },
   "units": {
     "requests": "次请求",
-    "credits": "点数",
+    "credits": "credits",
     "available": "张可用",
     "searches": "次搜索",
-    "resets": "次重置"
+    "resets": "次重置",
+    "spent": "已消费"
   },
   "trayMenu": {
     "en": {

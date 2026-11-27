@@ -110,7 +110,7 @@
 <style>
   :global {
     .usage-row {
-      padding: 6px 14px;
+      padding: 5px 9px;
       font-size: 12px;
       line-height: 15px;
     }
@@ -159,12 +159,12 @@
     }
 
     .usage-label-warning {
-      display: inline-block;
+      display: inline-flex;
+      align-items: center;
       margin-left: 4px;
-      color: var(--meter-warning);
+      color: var(--warning);
       font-style: normal;
-      font-size: 9px;
-      transform: translateY(-1px);
+      vertical-align: -1px;
     }
 
     .usage-divider {
@@ -174,7 +174,7 @@
     }
 
     :root[data-density='compact'] .usage-row {
-      padding: 3px 14px;
+      padding: 3px 8px;
       font-size: 11px;
     }
   }

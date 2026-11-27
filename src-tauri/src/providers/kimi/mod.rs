@@ -27,7 +27,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         display_name: "Kimi".into(),
         short_name: "K".into(),
         fallback_enabled: false,
-        dynamic_quotas: false,
+        dynamic_quotas: true,
         local_usage_source_note: None,
         links: vec![
             ProviderLink::new("Dashboard", "https://www.kimi.com/code/console"),
@@ -36,7 +36,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         metrics: vec![
             MetricDefinition::quota(
                 "kimi.session",
-                "Session",
+                "Kimi · 5h",
                 "session",
                 false,
                 true,
@@ -46,7 +46,7 @@ pub(crate) fn definition() -> ProviderDefinition {
             ),
             MetricDefinition::quota(
                 "kimi.weekly",
-                "Weekly",
+                "Kimi · Week",
                 "weekly",
                 false,
                 true,

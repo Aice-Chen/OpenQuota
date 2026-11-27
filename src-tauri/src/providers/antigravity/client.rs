@@ -81,7 +81,7 @@ impl AntigravityClient {
     }
 
     pub fn call_language_server(&self, server: &LanguageServer, method: &str) -> Option<Value> {
-        let body = if method == "RetrieveUserQuotaSummary" {
+        let body = if matches!(method, "RetrieveUserQuotaSummary" | "GetLoadCodeAssist") {
             json!({ "forceRefresh": true })
         } else {
             json!({"metadata": {

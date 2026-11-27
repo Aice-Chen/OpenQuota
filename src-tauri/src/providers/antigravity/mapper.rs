@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::models::{QuotaFormat, QuotaWindow};
+use crate::models::{MetricValue, MetricValueKind, QuotaFormat, QuotaWindow, ValueMetric};
 
 use super::rules::AntigravityRules;
 
@@ -33,10 +33,10 @@ impl QuotaSlot {
 
     const fn metadata(self) -> (&'static str, &'static str, u64) {
         match self {
-            Self::GeminiSession => ("geminiPro", "Session", 5 * 60 * 60),
-            Self::GeminiWeekly => ("geminiWeekly", "Weekly", 7 * 24 * 60 * 60),
-            Self::ClaudeSession => ("claude", "Claude", 5 * 60 * 60),
-            Self::ClaudeWeekly => ("claudeWeekly", "Claude Weekly", 7 * 24 * 60 * 60),
+            Self::GeminiSession => ("geminiPro", "Gemini · 5h", 5 * 60 * 60),
+            Self::GeminiWeekly => ("geminiWeekly", "Gemini · Week", 7 * 24 * 60 * 60),
+            Self::ClaudeSession => ("claude", "Claude · 5h", 5 * 60 * 60),
+            Self::ClaudeWeekly => ("claudeWeekly", "Claude · Week", 7 * 24 * 60 * 60),
         }
     }
 
@@ -72,12 +72,22 @@ impl QuotaCadence {
             Self::Weekly => 7 * 24 * 60 * 60,
         }
     }
+
+    const fn short_label(self) -> &'static str {
+        match self {
+            Self::Session => "5h",
+            Self::Daily => "Day",
+            Self::Weekly => "Week",
+        }
+    }
 }
 
 struct BestBucket {
     priority: u8,
     remaining: f64,
     resets_at: Option<DateTime<Utc>>,
+    label: Option<String>,
+    disabled: bool,
 }
 
 #[cfg(test)]
@@ -107,8 +117,14 @@ pub fn parse_quota_summary_with_rules(
         let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
             continue;
         };
+        let group_has_enabled_bucket = buckets.iter().any(|bucket| {
+            bucket.get("disabled").and_then(Value::as_bool) != Some(true)
+                && classify_summary_bucket(bucket, group_title, rules).is_some()
+                && extract_remaining_fraction(bucket).is_some()
+        });
         for bucket in buckets {
-            if bucket.get("disabled").and_then(Value::as_bool) == Some(true) {
+            let disabled = bucket.get("disabled").and_then(Value::as_bool) == Some(true);
+            if disabled && !group_has_enabled_bucket {
                 continue;
             }
             let Some(fraction) = extract_remaining_fraction(bucket) else {
@@ -120,23 +136,62 @@ pub fn parse_quota_summary_with_rules(
                 .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
                 .map(|date| date.to_utc());
 
-            if let Some((slot, priority)) = classify_summary_bucket(bucket, group_title, rules) {
+            if let Some((slot, base_priority)) = classify_summary_bucket(bucket, group_title, rules)
+            {
+                let priority = if disabled {
+                    base_priority.saturating_add(10)
+                } else {
+                    base_priority
+                };
                 let is_better = |b: &BestBucket| (priority, fraction) < (b.priority, b.remaining);
                 if found.get(&slot).is_none_or(is_better) {
+                    let cadence = match slot {
+                        QuotaSlot::GeminiSession | QuotaSlot::ClaudeSession => {
+                            QuotaCadence::Session
+                        }
+                        QuotaSlot::GeminiWeekly | QuotaSlot::ClaudeWeekly => QuotaCadence::Weekly,
+                    };
+                    let label = group_title
+                        .and_then(clean_pool_name)
+                        .map(|pool| format!("{pool} · {}", cadence.short_label()));
                     found.insert(
                         slot,
                         BestBucket {
                             priority,
                             remaining: fraction,
                             resets_at: reset,
+                            label,
+                            disabled,
                         },
                     );
                 }
-            } else if let Some(quota) =
-                build_dynamic_bucket(bucket, group_title, fraction, reset, rules)
-            {
-                if dynamic_ids.insert(quota.id.clone()) {
-                    dynamic_quotas.push(quota);
+            } else if !disabled {
+                if let Some(quota) =
+                    build_dynamic_bucket(bucket, group_title, fraction, reset, rules)
+                {
+                    if dynamic_ids.insert(quota.id.clone()) {
+                        dynamic_quotas.push(quota);
+                    }
+                }
+            }
+        }
+    }
+
+    for (session_slot, weekly_slot) in [
+        (QuotaSlot::GeminiSession, QuotaSlot::GeminiWeekly),
+        (QuotaSlot::ClaudeSession, QuotaSlot::ClaudeWeekly),
+    ] {
+        let weekly_exhausted = found
+            .get(&weekly_slot)
+            .filter(|weekly| weekly.remaining <= 0.0)
+            .map(|weekly| weekly.resets_at);
+        if let Some(weekly_reset) = weekly_exhausted {
+            if let Some(session) = found.get_mut(&session_slot) {
+                if session.disabled {
+                    session.remaining = 0.0;
+                    if weekly_reset.is_some() {
+                        session.resets_at = weekly_reset;
+                    }
                 }
             }
         }
@@ -146,10 +201,14 @@ pub fn parse_quota_summary_with_rules(
         .into_iter()
         .filter_map(|slot| {
             let best = found.get(&slot)?;
-            let (quota_id, label, period_seconds) = slot.metadata();
+            let (quota_id, default_label, period_seconds) = slot.metadata();
+            let label = best
+                .label
+                .clone()
+                .unwrap_or_else(|| default_label.to_owned());
             Some(QuotaWindow {
                 id: quota_id.into(),
-                label: label.into(),
+                label,
                 used_percent: ((1.0 - best.remaining.clamp(0.0, 1.0)) * 100.0).round(),
                 resets_at: best.resets_at,
                 period_seconds,
@@ -239,7 +298,7 @@ fn build_dynamic_bucket(
     if display_name.is_none() && group_title.is_none() && cadence.is_none() && resets_at.is_none() {
         return None;
     }
-    let label = compose_dynamic_label(group_title, display_name, bucket_id)?;
+    let label = compose_dynamic_label(group_title, display_name, bucket_id, cadence)?;
     let raw_id = bucket_id.or(display_name).unwrap_or(&label);
     let slug = slugify(raw_id);
     if slug.is_empty() {
@@ -263,25 +322,85 @@ fn build_dynamic_bucket(
     })
 }
 
+fn clean_pool_name(raw: &str) -> Option<String> {
+    let mut text = raw.trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    text = text.replace(" 和 ", " & ");
+    // Normalize ASCII " and " case-insensitively to " & " for compact headers.
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find(" and ") {
+        let mut compacted = String::with_capacity(text.len());
+        compacted.push_str(&text[..pos]);
+        compacted.push_str(" & ");
+        compacted.push_str(&text[pos + 5..]);
+        text = compacted;
+    }
+    loop {
+        let trimmed_text = text.trim();
+        let lower_text = trimmed_text.to_ascii_lowercase();
+        let stripped = [
+            " remaining",
+            " limits",
+            " limit",
+            " models",
+            " model",
+            " quota",
+            " 模型",
+            "模型",
+            " 限额",
+            "限额",
+        ]
+        .into_iter()
+        .find_map(|suffix| {
+            if lower_text.ends_with(suffix) {
+                Some(trimmed_text[..trimmed_text.len() - suffix.len()].trim_end())
+            } else {
+                None
+            }
+        });
+        match stripped {
+            Some(next) if !next.is_empty() && next.len() < trimmed_text.len() => {
+                text = next.to_owned();
+            }
+            _ => {
+                text = trimmed_text.to_owned();
+                break;
+            }
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
 fn compose_dynamic_label(
     group_title: Option<&str>,
     display_name: Option<&str>,
     bucket_id: Option<&str>,
+    cadence: Option<QuotaCadence>,
 ) -> Option<String> {
-    match (group_title, display_name) {
+    let pool = group_title.and_then(clean_pool_name);
+    if let (Some(pool), Some(cadence)) = (&pool, cadence) {
+        return Some(format!("{pool} · {}", cadence.short_label()));
+    }
+    let cleaned_name = display_name.and_then(clean_pool_name);
+    match (pool, cleaned_name) {
         (Some(group), Some(name)) => {
             let group_lower = group.to_ascii_lowercase();
             let name_lower = name.to_ascii_lowercase();
             if name_lower.contains(&group_lower) {
-                Some(name.to_owned())
+                Some(name)
             } else if group_lower.contains(&name_lower) {
-                Some(group.to_owned())
+                Some(group)
             } else {
                 Some(format!("{group} · {name}"))
             }
         }
-        (None, Some(name)) => Some(name.to_owned()),
-        (Some(group), None) => Some(group.to_owned()),
+        (None, Some(name)) => Some(match cadence {
+            Some(cadence) => format!("{name} · {}", cadence.short_label()),
+            None => name,
+        }),
+        (Some(group), None) => Some(group),
         (None, None) => bucket_id.map(|id| title_case(&id.replace(['-', '_'], " "))),
     }
 }
@@ -385,7 +504,8 @@ fn cadence_from_text(raw: &str, rules: &AntigravityRules) -> Option<QuotaCadence
 
 fn matches_alias(value: &str, aliases: &[String]) -> bool {
     aliases.iter().any(|alias| {
-        value == alias
+        (!alias.is_ascii() && value.contains(alias.as_str()))
+            || value == alias
             || value.ends_with(&format!("-{alias}"))
             || value.ends_with(&format!(" {alias}"))
             || value.starts_with(&format!("{alias}-"))
@@ -403,12 +523,31 @@ fn extract_remaining_fraction(bucket: &Value) -> Option<f64> {
     if let Some(fraction) = bucket.get("remainingFraction").and_then(number) {
         return Some(fraction);
     }
-    let remaining = bucket.get("remaining")?;
-    if let Some(fraction) = remaining.get("remainingFraction").and_then(number) {
-        return Some(fraction);
+    if let Some(remaining) = bucket.get("remaining") {
+        if let Some(fraction) = remaining.get("remainingFraction").and_then(number) {
+            return Some(fraction);
+        }
+        if remaining.get("case").and_then(Value::as_str) == Some("remainingFraction") {
+            return Some(remaining.get("value").and_then(number).unwrap_or(0.0));
+        }
+        // Proto3 JSON omits scalar float fields equal to 0.0 (exhausted bucket).
+        if remaining.is_object() {
+            return Some(0.0);
+        }
     }
-    if remaining.get("case").and_then(Value::as_str) == Some("remainingFraction") {
-        return remaining.get("value").and_then(number);
+    if bucket.get("exhausted").and_then(Value::as_bool) == Some(true)
+        || bucket.get("isExhausted").and_then(Value::as_bool) == Some(true)
+    {
+        return Some(0.0);
+    }
+    // Proto3 omits top-level remainingFraction when 0.0 while keeping an active resetTime.
+    let has_reset_time = bucket
+        .get("resetTime")
+        .and_then(Value::as_str)
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .is_some();
+    if has_reset_time {
+        return Some(0.0);
     }
     None
 }
@@ -434,6 +573,21 @@ pub fn parse_plan(value: &Value) -> Option<String> {
         }
     }
     Some(title_case(raw))
+}
+
+pub fn parse_user_email_short(value: &Value) -> Option<String> {
+    let raw = value
+        .pointer("/userStatus/email")
+        .or_else(|| value.pointer("/userStatus/userEmail"))
+        .or_else(|| value.get("email"))
+        .or_else(|| value.get("userEmail"))
+        .and_then(Value::as_str)?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let short = raw.split('@').next().unwrap_or(raw).trim();
+    (!short.is_empty()).then(|| short.to_owned())
 }
 
 pub fn parse_user_status(value: &Value) -> Option<(Option<String>, Vec<ModelConfig>)> {
@@ -536,8 +690,8 @@ pub fn build_legacy_quotas_with_rules(
         }
     }
     [
-        ("geminiPro", "Session", gemini),
-        ("claude", "Claude", claude),
+        ("geminiPro", "Gemini · 5h", gemini),
+        ("claude", "Claude · 5h", claude),
     ]
     .into_iter()
     .filter_map(|(id, label, pool)| {
@@ -605,6 +759,220 @@ fn title_case(value: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+const CREDIT_ARRAY_POINTERS: &[&str] = &[
+    "/paidTier/availableCredits",
+    "/currentTier/availableCredits",
+    "/response/paidTier/availableCredits",
+    "/response/currentTier/availableCredits",
+    "/userStatus/userTier/availableCredits",
+    "/userStatus/paidTier/availableCredits",
+    "/userStatus/availableCredits",
+    "/availableCredits",
+    "/remainingCredits",
+    "/response/availableCredits",
+    "/summary/availableCredits",
+];
+
+pub fn extract_credits_amount(value: &Value) -> Option<f64> {
+    for pointer in CREDIT_ARRAY_POINTERS {
+        if let Some(entries) = value.pointer(pointer).and_then(Value::as_array) {
+            if let Some(amount) = parse_credits_entries(entries) {
+                return Some(amount);
+            }
+        }
+    }
+    for tiers_pointer in ["/allowedTiers", "/response/allowedTiers"] {
+        if let Some(tiers) = value.pointer(tiers_pointer).and_then(Value::as_array) {
+            for tier in tiers {
+                if let Some(entries) = tier.get("availableCredits").and_then(Value::as_array) {
+                    if let Some(amount) = parse_credits_entries(entries) {
+                        return Some(amount);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_credits_entries(entries: &[Value]) -> Option<f64> {
+    if entries.is_empty() {
+        return None;
+    }
+    if let Some(google_one_entry) = entries.iter().find(|entry| {
+        entry
+            .get("creditType")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("GOOGLE_ONE_AI"))
+    }) {
+        // Proto3 JSON omits scalar int64 fields equal to 0 on a present Credits message.
+        let amount = google_one_entry
+            .get("creditAmount")
+            .and_then(number)
+            .unwrap_or(0.0);
+        return Some(amount.max(0.0));
+    }
+    entries
+        .iter()
+        .find_map(|entry| entry.get("creditAmount").and_then(number))
+        .map(|amount| amount.max(0.0))
+}
+
+const GOOGLE_ONE_CREDIT_USD_RATE: f64 = 0.01;
+
+const OVERAGE_INFO_POINTERS: &[&str] = &[
+    "/response/overageInfo",
+    "/summary/overageInfo",
+    "/overageInfo",
+    "/userStatus/overageInfo",
+    "/response/userStatus/overageInfo",
+];
+
+const OVERAGE_BOOL_POINTERS: &[&str] = &[
+    "/overageEnabled",
+    "/response/overageEnabled",
+    "/summary/overageEnabled",
+    "/allowOverages",
+    "/response/allowOverages",
+    "/useAiCredits",
+    "/response/useAiCredits",
+    "/userStatus/useAiCredits",
+    "/creditsEnabled",
+    "/response/creditsEnabled",
+    "/userStatus/creditsEnabled",
+    "/inAppCreditsEnabled",
+    "/response/inAppCreditsEnabled",
+];
+
+const OVERAGE_STATE_POINTERS: &[&str] = &[
+    "/overageState",
+    "/response/overageState",
+    "/summary/overageState",
+    "/userStatus/overageState",
+    "/response/userStatus/overageState",
+];
+
+fn overage_object_is_disabled(info: &serde_json::Map<String, Value>) -> bool {
+    if let Some(enabled) = info.get("enabled").and_then(Value::as_bool) {
+        return !enabled;
+    }
+    if let Some(state) = info
+        .get("overageState")
+        .or_else(|| info.get("state"))
+        .and_then(Value::as_str)
+    {
+        let upper = state.trim().to_ascii_uppercase();
+        if upper.contains("DISABLED") || upper.contains("OFF") {
+            return true;
+        }
+        if upper.contains("ENABLED") || upper.contains("ON") {
+            return false;
+        }
+    }
+    // In Proto3 JSON, a present OverageInfo message whose `bool enabled = false` default
+    // was omitted serializes without `"enabled": true`.
+    true
+}
+
+fn value_reports_overage_disabled(value: &Value) -> bool {
+    for pointer in OVERAGE_INFO_POINTERS {
+        if let Some(info) = value.pointer(pointer).and_then(Value::as_object) {
+            if overage_object_is_disabled(info) {
+                return true;
+            }
+            return false;
+        }
+    }
+    for pointer in OVERAGE_BOOL_POINTERS {
+        if value.pointer(pointer).and_then(Value::as_bool) == Some(false) {
+            return true;
+        }
+    }
+    for pointer in OVERAGE_STATE_POINTERS {
+        if let Some(state) = value.pointer(pointer).and_then(Value::as_str) {
+            let upper = state.trim().to_ascii_uppercase();
+            if upper.contains("DISABLED") || upper.contains("OFF") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn debug_overage_signal(value: &Value) -> String {
+    fn collect(val: &Value, prefix: &str, depth: usize, out: &mut Vec<String>) {
+        if depth > 4 {
+            return;
+        }
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        for (k, v) in obj {
+            let lower = k.to_ascii_lowercase();
+            let path = if prefix.is_empty() {
+                k.clone()
+            } else {
+                format!("{prefix}.{k}")
+            };
+            if lower.contains("overage") || lower.contains("credit") || lower.contains("tier") {
+                match v {
+                    Value::Bool(b) => out.push(format!("{path}={b}")),
+                    Value::Number(n) => out.push(format!("{path}={n}")),
+                    Value::String(s) if s.len() <= 48 && !s.contains('@') => {
+                        out.push(format!("{path}={s}"));
+                    }
+                    Value::Array(arr) => out.push(format!("{path}[len={}]", arr.len())),
+                    Value::Object(map) if map.is_empty() => out.push(format!("{path}={{}}")),
+                    _ => {}
+                }
+            }
+            if v.is_object() {
+                collect(v, &path, depth + 1, out);
+            }
+        }
+    }
+    let mut signals = Vec::new();
+    collect(value, "", 0, &mut signals);
+    signals.join(", ")
+}
+
+pub fn build_credits_metric(sources: &[&Value], summary: Option<&Value>) -> Option<ValueMetric> {
+    if summary.is_some_and(value_reports_overage_disabled)
+        || sources.iter().copied().any(value_reports_overage_disabled)
+    {
+        return None;
+    }
+    let credits = sources
+        .iter()
+        .copied()
+        .find_map(extract_credits_amount)
+        .or_else(|| summary.and_then(extract_credits_amount))?
+        .max(0.0)
+        .floor();
+    if credits <= 0.0 {
+        return None;
+    }
+    Some(ValueMetric {
+        id: "credits".into(),
+        label: "Extra Usage".into(),
+        values: vec![
+            MetricValue {
+                number: credits * GOOGLE_ONE_CREDIT_USD_RATE,
+                kind: MetricValueKind::Dollars,
+                label: None,
+                estimated: true,
+            },
+            MetricValue {
+                number: credits,
+                kind: MetricValueKind::Count,
+                label: Some("credits".into()),
+                estimated: false,
+            },
+        ],
+        expiries_at: Vec::new(),
+    })
 }
 
 fn number(value: &Value) -> Option<f64> {
@@ -679,10 +1047,90 @@ mod tests {
         let quotas = parse_quota_summary(&value).unwrap();
         assert_eq!(quotas.len(), 2);
         assert_eq!(quotas[0].id, "geminiPro");
+        assert_eq!(quotas[0].label, "Gemini · 5h");
         assert_eq!(quotas[1].id, "dyn:veo-daily");
-        assert_eq!(quotas[1].label, "Veo Video · Daily Limit");
+        assert_eq!(quotas[1].label, "Veo Video · Day");
         assert_eq!(quotas[1].used_percent, 65.0);
         assert_eq!(quotas[1].period_seconds, 24 * 60 * 60);
+    }
+
+    #[test]
+    fn treats_proto3_omitted_zero_remaining_fraction_as_exhausted_not_missing() {
+        let value = json!({
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-5h",
+                                "remainingFraction": 0.77,
+                                "resetTime": "2026-11-26T06:00:00Z"
+                            }
+                        ]
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "bucketId": "3p-5h",
+                                "window": "5h",
+                                "resetTime": "2026-11-26T08:00:00Z"
+                            },
+                            {
+                                "bucketId": "3p-weekly",
+                                "window": "weekly",
+                                "remaining": {},
+                                "resetTime": "2026-11-30T00:00:00Z"
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let quotas = parse_quota_summary(&value).unwrap();
+        let claude_session = quotas.iter().find(|q| q.id == "claude").unwrap();
+        let claude_weekly = quotas.iter().find(|q| q.id == "claudeWeekly").unwrap();
+        assert_eq!(claude_session.used_percent, 100.0);
+        assert!(claude_session.resets_at.is_some());
+        assert_eq!(claude_weekly.used_percent, 100.0);
+        assert!(claude_weekly.resets_at.is_some());
+    }
+
+    #[test]
+    fn preserves_disabled_sibling_session_bucket_when_weekly_pool_is_active() {
+        let value = json!({
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Claude 和 GPT 模型",
+                        "buckets": [
+                            {
+                                "bucketId": "3p-weekly",
+                                "displayName": "每周限额",
+                                "remainingFraction": 0.0,
+                                "resetTime": "2026-11-30T00:00:00Z"
+                            },
+                            {
+                                "bucketId": "3p-5h",
+                                "displayName": "5 小时限额",
+                                "remainingFraction": 1.0,
+                                "resetTime": "2026-11-26T09:00:00Z",
+                                "disabled": true
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let quotas = parse_quota_summary(&value).unwrap();
+        let claude_session = quotas.iter().find(|q| q.id == "claude").unwrap();
+        let claude_weekly = quotas.iter().find(|q| q.id == "claudeWeekly").unwrap();
+        assert_eq!(claude_session.used_percent, 100.0);
+        assert_eq!(claude_session.resets_at, claude_weekly.resets_at);
+        assert_eq!(claude_session.label, "Claude & GPT · 5h");
+        assert_eq!(claude_weekly.used_percent, 100.0);
+        assert_eq!(claude_weekly.label, "Claude & GPT · Week");
     }
 
     #[test]
@@ -826,5 +1274,80 @@ mod tests {
         let quotas = build_legacy_quotas(parse_quota_buckets(&buckets));
         assert_eq!(quotas[0].id, "geminiPro");
         assert_eq!(quotas[0].used_percent, 50.0);
+    }
+
+    #[test]
+    fn maps_google_one_ai_credits_and_proto3_omitted_zero_balance() {
+        let load_assist = json!({
+            "paidTier": {
+                "name": "Google AI Pro",
+                "availableCredits": [
+                    {
+                        "creditType": "GOOGLE_ONE_AI",
+                        "creditAmount": "2500",
+                        "minimumCreditAmountForUsage": "10"
+                    }
+                ]
+            }
+        });
+        let metric = super::build_credits_metric(&[&load_assist], None).unwrap();
+        assert_eq!(metric.id, "credits");
+        assert_eq!(metric.label, "Extra Usage");
+        assert_eq!(metric.values[0].number, 25.0);
+        assert!(metric.values[0].estimated);
+        assert_eq!(metric.values[1].number, 2500.0);
+        assert_eq!(metric.values[1].label.as_deref(), Some("credits"));
+
+        // Proto3 JSON omits creditAmount when scalar int64 equals 0 -> hidden when balance is 0.
+        let status_zero = json!({
+            "userStatus": {
+                "userTier": {
+                    "availableCredits": [
+                        { "creditType": "GOOGLE_ONE_AI" }
+                    ]
+                }
+            }
+        });
+        assert!(super::build_credits_metric(&[&status_zero], None).is_none());
+
+        // Overage enabled without explicit credit object returns None so unretrieved credits stay hidden.
+        let summary_overage = json!({
+            "response": {
+                "overageInfo": { "enabled": true }
+            }
+        });
+        assert!(super::build_credits_metric(&[], Some(&summary_overage)).is_none());
+
+        // Wrapped GetLoadCodeAssistResponse (/response/paidTier/availableCredits) is parsed when enabled.
+        let ls_load_assist = json!({
+            "response": {
+                "paidTier": {
+                    "availableCredits": [
+                        { "creditType": "GOOGLE_ONE_AI", "creditAmount": "25000" }
+                    ]
+                }
+            }
+        });
+        let ls_metric =
+            super::build_credits_metric(&[&ls_load_assist], Some(&summary_overage)).unwrap();
+        assert_eq!(ls_metric.values[1].number, 25000.0);
+
+        // Positive credits are hidden when overage toggle is disabled (explicit false or Proto3 empty object).
+        let summary_disabled = json!({
+            "response": {
+                "overageInfo": { "enabled": false }
+            }
+        });
+        assert!(super::build_credits_metric(&[&ls_load_assist], Some(&summary_disabled)).is_none());
+
+        let summary_proto3_disabled = json!({
+            "response": {
+                "overageInfo": {}
+            }
+        });
+        assert!(
+            super::build_credits_metric(&[&ls_load_assist], Some(&summary_proto3_disabled))
+                .is_none()
+        );
     }
 }

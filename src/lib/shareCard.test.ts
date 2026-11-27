@@ -82,8 +82,6 @@ describe('share card layout', () => {
       'quota',
       'quota',
       'trend',
-      'quota',
-      'quota',
       'text',
       'text',
       'text',
@@ -365,11 +363,12 @@ describe('share card layout', () => {
     expect(canvas.width).toBe(TOTAL_SPEND_GEOMETRY.width * SHARE_CARD_SCALE);
     expect(canvas.height).toBe(totalSpendShareCardHeight() * SHARE_CARD_SCALE);
     expect(drawn).toEqual(
-      expect.arrayContaining(['Today', 'Yesterday', '30 Days', 'Codex', 'dollars']),
+      expect.arrayContaining(['Today', 'Yesterday', '30 Days', 'Codex', '$12']),
     );
     expect(drawn).not.toEqual(
       expect.arrayContaining([
         'Cost',
+        'dollars',
         'Last 30 Days',
         'Monitor Your AI Subscriptions with OpenQuota',
       ]),

@@ -29,9 +29,12 @@ export function createWindowController(options: WindowControllerOptions) {
   let resizeInFlight = false;
   let pendingResizeHeight: number | null = null;
   let dashboardBodyHeight: number | null = null;
+  let forceNextFit = false;
 
-  function shouldDefer() {
-    return options.reordering() || shouldDeferPanelFit(options.screen(), options.refreshing());
+  function shouldDeferNativeResize() {
+    if (options.reordering()) return true;
+    if (forceNextFit || contentMorphActive) return false;
+    return shouldDeferPanelFit(options.screen(), options.refreshing());
   }
 
   function cancelPendingResize() {
@@ -41,8 +44,18 @@ export function createWindowController(options: WindowControllerOptions) {
     resizeGeneration += 1;
   }
 
+  function invalidateDashboardHeight() {
+    dashboardBodyHeight = null;
+  }
+
+  function requestImmediateFit() {
+    forceNextFit = true;
+    scheduleFit();
+  }
+
   function beginContentMorph() {
     if (typeof window === 'undefined') return;
+    forceNextFit = true;
     cancelPendingResize();
     window.clearTimeout(contentMorphTimer);
     contentMorphActive = options.automatic() && !options.reducedMotion();
@@ -53,23 +66,27 @@ export function createWindowController(options: WindowControllerOptions) {
     const duration = springMotion(false).duration;
     contentMorphTimer = window.setTimeout(() => {
       contentMorphActive = false;
+      forceNextFit = true;
       scheduleFit();
     }, duration + 34);
   }
 
   function scheduleFit() {
     if (typeof window === 'undefined') return;
-    if (shouldDefer()) {
+    if (options.reordering()) {
       window.cancelAnimationFrame(measureFrame);
       cancelPendingResize();
       return;
+    }
+    if (shouldDeferNativeResize()) {
+      cancelPendingResize();
     }
     window.cancelAnimationFrame(measureFrame);
     measureFrame = window.requestAnimationFrame(() => void fit());
   }
 
   async function fit() {
-    if (shouldDefer()) return;
+    if (options.reordering()) return;
     const screen = options.screen();
     const page = document.querySelector<HTMLElement>(`.screen-page[data-screen="${screen}"]`);
     const content = document.querySelector<HTMLElement>('.content');
@@ -83,6 +100,9 @@ export function createWindowController(options: WindowControllerOptions) {
     const renderedHeight = page.getBoundingClientRect().height;
     const pageHeight = renderedHeight > 0 ? renderedHeight : page.offsetHeight || page.scrollHeight;
     stage.style.height = `${pageHeight}px`;
+
+    if (shouldDeferNativeResize()) return;
+    forceNextFit = false;
 
     if (!options.automatic() || !('__TAURI_INTERNALS__' in window) || !resizeAvailable) return;
 
@@ -165,10 +185,13 @@ export function createWindowController(options: WindowControllerOptions) {
 
   return {
     beginContentMorph,
+    invalidateDashboardHeight,
+    requestImmediateFit,
     scheduleFit,
     dispose() {
       window.clearTimeout(contentMorphTimer);
       contentMorphActive = false;
+      forceNextFit = false;
       window.cancelAnimationFrame(measureFrame);
       cancelPendingResize();
     },

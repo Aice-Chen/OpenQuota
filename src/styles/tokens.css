@@ -34,10 +34,17 @@
     --provider-zai: #2d2d2d;
     --separator: color-mix(in srgb, var(--text) 9%, transparent);
     --button-hover: color-mix(in srgb, var(--text) 8%, transparent);
+    --info: #0b6bcb;
+    --info-bg: rgba(22, 137, 239, 0.075);
+    --info-border: rgba(22, 137, 239, 0.18);
     --warning: #a85d00;
-    --warning-bg: #fff4df;
+    --warning-bg: #fff5e2;
+    --warning-border: rgba(168, 93, 0, 0.2);
     --error: #b42318;
     --error-bg: #fff0ee;
+    --error-border: rgba(180, 35, 24, 0.2);
+    --chrome-edge-shadow-top: none;
+    --chrome-edge-shadow-bottom: none;
     --motion-spring: 420ms cubic-bezier(0.2, 0.8, 0.2, 1);
     --motion-switch: 180ms ease-in-out;
     color-scheme: light;
@@ -63,10 +70,17 @@
     --provider-zai: #d1d1d6;
     --separator: color-mix(in srgb, var(--text) 9%, transparent);
     --button-hover: color-mix(in srgb, var(--text) 8%, transparent);
+    --info: #5cb0ff;
+    --info-bg: rgba(41, 151, 255, 0.11);
+    --info-border: rgba(41, 151, 255, 0.24);
     --warning: #ffb95c;
-    --warning-bg: #3b2e1e;
+    --warning-bg: rgba(255, 185, 92, 0.11);
+    --warning-border: rgba(255, 185, 92, 0.24);
     --error: #ff8f86;
-    --error-bg: #3d2525;
+    --error-bg: rgba(255, 105, 97, 0.12);
+    --error-border: rgba(255, 105, 97, 0.26);
+    --chrome-edge-shadow-top: 0 10px 18px -20px rgba(0, 0, 0, 0.7);
+    --chrome-edge-shadow-bottom: 0 -10px 18px -18px rgba(0, 0, 0, 0.65);
     color-scheme: dark;
   }
 }
@@ -89,10 +103,17 @@
   --provider-zai: #2d2d2d;
   --separator: color-mix(in srgb, var(--text) 9%, transparent);
   --button-hover: color-mix(in srgb, var(--text) 8%, transparent);
+  --info: #0b6bcb;
+  --info-bg: rgba(22, 137, 239, 0.075);
+  --info-border: rgba(22, 137, 239, 0.18);
   --warning: #a85d00;
-  --warning-bg: #fff4df;
+  --warning-bg: #fff5e2;
+  --warning-border: rgba(168, 93, 0, 0.2);
   --error: #b42318;
   --error-bg: #fff0ee;
+  --error-border: rgba(180, 35, 24, 0.2);
+  --chrome-edge-shadow-top: none;
+  --chrome-edge-shadow-bottom: none;
   color-scheme: light;
 }
 
@@ -114,9 +135,16 @@
   --provider-zai: #d1d1d6;
   --separator: color-mix(in srgb, var(--text) 9%, transparent);
   --button-hover: color-mix(in srgb, var(--text) 8%, transparent);
+  --info: #5cb0ff;
+  --info-bg: rgba(41, 151, 255, 0.11);
+  --info-border: rgba(41, 151, 255, 0.24);
   --warning: #ffb95c;
-  --warning-bg: #3b2e1e;
+  --warning-bg: rgba(255, 185, 92, 0.11);
+  --warning-border: rgba(255, 185, 92, 0.24);
   --error: #ff8f86;
-  --error-bg: #3d2525;
+  --error-bg: rgba(255, 105, 97, 0.12);
+  --error-border: rgba(255, 105, 97, 0.26);
+  --chrome-edge-shadow-top: 0 10px 18px -20px rgba(0, 0, 0, 0.7);
+  --chrome-edge-shadow-bottom: 0 -10px 18px -18px rgba(0, 0, 0, 0.65);
   color-scheme: dark;
 }

@@ -1,13 +1,14 @@
 mod auth;
 mod client;
 mod discovery;
+mod local_usage;
 mod mapper;
 mod rules;
 
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use chrono::Utc;
@@ -16,23 +17,31 @@ use thiserror::Error;
 
 use crate::{
     hashing::sha256_hex,
-    models::{MetricDefinition, MetricSection, ProviderDefinition, ProviderSnapshot, UsageHistory},
-    providers::{is_account_provider_id, CacheIdentity, UsageProvider},
+    models::{
+        MetricDefinition, MetricSection, ProviderDefinition, ProviderSnapshot, UsageHistory,
+        UsagePeriodSelection,
+    },
+    pricing::PricingStore,
+    providers::{
+        is_account_provider_id, log_usage::scan_or_cached_usage, CacheIdentity, UsageProvider,
+    },
     storage::Storage,
 };
 
 use self::{
     auth::{
         delete_account_credential, extract_token, has_account_credentials, load_account_token,
-        load_token, normalize_manual_credential, read_default_raw_credential,
-        save_account_credential, token_identity, AccessTokenCache,
+        normalize_manual_credential, read_default_raw_credential, save_account_credential,
+        token_identity, AccessTokenCache,
     },
     client::{AntigravityClient, CloudOutcome, CloudUserAgent, RefreshOutcome},
     discovery::discover,
+    local_usage::scan_local_usage,
     mapper::{
-        build_legacy_quotas_with_rules, merge_missing_quotas, parse_cloud_models,
+        build_credits_metric, build_legacy_quotas_with_rules, debug_overage_signal,
+        extract_credits_amount, merge_missing_quotas, parse_cloud_models,
         parse_command_model_configs, parse_plan, parse_quota_buckets,
-        parse_quota_summary_with_rules, parse_user_status,
+        parse_quota_summary_with_rules, parse_user_email_short, parse_user_status,
     },
     rules::AntigravityRules,
 };
@@ -48,56 +57,94 @@ pub(crate) fn definition() -> ProviderDefinition {
 }
 
 pub(crate) fn definition_for(provider_id: &str, display_name: &str) -> ProviderDefinition {
+    let is_default = provider_id == FAMILY;
+    let mut metrics = vec![
+        MetricDefinition::quota(
+            &format!("{provider_id}.geminiPro"),
+            "Gemini · 5h",
+            "geminiPro",
+            true,
+            true,
+            MetricSection::AlwaysVisible,
+            true,
+            "S",
+        ),
+        MetricDefinition::quota(
+            &format!("{provider_id}.geminiWeekly"),
+            "Gemini · Week",
+            "geminiWeekly",
+            false,
+            true,
+            MetricSection::AlwaysVisible,
+            true,
+            "W",
+        ),
+        MetricDefinition::quota(
+            &format!("{provider_id}.claude"),
+            "Claude · 5h",
+            "claude",
+            true,
+            true,
+            MetricSection::OnDemand,
+            false,
+            "C",
+        ),
+        MetricDefinition::quota(
+            &format!("{provider_id}.claudeWeekly"),
+            "Claude · Week",
+            "claudeWeekly",
+            false,
+            true,
+            MetricSection::OnDemand,
+            false,
+            "CW",
+        ),
+        MetricDefinition::value(
+            &format!("{provider_id}.credits"),
+            "Extra Usage",
+            "credits",
+            true,
+            MetricSection::OnDemand,
+            false,
+            "E",
+            None,
+        ),
+    ];
+    if is_default {
+        metrics.extend([
+            MetricDefinition::trend(&format!("{provider_id}.trend")),
+            MetricDefinition::usage(
+                &format!("{provider_id}.today"),
+                "Today",
+                UsagePeriodSelection::Today,
+                MetricSection::OnDemand,
+                "T",
+            ),
+            MetricDefinition::usage(
+                &format!("{provider_id}.yesterday"),
+                "Yesterday",
+                UsagePeriodSelection::Yesterday,
+                MetricSection::OnDemand,
+                "Y",
+            ),
+            MetricDefinition::usage(
+                &format!("{provider_id}.last30"),
+                "Last 30 Days",
+                UsagePeriodSelection::Last30Days,
+                MetricSection::OnDemand,
+                "M",
+            ),
+        ]);
+    }
     ProviderDefinition {
         id: provider_id.into(),
         display_name: display_name.into(),
         short_name: "A".into(),
         fallback_enabled: false,
         dynamic_quotas: true,
-        local_usage_source_note: None,
+        local_usage_source_note: is_default.then(|| local_usage::USAGE_SOURCE_NOTE.into()),
         links: vec![],
-        metrics: vec![
-            MetricDefinition::quota(
-                &format!("{provider_id}.geminiPro"),
-                "Session",
-                "geminiPro",
-                true,
-                true,
-                MetricSection::AlwaysVisible,
-                true,
-                "S",
-            ),
-            MetricDefinition::quota(
-                &format!("{provider_id}.geminiWeekly"),
-                "Weekly",
-                "geminiWeekly",
-                false,
-                true,
-                MetricSection::AlwaysVisible,
-                true,
-                "W",
-            ),
-            MetricDefinition::quota(
-                &format!("{provider_id}.claude"),
-                "Claude",
-                "claude",
-                true,
-                true,
-                MetricSection::OnDemand,
-                false,
-                "C",
-            ),
-            MetricDefinition::quota(
-                &format!("{provider_id}.claudeWeekly"),
-                "Claude Weekly",
-                "claudeWeekly",
-                false,
-                true,
-                MetricSection::OnDemand,
-                false,
-                "CW",
-            ),
-        ],
+        metrics,
     }
 }
 
@@ -116,7 +163,9 @@ pub enum AntigravityError {
 }
 
 enum AntigravityAccountMode {
-    Default,
+    Default {
+        pinned_identity: OnceLock<String>,
+    },
     SavedAccount {
         provider_id: String,
         display_name: String,
@@ -124,33 +173,54 @@ enum AntigravityAccountMode {
     },
 }
 
-pub struct AddedAntigravityAccount {
-    pub provider_id: String,
-    pub custom_name: Option<String>,
-    pub runtime: Arc<dyn UsageProvider>,
+struct LocalUsageContext {
+    storage: Arc<Storage>,
+    pricing: Arc<PricingStore>,
 }
 
 pub struct AntigravityProvider {
     account: AntigravityAccountMode,
+    storage: Option<Arc<Storage>>,
+    cached_label: Mutex<Option<String>>,
     client: AntigravityClient,
     access_token_cache: AccessTokenCache,
     rules: AntigravityRules,
+    rules_path: Option<PathBuf>,
+    local_usage: Option<LocalUsageContext>,
 }
 
 impl AntigravityProvider {
-    pub fn new(cache_path: PathBuf) -> Result<Self, AntigravityError> {
+    pub fn new(
+        cache_path: PathBuf,
+        storage: Arc<Storage>,
+        pricing: Arc<PricingStore>,
+    ) -> Result<Self, AntigravityError> {
         let rules_path = cache_path.parent().map(|dir| dir.join("rules.json"));
         let rules = AntigravityRules::load(rules_path.as_deref());
+        let pinned_identity = OnceLock::new();
+        if let Ok(records) = storage.load_provider_account_records(FAMILY) {
+            if let Some((identity, _, _)) = records
+                .into_iter()
+                .find(|(_, provider_id, _)| provider_id == FAMILY)
+            {
+                let _ = pinned_identity.set(identity);
+            }
+        }
         Ok(Self {
-            account: AntigravityAccountMode::Default,
+            account: AntigravityAccountMode::Default { pinned_identity },
+            storage: Some(storage.clone()),
+            cached_label: Mutex::new(None),
             client: AntigravityClient::with_rules(&rules)?,
             access_token_cache: AccessTokenCache::new(cache_path),
             rules,
+            rules_path,
+            local_usage: Some(LocalUsageContext { storage, pricing }),
         })
     }
 
     pub fn for_saved_account(
         app_data_dir: &Path,
+        storage: Option<Arc<Storage>>,
         provider_id: String,
         display_name: String,
         identity: String,
@@ -165,69 +235,263 @@ impl AntigravityProvider {
                 display_name,
                 identity,
             },
+            storage,
+            cached_label: Mutex::new(None),
             client: AntigravityClient::with_rules(&rules)?,
             access_token_cache: AccessTokenCache::new(cache_path),
             rules,
+            rules_path: Some(rules_path),
+            local_usage: None,
         })
+    }
+
+    fn current_rules(&self) -> AntigravityRules {
+        if self.rules_path.as_deref().is_some_and(Path::is_file) {
+            AntigravityRules::load(self.rules_path.as_deref())
+        } else {
+            self.rules.clone()
+        }
+    }
+
+    fn build_snapshot(
+        &self,
+        plan: Option<String>,
+        quotas: Vec<crate::models::QuotaWindow>,
+        value_metrics: Vec<crate::models::ValueMetric>,
+    ) -> ProviderSnapshot {
+        let mut warnings = Vec::new();
+        let usage = if let Some(ctx) = &self.local_usage {
+            let now = Utc::now();
+            scan_or_cached_usage(
+                &ctx.storage,
+                self.provider_id(),
+                self.cache_identity(),
+                "Antigravity",
+                || {
+                    let pricing = ctx.pricing.current();
+                    scan_local_usage(&ctx.storage, now, &pricing)
+                },
+                &mut warnings,
+            )
+        } else {
+            UsageHistory::default()
+        };
+        ProviderSnapshot {
+            provider_id: self.provider_id().into(),
+            plan,
+            quotas,
+            value_metrics,
+            status_metrics: Vec::new(),
+            notices: Vec::new(),
+            usage,
+            warnings,
+            refreshed_at: Utc::now(),
+        }
     }
 
     fn provider_id(&self) -> &str {
         match &self.account {
-            AntigravityAccountMode::Default => FAMILY,
+            AntigravityAccountMode::Default { .. } => FAMILY,
             AntigravityAccountMode::SavedAccount { provider_id, .. } => provider_id.as_str(),
         }
     }
 
-    fn load_keychain_token(&self) -> Result<Option<auth::AntigravityToken>, AntigravityError> {
+    fn other_saved_records(&self) -> Vec<(String, String)> {
+        self.storage
+            .as_ref()
+            .and_then(|storage| storage.load_provider_account_records(FAMILY).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, provider_id, _)| provider_id != FAMILY)
+            .map(|(identity, provider_id, _)| (identity, provider_id))
+            .collect()
+    }
+
+    fn update_cached_label(&self, status_json: Option<&Value>) {
+        if let Some(short_email) = status_json.and_then(parse_user_email_short) {
+            if let Ok(mut guard) = self.cached_label.lock() {
+                *guard = Some(short_email);
+            }
+        }
+    }
+
+    fn resolve_refresh_credentials(
+        &self,
+    ) -> Result<(bool, Option<auth::AntigravityToken>, bool), AntigravityError> {
+        let live = read_live_default_credential()?;
         match &self.account {
-            AntigravityAccountMode::Default => load_token(),
-            AntigravityAccountMode::SavedAccount { provider_id, .. } => {
-                load_account_token(provider_id)
+            AntigravityAccountMode::SavedAccount {
+                provider_id,
+                identity,
+                ..
+            } => {
+                if let Some((live_token, live_raw, live_id)) = live {
+                    if &live_id == identity {
+                        let _ = save_account_credential(provider_id, &live_raw);
+                        return Ok((true, Some(live_token), false));
+                    }
+                }
+                Ok((false, load_account_token(provider_id)?, false))
+            }
+            AntigravityAccountMode::Default { pinned_identity } => {
+                let other_records = self.other_saved_records();
+                let other_ids = other_records
+                    .iter()
+                    .map(|(id, _)| id.as_str())
+                    .collect::<HashSet<_>>();
+
+                if let Some(pinned_id) = pinned_identity.get() {
+                    if let Some((live_token, live_raw, live_id)) = live {
+                        if &live_id == pinned_id {
+                            let _ = save_account_credential(FAMILY, &live_raw);
+                            return Ok((true, Some(live_token), false));
+                        }
+                        if let Some((_, sibling_id)) =
+                            other_records.iter().find(|(id, _)| id == &live_id)
+                        {
+                            let _ = save_account_credential(sibling_id, &live_raw);
+                        }
+                        let pinned_token = load_account_token(FAMILY)?;
+                        let preserve_cached = pinned_token.is_none();
+                        return Ok((false, pinned_token, preserve_cached));
+                    }
+                    let pinned_token = load_account_token(FAMILY)?;
+                    let allow_local_ls = pinned_token.is_none() && other_ids.is_empty();
+                    return Ok((allow_local_ls, pinned_token, false));
+                }
+
+                if let Some((live_token, live_raw, live_id)) = live {
+                    if !other_ids.contains(live_id.as_str()) {
+                        let _ = save_account_credential(FAMILY, &live_raw);
+                        if let Some(storage) = &self.storage {
+                            let _ = crate::providers::remember_default_account(
+                                storage, FAMILY, &live_id,
+                            );
+                        }
+                        let _ = pinned_identity.set(live_id);
+                        return Ok((true, Some(live_token), false));
+                    }
+                    if let Some((_, sibling_id)) =
+                        other_records.iter().find(|(id, _)| id == &live_id)
+                    {
+                        let _ = save_account_credential(sibling_id, &live_raw);
+                    }
+                    let pinned_token = load_account_token(FAMILY)?;
+                    let preserve_cached = pinned_token.is_none();
+                    return Ok((false, pinned_token, preserve_cached));
+                }
+
+                let pinned_token = load_account_token(FAMILY)?;
+                Ok((
+                    pinned_token.is_none() && other_ids.is_empty(),
+                    pinned_token,
+                    false,
+                ))
             }
         }
     }
 
     fn refresh_inner(&self) -> Result<ProviderSnapshot, AntigravityError> {
-        if matches!(self.account, AntigravityAccountMode::Default) {
+        let rules = self.current_rules();
+        let (allow_local_ls, resolved_token, preserve_cached_if_missing) =
+            self.resolve_refresh_credentials()?;
+
+        if allow_local_ls {
             if let Some(server) = discover() {
-                let summary_quotas = self
+                let summary_raw = self
                     .client
-                    .call_language_server(&server, "RetrieveUserQuotaSummary")
+                    .call_language_server(&server, "RetrieveUserQuotaSummary");
+                let summary_quotas = summary_raw
                     .as_ref()
-                    .and_then(|value| parse_quota_summary_with_rules(value, &self.rules));
+                    .and_then(|value| parse_quota_summary_with_rules(value, &rules));
 
                 if let Some(mut quotas) = summary_quotas {
                     let status = self.client.call_language_server(&server, "GetUserStatus");
-                    let plan = status.as_ref().and_then(parse_plan);
-                    if !has_gemini_session(&quotas) {
-                        if let Some((_, configs)) = status.as_ref().and_then(parse_user_status) {
+                    let load_assist = self
+                        .client
+                        .call_language_server(&server, "GetLoadCodeAssist");
+                    if let Some(la) = &load_assist {
+                        crate::app_debug!(
+                            "plugin:antigravity",
+                            "local GetLoadCodeAssist g1Tier={:?} paidCredits={:?} currentCredits={:?}",
+                            la.pointer("/response/g1Tier").and_then(Value::as_str),
+                            la.pointer("/response/paidTier/availableCredits"),
+                            la.pointer("/response/currentTier/availableCredits"),
+                        );
+                    }
+                    self.update_cached_label(status.as_ref());
+                    let plan = status
+                        .as_ref()
+                        .and_then(parse_plan)
+                        .or_else(|| load_assist.as_ref().and_then(remote_plan));
+                    let credit_refs = load_assist.iter().chain(status.iter()).collect::<Vec<_>>();
+                    crate::app_debug!(
+                        "plugin:antigravity",
+                        "local overage signals summary=[{}] status=[{}] assist=[{}]",
+                        summary_raw
+                            .as_ref()
+                            .map(debug_overage_signal)
+                            .unwrap_or_default(),
+                        status
+                            .as_ref()
+                            .map(debug_overage_signal)
+                            .unwrap_or_default(),
+                        load_assist
+                            .as_ref()
+                            .map(debug_overage_signal)
+                            .unwrap_or_default(),
+                    );
+                    let value_metrics = build_credits_metric(&credit_refs, summary_raw.as_ref())
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    if let Some((_, configs)) = status.as_ref().and_then(parse_user_status) {
+                        quotas = merge_missing_quotas(
+                            quotas,
+                            build_legacy_quotas_with_rules(configs, &rules),
+                        );
+                    }
+                    if !has_gemini_session(&quotas) || !has_claude_session(&quotas) {
+                        if let Some(configs) = self
+                            .client
+                            .call_language_server(&server, "GetCommandModelConfigs")
+                            .as_ref()
+                            .and_then(parse_command_model_configs)
+                        {
                             quotas = merge_missing_quotas(
                                 quotas,
-                                build_legacy_quotas_with_rules(configs, &self.rules),
+                                build_legacy_quotas_with_rules(configs, &rules),
                             );
                         }
-                        if !has_gemini_session(&quotas) {
-                            if let Some(configs) = self
-                                .client
-                                .call_language_server(&server, "GetCommandModelConfigs")
-                                .as_ref()
-                                .and_then(parse_command_model_configs)
-                            {
-                                quotas = merge_missing_quotas(
-                                    quotas,
-                                    build_legacy_quotas_with_rules(configs, &self.rules),
-                                );
-                            }
-                        }
                     }
-                    return Ok(snapshot(self.provider_id(), plan, quotas));
+                    crate::app_debug!(
+                        "plugin:antigravity",
+                        "local summary resolved {} quota(s): {}",
+                        quotas.len(),
+                        quotas
+                            .iter()
+                            .map(|q| format!("{}={}%", q.id, q.used_percent as u64))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                    return Ok(self.build_snapshot(plan, quotas, value_metrics));
                 }
 
                 if let Some(status) = self.client.call_language_server(&server, "GetUserStatus") {
+                    let load_assist = self
+                        .client
+                        .call_language_server(&server, "GetLoadCodeAssist");
+                    self.update_cached_label(Some(&status));
+                    let credit_refs = load_assist
+                        .iter()
+                        .chain(std::iter::once(&status))
+                        .collect::<Vec<_>>();
+                    let value_metrics = build_credits_metric(&credit_refs, summary_raw.as_ref())
+                        .into_iter()
+                        .collect::<Vec<_>>();
                     if let Some((plan, configs)) = parse_user_status(&status) {
-                        let quotas = build_legacy_quotas_with_rules(configs, &self.rules);
+                        let quotas = build_legacy_quotas_with_rules(configs, &rules);
                         if !quotas.is_empty() {
-                            return Ok(snapshot(self.provider_id(), plan, quotas));
+                            return Ok(self.build_snapshot(plan, quotas, value_metrics));
                         }
                     }
                     if let Some(configs) = self
@@ -236,18 +500,45 @@ impl AntigravityProvider {
                         .as_ref()
                         .and_then(parse_command_model_configs)
                     {
-                        let quotas = build_legacy_quotas_with_rules(configs, &self.rules);
+                        let quotas = build_legacy_quotas_with_rules(configs, &rules);
                         if !quotas.is_empty() {
-                            return Ok(snapshot(self.provider_id(), None, quotas));
+                            return Ok(self.build_snapshot(None, quotas, value_metrics));
                         }
                     }
                 }
             }
         }
 
-        let keychain = match self.load_keychain_token()? {
+        let keychain = match resolved_token {
             Some(token) => token,
             None => {
+                if preserve_cached_if_missing {
+                    if let Some(cached) = self.storage.as_ref().and_then(|storage| {
+                        storage
+                            .load_snapshot_for_identity(self.provider_id(), self.cache_identity())
+                            .ok()
+                            .flatten()
+                            .or_else(|| {
+                                storage
+                                    .load_snapshot_for_identity(
+                                        self.provider_id(),
+                                        CacheIdentity::Unscoped,
+                                    )
+                                    .ok()
+                                    .flatten()
+                            })
+                    }) {
+                        crate::app_info!(
+                            "plugin:antigravity",
+                            "preserving cached primary snapshot while another account is active locally"
+                        );
+                        return Ok(self.build_snapshot(
+                            cached.plan,
+                            cached.quotas,
+                            cached.value_metrics,
+                        ));
+                    }
+                }
                 self.access_token_cache.discard();
                 return Err(AntigravityError::NotSignedIn);
             }
@@ -261,7 +552,7 @@ impl AntigravityProvider {
         let mut saw_auth_failure = access_is_expired;
         let mut saw_unavailable = false;
         for access_token in &access_tokens {
-            match self.fetch_remote(access_token) {
+            match self.fetch_remote(access_token, &rules) {
                 Ok(snapshot) => return Ok(snapshot),
                 Err(AntigravityError::AuthExpired) => saw_auth_failure = true,
                 Err(AntigravityError::Unavailable) => saw_unavailable = true,
@@ -289,7 +580,7 @@ impl AntigravityProvider {
                         Some(refresh_token),
                         Utc::now(),
                     );
-                    return match self.fetch_remote(&access_token) {
+                    return match self.fetch_remote(&access_token, &rules) {
                         Err(AntigravityError::AuthExpired) => {
                             self.access_token_cache.discard();
                             Err(AntigravityError::AuthExpired)
@@ -311,9 +602,16 @@ impl AntigravityProvider {
         ))
     }
 
-    fn fetch_remote(&self, token: &str) -> Result<ProviderSnapshot, AntigravityError> {
-        let (plan, project) = self.load_code_assist(token)?;
-        let project = project.as_deref();
+    fn fetch_remote(
+        &self,
+        token: &str,
+        rules: &AntigravityRules,
+    ) -> Result<ProviderSnapshot, AntigravityError> {
+        let assist = self.load_code_assist(token)?;
+        let plan = assist.plan;
+        let project = assist.project.as_deref();
+        let mut credit_sources: Vec<Value> = assist.raw.into_iter().collect();
+        let mut summary_raw: Option<Value> = None;
 
         let mut summary_quotas: Option<Vec<crate::models::QuotaWindow>> = None;
         match self.cloud_code_with_project(
@@ -323,12 +621,40 @@ impl AntigravityProvider {
             CloudUserAgent::Antigravity,
         ) {
             CloudOutcome::Ok(value) => {
-                if let Some(quotas) = parse_quota_summary_with_rules(&value, &self.rules) {
-                    if has_gemini_session(&quotas) {
-                        return Ok(snapshot(self.provider_id(), plan, quotas));
+                if let Some(quotas) = parse_quota_summary_with_rules(&value, rules) {
+                    if has_gemini_session(&quotas) && has_claude_session(&quotas) {
+                        if credit_sources
+                            .iter()
+                            .find_map(extract_credits_amount)
+                            .is_none()
+                        {
+                            if let CloudOutcome::Ok(quota_val) = self.cloud_code_with_project(
+                                RETRIEVE_QUOTA_PATH,
+                                token,
+                                project,
+                                CloudUserAgent::Agy,
+                            ) {
+                                credit_sources.push(quota_val);
+                            }
+                        }
+                        let refs = credit_sources.iter().collect::<Vec<_>>();
+                        crate::app_debug!(
+                            "plugin:antigravity",
+                            "cloud overage signals summary=[{}] sources=[{}]",
+                            debug_overage_signal(&value),
+                            refs.iter()
+                                .map(|v| debug_overage_signal(v))
+                                .collect::<Vec<_>>()
+                                .join(" | "),
+                        );
+                        let value_metrics = build_credits_metric(&refs, Some(&value))
+                            .into_iter()
+                            .collect();
+                        return Ok(self.build_snapshot(plan, quotas, value_metrics));
                     }
                     summary_quotas = Some(quotas);
                 }
+                summary_raw = Some(value);
             }
             CloudOutcome::AuthFailed => return Err(AntigravityError::AuthExpired),
             CloudOutcome::Unavailable => {}
@@ -341,14 +667,17 @@ impl AntigravityProvider {
             CloudUserAgent::Antigravity,
         ) {
             CloudOutcome::Ok(value) => {
-                let fallback =
-                    build_legacy_quotas_with_rules(parse_cloud_models(&value), &self.rules);
+                let fallback = build_legacy_quotas_with_rules(parse_cloud_models(&value), rules);
                 if !fallback.is_empty() {
                     let merged = match summary_quotas {
                         Some(primary) => merge_missing_quotas(primary, fallback),
                         None => fallback,
                     };
-                    return Ok(snapshot(self.provider_id(), plan, merged));
+                    let refs = credit_sources.iter().collect::<Vec<_>>();
+                    let value_metrics = build_credits_metric(&refs, summary_raw.as_ref())
+                        .into_iter()
+                        .collect();
+                    return Ok(self.build_snapshot(plan, merged, value_metrics));
                 }
             }
             CloudOutcome::AuthFailed => return Err(AntigravityError::AuthExpired),
@@ -358,21 +687,29 @@ impl AntigravityProvider {
         match self.cloud_code_with_project(RETRIEVE_QUOTA_PATH, token, project, CloudUserAgent::Agy)
         {
             CloudOutcome::Ok(value) => {
-                let fallback =
-                    build_legacy_quotas_with_rules(parse_quota_buckets(&value), &self.rules);
+                let fallback = build_legacy_quotas_with_rules(parse_quota_buckets(&value), rules);
+                credit_sources.push(value);
                 if !fallback.is_empty() {
                     let merged = match summary_quotas {
                         Some(primary) => merge_missing_quotas(primary, fallback),
                         None => fallback,
                     };
-                    return Ok(snapshot(self.provider_id(), plan, merged));
+                    let refs = credit_sources.iter().collect::<Vec<_>>();
+                    let value_metrics = build_credits_metric(&refs, summary_raw.as_ref())
+                        .into_iter()
+                        .collect();
+                    return Ok(self.build_snapshot(plan, merged, value_metrics));
                 }
             }
             CloudOutcome::AuthFailed => return Err(AntigravityError::AuthExpired),
             CloudOutcome::Unavailable => {}
         }
         if let Some(quotas) = summary_quotas {
-            return Ok(snapshot(self.provider_id(), plan, quotas));
+            let refs = credit_sources.iter().collect::<Vec<_>>();
+            let value_metrics = build_credits_metric(&refs, summary_raw.as_ref())
+                .into_iter()
+                .collect();
+            return Ok(self.build_snapshot(plan, quotas, value_metrics));
         }
         Err(AntigravityError::Unavailable)
     }
@@ -394,47 +731,90 @@ impl AntigravityProvider {
         outcome
     }
 
-    fn load_code_assist(
-        &self,
-        token: &str,
-    ) -> Result<(Option<String>, Option<String>), AntigravityError> {
-        let metadata_body = json!({
+    fn load_code_assist(&self, token: &str) -> Result<CodeAssistContext, AntigravityError> {
+        let full_body = json!({
             "metadata": {
                 "ideType": "ANTIGRAVITY",
                 "platform": "PLATFORM_UNSPECIFIED",
                 "pluginType": "GEMINI"
-            }
+            },
+            "mode": "FULL_ELIGIBILITY_CHECK"
         });
         let primary = self.client.cloud_code(
             LOAD_CODE_ASSIST_PATH,
             token,
-            metadata_body,
+            full_body,
             CloudUserAgent::Antigravity,
         );
         let outcome = match primary {
             CloudOutcome::Unavailable => {
-                self.client
-                    .cloud_code(LOAD_CODE_ASSIST_PATH, token, json!({}), CloudUserAgent::Agy)
+                let fallback_body = json!({
+                    "metadata": {
+                        "ideType": "ANTIGRAVITY",
+                        "platform": "PLATFORM_UNSPECIFIED",
+                        "pluginType": "GEMINI"
+                    }
+                });
+                match self.client.cloud_code(
+                    LOAD_CODE_ASSIST_PATH,
+                    token,
+                    fallback_body,
+                    CloudUserAgent::Antigravity,
+                ) {
+                    CloudOutcome::Unavailable => self.client.cloud_code(
+                        LOAD_CODE_ASSIST_PATH,
+                        token,
+                        json!({}),
+                        CloudUserAgent::Agy,
+                    ),
+                    other => other,
+                }
             }
             other => other,
         };
         match outcome {
-            CloudOutcome::Ok(value) => Ok((
-                remote_plan(&value),
-                value
+            CloudOutcome::Ok(value) => {
+                crate::app_debug!(
+                    "plugin:antigravity",
+                    "cloud loadCodeAssist g1Tier={:?} paidCredits={:?} currentCredits={:?}",
+                    value.get("g1Tier").and_then(Value::as_str),
+                    value.pointer("/paidTier/availableCredits"),
+                    value.pointer("/currentTier/availableCredits"),
+                );
+                let plan = remote_plan(&value);
+                let project = value
                     .get("cloudaicompanionProject")
                     .and_then(Value::as_str)
                     .filter(|value| !value.trim().is_empty())
-                    .map(str::to_owned),
-            )),
+                    .map(str::to_owned);
+                Ok(CodeAssistContext {
+                    plan,
+                    project,
+                    raw: Some(value),
+                })
+            }
             CloudOutcome::AuthFailed => Err(AntigravityError::AuthExpired),
-            CloudOutcome::Unavailable => Ok((None, None)),
+            CloudOutcome::Unavailable => Ok(CodeAssistContext {
+                plan: None,
+                project: None,
+                raw: None,
+            }),
         }
     }
 }
 
+struct CodeAssistContext {
+    plan: Option<String>,
+    project: Option<String>,
+    raw: Option<Value>,
+}
+
 fn has_gemini_session(quotas: &[crate::models::QuotaWindow]) -> bool {
     quotas.iter().any(|quota| quota.id == "geminiPro")
+}
+
+fn has_claude_session(quotas: &[crate::models::QuotaWindow]) -> bool {
+    quotas.iter().any(|quota| quota.id == "claude")
 }
 
 fn access_token_candidates(
@@ -504,24 +884,6 @@ fn remote_plan(value: &Value) -> Option<String> {
     Some(raw.into())
 }
 
-fn snapshot(
-    provider_id: &str,
-    plan: Option<String>,
-    quotas: Vec<crate::models::QuotaWindow>,
-) -> ProviderSnapshot {
-    ProviderSnapshot {
-        provider_id: provider_id.into(),
-        plan,
-        quotas,
-        value_metrics: Vec::new(),
-        status_metrics: Vec::new(),
-        notices: Vec::new(),
-        usage: UsageHistory::default(),
-        warnings: Vec::new(),
-        refreshed_at: Utc::now(),
-    }
-}
-
 fn account_cache_path(app_data_dir: &Path, provider_id: &str) -> PathBuf {
     let suffix = provider_id
         .split_once('@')
@@ -561,8 +923,20 @@ fn allocate_account_provider_id(
     unreachable!()
 }
 
+fn read_live_default_credential(
+) -> Result<Option<(auth::AntigravityToken, Vec<u8>, String)>, AntigravityError> {
+    let Some(raw) = read_default_raw_credential()? else {
+        return Ok(None);
+    };
+    let token = extract_token(&raw).ok_or(AntigravityError::InvalidCredentialData)?;
+    let Some(identity) = token_identity(&token) else {
+        return Ok(None);
+    };
+    Ok(Some((token, raw, identity)))
+}
+
 pub fn saved_account_runtimes(
-    storage: &Storage,
+    storage: &Arc<Storage>,
     app_data_dir: &Path,
 ) -> Result<Vec<Arc<dyn UsageProvider>>, AntigravityError> {
     let records = match storage.load_provider_account_records(FAMILY) {
@@ -593,6 +967,7 @@ pub fn saved_account_runtimes(
             .unwrap_or_else(|| "Antigravity".to_owned());
         let provider = AntigravityProvider::for_saved_account(
             app_data_dir,
+            Some(storage.clone()),
             provider_id,
             display_name,
             identity,
@@ -608,7 +983,7 @@ pub fn create_account(
     existing_ids: &HashSet<String>,
     label: Option<&str>,
     raw_credential: Option<&str>,
-) -> Result<AddedAntigravityAccount, String> {
+) -> Result<crate::providers::AddedAccountRuntime, String> {
     create_account_with_store(
         storage,
         app_data_dir,
@@ -631,7 +1006,7 @@ fn create_account_with_store<FRead, FSave, FDelete>(
     read_default: FRead,
     save_secret: FSave,
     delete_secret: FDelete,
-) -> Result<AddedAntigravityAccount, String>
+) -> Result<crate::providers::AddedAccountRuntime, String>
 where
     FRead: FnOnce() -> Result<Option<Vec<u8>>, AntigravityError>,
     FSave: FnOnce(&str, &[u8]) -> Result<(), String>,
@@ -661,9 +1036,10 @@ where
     let records = storage
         .load_provider_account_records(FAMILY)
         .map_err(|_| "Account metadata could not be saved.".to_owned())?;
-    if records.iter().any(|(known_identity, provider_id, _)| {
-        known_identity == &identity && is_account_provider_id(provider_id)
-    }) {
+    if records
+        .iter()
+        .any(|(known_identity, _, _)| known_identity == &identity)
+    {
         return Err(
             "That account is already added. Sign in to another account first or paste different credentials.".to_owned(),
         );
@@ -697,6 +1073,7 @@ where
 
     let runtime = AntigravityProvider::for_saved_account(
         app_data_dir,
+        None,
         provider_id.clone(),
         default_display_name,
         identity,
@@ -707,7 +1084,7 @@ where
         error.to_string()
     })?;
 
-    Ok(AddedAntigravityAccount {
+    Ok(crate::providers::AddedAccountRuntime {
         provider_id,
         custom_name,
         runtime: Arc::new(runtime),
@@ -758,7 +1135,7 @@ fn has_refresh_source(
 impl crate::providers::UsageProvider for AntigravityProvider {
     fn definition(&self) -> ProviderDefinition {
         match &self.account {
-            AntigravityAccountMode::Default => definition(),
+            AntigravityAccountMode::Default { .. } => definition(),
             AntigravityAccountMode::SavedAccount {
                 provider_id,
                 display_name,
@@ -769,9 +1146,10 @@ impl crate::providers::UsageProvider for AntigravityProvider {
 
     fn has_local_credentials(&self) -> bool {
         match &self.account {
-            AntigravityAccountMode::Default => {
-                has_refresh_source(auth::has_local_credentials(), || discover().is_some())
-            }
+            AntigravityAccountMode::Default { .. } => has_refresh_source(
+                auth::has_local_credentials() || has_account_credentials(FAMILY),
+                || discover().is_some(),
+            ),
             AntigravityAccountMode::SavedAccount { provider_id, .. } => {
                 has_account_credentials(provider_id)
             }
@@ -780,7 +1158,10 @@ impl crate::providers::UsageProvider for AntigravityProvider {
 
     fn cache_identity(&self) -> CacheIdentity<'_> {
         match &self.account {
-            AntigravityAccountMode::Default => CacheIdentity::Unscoped,
+            AntigravityAccountMode::Default { pinned_identity } => pinned_identity
+                .get()
+                .map(|id| CacheIdentity::Resolved(id.as_str()))
+                .unwrap_or(CacheIdentity::Unscoped),
             AntigravityAccountMode::SavedAccount { identity, .. } => {
                 CacheIdentity::Resolved(identity.as_str())
             }
@@ -789,9 +1170,37 @@ impl crate::providers::UsageProvider for AntigravityProvider {
 
     fn account_identity(&self) -> Option<&str> {
         match &self.account {
-            AntigravityAccountMode::Default => None,
+            AntigravityAccountMode::Default { pinned_identity } => {
+                pinned_identity.get().map(String::as_str)
+            }
             AntigravityAccountMode::SavedAccount { identity, .. } => Some(identity.as_str()),
         }
+    }
+
+    fn account_label(&self) -> Option<String> {
+        self.cached_label
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    fn is_active_account(&self) -> bool {
+        if let Some((_, _, live_id)) = read_live_default_credential().ok().flatten() {
+            return match &self.account {
+                AntigravityAccountMode::SavedAccount { identity, .. } => live_id == *identity,
+                AntigravityAccountMode::Default { pinned_identity } => {
+                    if let Some(pinned_id) = pinned_identity.get() {
+                        live_id == *pinned_id
+                    } else {
+                        !self
+                            .other_saved_records()
+                            .iter()
+                            .any(|(other_id, _)| other_id == &live_id)
+                    }
+                }
+            };
+        }
+        matches!(self.account, AntigravityAccountMode::Default { .. })
     }
 
     fn supports_account_names(&self) -> bool {
@@ -799,11 +1208,32 @@ impl crate::providers::UsageProvider for AntigravityProvider {
     }
 
     fn supports_multi_account_management(&self) -> bool {
-        matches!(self.account, AntigravityAccountMode::Default)
+        matches!(self.account, AntigravityAccountMode::Default { .. })
     }
 
     fn is_removable_account(&self) -> bool {
         matches!(self.account, AntigravityAccountMode::SavedAccount { .. })
+    }
+
+    fn add_account(
+        &self,
+        storage: &Storage,
+        app_data_dir: &Path,
+        existing_ids: &HashSet<String>,
+        label: Option<&str>,
+        credential: Option<&str>,
+    ) -> Result<crate::providers::AddedAccountRuntime, String> {
+        if !matches!(self.account, AntigravityAccountMode::Default { .. }) {
+            return Err("That provider does not support managing additional accounts.".to_owned());
+        }
+        create_account(storage, app_data_dir, existing_ids, label, credential)
+    }
+
+    fn remove_account(&self, storage: &Storage, app_data_dir: &Path) -> Result<(), String> {
+        let AntigravityAccountMode::SavedAccount { provider_id, .. } = &self.account else {
+            return Err("That account cannot be removed.".to_owned());
+        };
+        remove_account(storage, app_data_dir, provider_id)
     }
 
     fn refresh(&self) -> Result<ProviderSnapshot, crate::providers::ProviderError> {
@@ -963,19 +1393,20 @@ mod tests {
         assert!(dup.is_err());
 
         // Startup loader restores the saved account runtime.
-        let loaded = super::saved_account_runtimes(&storage, dir.path()).unwrap();
+        let storage_arc = Arc::new(storage);
+        let loaded = super::saved_account_runtimes(&storage_arc, dir.path()).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].definition().id, added.provider_id);
 
         // Removing deletes secret + metadata cleanly.
         let secrets_rm = secrets.clone();
-        super::remove_account_with_store(&storage, dir.path(), &added.provider_id, move |id| {
+        super::remove_account_with_store(&storage_arc, dir.path(), &added.provider_id, move |id| {
             secrets_rm.lock().unwrap().remove(id);
             Ok(())
         })
         .unwrap();
         assert!(!secrets.lock().unwrap().contains_key(&added.provider_id));
-        assert!(super::saved_account_runtimes(&storage, dir.path())
+        assert!(super::saved_account_runtimes(&storage_arc, dir.path())
             .unwrap()
             .is_empty());
     }

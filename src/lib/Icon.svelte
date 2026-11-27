@@ -1,6 +1,7 @@
 <script lang="ts">
   type IconName =
     | 'about'
+    | 'alert-circle'
     | 'back'
     | 'check'
     | 'clear-filled'
@@ -9,6 +10,7 @@
     | 'chevron-left'
     | 'chevron-up'
     | 'chevron-right'
+    | 'folder'
     | 'gear'
     | 'flame-filled'
     | 'grip-dots'
@@ -56,6 +58,8 @@
     <path d="m14.5 5-7 7 7 7" />
   {:else if name === 'chevron-right'}
     <path d="m9.5 5 7 7-7 7" />
+  {:else if name === 'folder'}
+    <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
   {:else if name === 'chevron-down'}
     <path d="m6 9 6 6 6-6" />
   {:else if name === 'chevron-up'}
@@ -104,6 +108,8 @@
     /><path d="M12 13v9" />
   {:else if name === 'about'}
     <circle cx="12" cy="12" r="9" /><path d="M12 11v6" /><path d="M12 7h.01" />
+  {:else if name === 'alert-circle'}
+    <circle cx="12" cy="12" r="9" /><path d="M12 8v4.5" /><path d="M12 16h.01" />
   {:else if name === 'power'}
     <path d="M12 2v10" /><path d="M7.1 5.4a8 8 0 1 0 9.8 0" />
   {:else if name === 'check'}

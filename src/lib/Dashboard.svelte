@@ -3,6 +3,17 @@
   import { flip } from 'svelte/animate';
   import { scale, slide } from 'svelte/transition';
   import { reorderFlip, springMotion } from './motion';
+  import {
+    buildFamilyAccountCapsules,
+    combineFamilyUsage,
+    familyAccountLayouts,
+    familyPrimaryProviders,
+    mergeAccountSnapshotWithFamilyUsage,
+    providerFamily,
+    reorderProviderFamilies,
+    selectDisplayedAccountId,
+    withFamilyEnabled,
+  } from './multiAccount';
   import { pointerReorder } from './pointerReorder';
   import ProviderIcon from './ProviderIcon.svelte';
   import ProviderLinks from './ProviderLinks.svelte';
@@ -45,7 +56,8 @@
     onCustomize: () => void;
     onOpenProviderCustomize: (providerId: string) => void;
     onRenameProvider: (providerId: string) => void;
-    onShare: (providerId: string) => void;
+    onRenameAccount?: (accountId: string) => void;
+    onShare: (providerId: string, accountProviderId?: string) => void;
     onShareTotal: (projection: SpendProjection) => boolean | Promise<boolean>;
     onRefresh: (providerId: string) => void | Promise<void>;
     onOpenProviderLink: (providerId: string, linkIndex: number) => void;
@@ -71,6 +83,7 @@
     onCustomize,
     onOpenProviderCustomize,
     onRenameProvider,
+    onRenameAccount,
     onShare,
     onShareTotal,
     onRefresh,
@@ -115,20 +128,41 @@
     await tick();
     if (!button.isConnected) providerSection?.focus({ preventScroll: true });
   }
-  let providerMenu = $state<{ id: string; x: number; y: number } | null>(null);
+  let providerMenu = $state<{ id: string; accountId: string; x: number; y: number } | null>(null);
   let metricMenu = $state<{ providerId: string; metricId: string; x: number; y: number } | null>(
     null,
   );
+  let manualAccountIds = $state<Record<string, string>>({});
   let demandMorphing = $state(false);
   let demandMorphTimer: ReturnType<typeof setTimeout> | undefined;
-  const enabledProviders = $derived(
-    settings.providers.filter((provider) => provider.enabled && catalog.provider(provider.id)),
-  );
+  const enabledProviders = $derived(familyPrimaryProviders(settings, catalog, true));
   const dashboardProviders = $derived(
     enabledProviders.map((provider) => {
-      const state = viewState.providers[provider.id];
-      const snapshot = state?.snapshot ?? emptyProviderSnapshot(provider.id);
+      const familyAccounts = familyAccountLayouts(settings, catalog, provider.id, true);
+      const capsules = buildFamilyAccountCapsules(
+        familyAccounts,
+        provider,
+        providerDisplayName(provider.id),
+        settings,
+        viewState,
+        catalog,
+      );
+      const selectedAccountId =
+        selectDisplayedAccountId(
+          capsules,
+          settings.accountDisplay,
+          manualAccountIds[provider.id],
+        ) ?? provider.id;
+      const state = viewState.providers[selectedAccountId];
+      const canonicalSnapshot = viewState.providers[provider.id]?.snapshot;
+      const rawSnapshot = state?.snapshot ?? emptyProviderSnapshot(selectedAccountId);
+      const snapshot =
+        selectedAccountId !== provider.id
+          ? mergeAccountSnapshotWithFamilyUsage(rawSnapshot, canonicalSnapshot)
+          : rawSnapshot;
+      const familyRefreshing = capsules.some((c) => c.refreshing) || Boolean(state?.refreshing);
       const definition = catalog.provider(provider.id);
+      const selectedDefinition = catalog.provider(selectedAccountId) ?? definition;
       const staticQuotaIds = new Set(
         (definition?.metrics ?? [])
           .map((metric) =>
@@ -138,32 +172,84 @@
           )
           .filter((sourceId): sourceId is string => sourceId !== null),
       );
+      const hasSnapshot = Boolean(state?.snapshot);
+      const snapshotQuotaIds = new Set(snapshot.quotas.map((quota) => quota.id));
+      const snapshotValueIds = new Set(snapshot.valueMetrics.map((metric) => metric.id));
+      const snapshotStatusIds = new Set(snapshot.statusMetrics.map((metric) => metric.id));
+      const hideAbsentMetric = (metricId: string) => {
+        if (!hasSnapshot) {
+          return false;
+        }
+        const metricDef = catalog.metric(metricId);
+        if (metricDef?.source.kind === 'quota') {
+          if (
+            snapshot.quotas.length === 0 &&
+            snapshot.valueMetrics.length === 0 &&
+            snapshot.statusMetrics.length === 0
+          ) {
+            return false;
+          }
+          return !snapshotQuotaIds.has(metricDef.source.sourceId);
+        }
+        if (metricDef?.source.kind === 'quotaOrValue') {
+          return (
+            !snapshotQuotaIds.has(metricDef.source.sourceId) &&
+            !snapshotValueIds.has(metricDef.source.sourceId)
+          );
+        }
+        if (metricDef?.source.kind === 'value') {
+          return !snapshotValueIds.has(metricDef.source.sourceId);
+        }
+        if (metricDef?.source.kind === 'status') {
+          return !snapshotStatusIds.has(metricDef.source.sourceId);
+        }
+        return false;
+      };
       const dynamicQuotas = definition?.dynamicQuotas
         ? snapshot.quotas.filter((quota) => !staticQuotaIds.has(quota.id))
         : [];
       return {
         provider,
+        selectedAccountId,
+        capsules,
+        familyRefreshing,
         state,
         snapshot,
         alwaysMetrics: provider.metrics.filter(
-          (metric) => metric.enabled && metric.section === 'alwaysVisible',
+          (metric) =>
+            metric.enabled && metric.section === 'alwaysVisible' && !hideAbsentMetric(metric.id),
         ),
         dynamicQuotas,
         demandMetrics: provider.metrics.filter(
-          (metric) => metric.enabled && metric.section === 'onDemand',
+          (metric) =>
+            metric.enabled && metric.section === 'onDemand' && !hideAbsentMetric(metric.id),
         ),
-        links: definition?.links ?? [],
+        links: selectedDefinition?.links ?? [],
       };
     }),
   );
   const providerUsage = $derived(
     enabledProviders
       .filter((provider) => providerSupportsSpend(provider.id))
-      .map((provider) => ({
-        id: provider.id,
-        usage: viewState.providers[provider.id]?.snapshot?.usage ?? emptyUsage,
-      })),
+      .map((provider) => {
+        const familyAccounts = familyAccountLayouts(settings, catalog, provider.id);
+        return {
+          id: provider.id,
+          usage: combineFamilyUsage(familyAccounts, viewState, emptyUsage),
+        };
+      }),
   );
+
+  function refreshFamily(providerId: string) {
+    const accounts = familyAccountLayouts(settings, catalog, providerId);
+    if (accounts.length === 0) {
+      void onRefresh(providerId);
+      return;
+    }
+    for (const acc of accounts) {
+      void onRefresh(acc.id);
+    }
+  }
 
   function updateProvider(next: ProviderLayout, customization = true) {
     const changed = {
@@ -186,15 +272,8 @@
   }
   onDestroy(() => window.clearTimeout(demandMorphTimer));
   function reorderProvider(draggedId: string, targetId: string) {
-    if (draggedId === targetId) return;
-    const enabled = settings.providers.filter((provider) => provider.enabled);
-    const from = enabled.findIndex((provider) => provider.id === draggedId);
-    const to = enabled.findIndex((provider) => provider.id === targetId);
-    if (from < 0 || to < 0) return;
-    const [moved] = enabled.splice(from, 1);
-    enabled.splice(to, 0, moved);
-    const providers = [...enabled, ...settings.providers.filter((provider) => !provider.enabled)];
-    onCustomizationChange({ ...settings, providers });
+    const next = reorderProviderFamilies(settings, catalog, draggedId, targetId);
+    if (next) onCustomizationChange(next);
   }
   function reorderMetric(
     draggedMetricId: string,
@@ -247,7 +326,7 @@
     metrics.splice(insertAt, 0, { ...source, section });
     updateProvider({ ...provider, metrics });
   }
-  function openProviderMenu(event: MouseEvent, providerId: string) {
+  function openProviderMenu(event: MouseEvent, providerId: string, accountId = providerId) {
     event.preventDefault();
     metricMenu = null;
     const focusFirstItem = event.button !== 2;
@@ -255,6 +334,7 @@
     const menuHeight = provider && canRenameProvider(provider.id, renamableProviderIds) ? 204 : 174;
     providerMenu = {
       id: providerId,
+      accountId,
       x: Math.max(6, Math.min(event.clientX, window.innerWidth - 196)),
       y: Math.max(6, Math.min(event.clientY, window.innerHeight - menuHeight)),
     };
@@ -317,8 +397,7 @@
     metricMenu = null;
   }
   function hideProvider(providerId: string) {
-    const provider = settings.providers.find((item) => item.id === providerId);
-    if (provider) updateProvider({ ...provider, enabled: false });
+    onCustomizationChange(withFamilyEnabled(settings, providerFamily(providerId), false));
     providerMenu = null;
   }
   function dismissDetection() {
@@ -342,6 +421,11 @@
   onclick={() => {
     providerMenu = null;
     metricMenu = null;
+  }}
+  onvisibilitychange={() => {
+    if (document.hidden) {
+      manualAccountIds = {};
+    }
   }}
 />
 
@@ -381,8 +465,14 @@
         </small>
       {/if}
       {#if updateError}{@const localizedUpdateError = translateUpdateFailure(updateError)}
-        <div class="update-error" role="alert">
-          <strong>{localizedUpdateError.message}</strong><small>{localizedUpdateError.action}</small
+        <div class="ui-callout ui-callout--error update-error" role="alert">
+          <span class="ui-callout__icon" aria-hidden="true"
+            ><Icon name="alert-circle" size={14} strokeWidth={2} /></span
+          >
+          <span class="ui-callout__body"
+            ><strong>{localizedUpdateError.message}</strong><small
+              >{localizedUpdateError.action}</small
+            ></span
           >
         </div>{/if}
     </div>
@@ -444,7 +534,8 @@
   />
 {/if}
 
-{#each dashboardProviders as { provider, state, snapshot, alwaysMetrics, dynamicQuotas, demandMetrics, links } (provider.id)}
+{#each dashboardProviders as { provider, selectedAccountId, capsules, familyRefreshing, state, snapshot, alwaysMetrics, dynamicQuotas, demandMetrics, links } (provider.id)}
+  {@const expandable = demandMetrics.length > 0 || links.length > 0}
   <div
     class="provider-reorder-shell"
     class:provider-reorder-shell--content-morph={demandMorphing}
@@ -468,13 +559,25 @@
         onStart: onReorderStart,
         onEnd: onReorderEnd,
       }}
-      oncontextmenu={(event) => openProviderMenu(event, provider.id)}
+      oncontextmenu={(event) => openProviderMenu(event, provider.id, selectedAccountId)}
     >
+      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
       <header
         class="provider-header"
+        class:provider-header--expandable={expandable}
         data-reorder-handle
         role="group"
         aria-label={t('dashboard.dragToReorder', { name: providerDisplayName(provider.id) })}
+        onclick={(event) => {
+          if (!expandable) return;
+          if (
+            event.target instanceof Element &&
+            event.target.closest('.drag-grip, .provider-warning, button')
+          ) {
+            return;
+          }
+          toggleDemandMetrics(provider);
+        }}
       >
         <span
           class="drag-grip"
@@ -484,8 +587,10 @@
           tabindex="0"
           aria-label={t('dashboard.moveItem', { name: providerDisplayName(provider.id) })}
           aria-describedby="reorder-instructions"
-          aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"><Icon name="grip-dots" size={13} /></span
+          aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+          onclick={(event) => event.stopPropagation()}><Icon name="grip-dots" size={13} /></span
         >
+        <span class="provider-mark"><ProviderIcon providerId={provider.id} size={15} /></span>
         <h1>{providerDisplayName(provider.id)}</h1>
         {#if snapshot.plan}<span class="plan">{snapshot.plan}</span>{/if}
         {#if state?.snapshot && state.stale}<span
@@ -497,17 +602,13 @@
           >{/if}
         <span
           class="provider-status-slot"
-          class:active={Boolean(state?.refreshing || state?.error || snapshot.warnings.length > 0)}
+          class:active={Boolean(
+            familyRefreshing || (!state?.error && snapshot.warnings.length > 0),
+          )}
         >
-          {#if state?.refreshing}
+          {#if familyRefreshing}
             <span class="provider-refreshing" aria-label={t('dashboard.refreshing')}
               ><Icon name="refresh" size={12} strokeWidth={2} /></span
-            >
-          {:else if state?.error}
-            <span
-              class="provider-warning"
-              data-tooltip={translateBackendText(state.error)}
-              aria-hidden="true"><Icon name="warning" size={12} strokeWidth={2} /></span
             >
           {:else if snapshot.warnings.length > 0}
             <span
@@ -521,25 +622,112 @@
             >
           {/if}
         </span>
-        <span class="provider-mark"><ProviderIcon providerId={provider.id} size={17} /></span>
+        {#if expandable}
+          <button
+            class="header-expand-toggle"
+            type="button"
+            aria-expanded={provider.expanded}
+            aria-label={provider.expanded ? t('dashboard.showLess') : t('dashboard.showMore')}
+            onclick={(event) => {
+              event.stopPropagation();
+              toggleDemandMetrics(provider);
+            }}
+          >
+            <Icon
+              name={provider.expanded ? 'chevron-up' : 'chevron-down'}
+              size={12}
+              strokeWidth={2.1}
+            />
+          </button>
+        {/if}
       </header>
       <section
         class="provider-card"
         aria-label={t('dashboard.providerUsageAria', { name: providerDisplayName(provider.id) })}
-        aria-busy={state?.refreshing ? 'true' : undefined}
+        aria-busy={familyRefreshing ? 'true' : undefined}
       >
+        {#if capsules.length > 1}
+          {@const capsuleCols = capsules.length > 3 ? 2 : capsules.length}
+          {@const rawSelectedCapsuleIndex = capsules.findIndex(
+            (capsule) => capsule.id === selectedAccountId,
+          )}
+          {@const selectedCapsuleIndex = rawSelectedCapsuleIndex >= 0 ? rawSelectedCapsuleIndex : 0}
+          {@const selectedCapsuleCol = selectedCapsuleIndex % capsuleCols}
+          {@const selectedCapsuleRow = Math.floor(selectedCapsuleIndex / capsuleCols)}
+          <div class="account-capsules-shell">
+            <div
+              class="account-capsules"
+              class:multi-row={capsules.length > 3}
+              style={`--capsule-cols:${capsuleCols}`}
+              role="tablist"
+              aria-label={t('accounts.switchAccountAria', {
+                provider: providerDisplayName(provider.id),
+              })}
+            >
+              <span
+                class="account-capsules__selection"
+                style={`transform: translate3d(calc(${selectedCapsuleCol} * (100% + 3px)), calc(${selectedCapsuleRow} * (100% + 3px)), 0)`}
+                aria-hidden="true"
+              ></span>
+              {#each capsules as capsule (capsule.id)}
+                <button
+                  type="button"
+                  role="tab"
+                  class="account-capsule"
+                  class:selected={capsule.id === selectedAccountId}
+                  class:exhausted={capsule.remainingPercent !== null &&
+                    capsule.remainingPercent <= 0}
+                  class:low={capsule.remainingPercent !== null &&
+                    capsule.remainingPercent > 0 &&
+                    capsule.remainingPercent <= 15}
+                  aria-selected={capsule.id === selectedAccountId}
+                  onclick={() => {
+                    manualAccountIds = { ...manualAccountIds, [provider.id]: capsule.id };
+                  }}
+                  oncontextmenu={(event) => {
+                    if (!onRenameAccount) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    onRenameAccount(capsule.id);
+                  }}
+                >
+                  <span class="account-capsule__label">{capsule.label}</span>
+                  <span class="account-capsule__meta">
+                    {#if capsule.remainingPercent !== null}
+                      <span class="account-capsule__pct">{capsule.remainingPercent}%</span>
+                    {:else if capsule.hasError}
+                      <span class="account-capsule__pct warn" aria-hidden="true"
+                        ><Icon name="alert-circle" size={12} strokeWidth={2.2} /></span
+                      >
+                    {/if}
+                    <span
+                      class="account-capsule__dot-slot"
+                      title={capsule.activeAccount ? t('accounts.activeBadge') : undefined}
+                    >
+                      {#if capsule.activeAccount}
+                        <i class="account-capsule__dot"></i>
+                      {/if}
+                    </span>
+                  </span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
         {#each snapshot.notices as notice (notice.id)}
           <ProviderNoticeRow {notice} />
         {/each}
         {#if state?.error}
-          <div class="provider-error-row">
-            <span class="provider-error-row__icon" aria-hidden="true"
-              ><Icon name="warning" size={12} strokeWidth={2} /></span
+          <div class="ui-callout ui-callout--error provider-error-row">
+            <span class="ui-callout__icon" aria-hidden="true"
+              ><Icon name="alert-circle" size={14} strokeWidth={2} /></span
             >
-            <span class="provider-error-row__message" role="alert"
-              >{translateBackendText(state.error)}</span
+            <span class="ui-callout__body"
+              ><strong class="provider-error-row__message" role="alert"
+                >{translateBackendText(state.error)}</strong
+              ></span
             >
-            <span class="provider-error-row__actions">
+            <span class="ui-callout__actions">
               {#if catalog.supportsApiKeyConfiguration(provider.id) && (state.errorKind === 'authentication' || state.errorKind === 'permission' || state.errorKind === 'credentialStorage')}
                 <button
                   type="button"
@@ -556,7 +744,7 @@
                   ? t('dashboard.retryingProvider', { name: providerDisplayName(provider.id) })
                   : t('dashboard.retryProvider', { name: providerDisplayName(provider.id) })}
                 aria-disabled={state.refreshing}
-                onclick={(event) => void retryProvider(event, provider.id, state.refreshing)}
+                onclick={(event) => void retryProvider(event, selectedAccountId, state.refreshing)}
                 >{state.refreshing ? t('common.retrying') : t('common.retry')}</button
               >
             </span>
@@ -626,22 +814,14 @@
               })}
           />
         {/each}
-        {#if demandMetrics.length > 0 || links.length > 0}
-          <button
-            class="demand-divider"
+        {#if expandable}
+          <div
+            class="demand-section-anchor"
+            class:demand-section-anchor--expanded={provider.expanded}
             data-reorder-group={`dashboard-metrics:${provider.id}`}
             data-reorder-id="section:onDemand"
-            type="button"
-            aria-expanded={provider.expanded}
-            aria-label={provider.expanded ? t('dashboard.showLess') : t('dashboard.showMore')}
-            onclick={() => toggleDemandMetrics(provider)}
-          >
-            <Icon
-              name={provider.expanded ? 'chevron-up' : 'chevron-down'}
-              size={10}
-              strokeWidth={2.2}
-            />
-          </button>
+            aria-hidden="true"
+          ></div>
           {#if provider.expanded}
             <div class="demand-metrics" transition:slide={springMotion(reducedMotion)}>
               {#each demandMetrics as metric (metric.id)}
@@ -691,7 +871,7 @@
               {#if links.length > 0}
                 <ProviderLinks
                   {links}
-                  onOpen={(linkIndex) => onOpenProviderLink(provider.id, linkIndex)}
+                  onOpen={(linkIndex) => onOpenProviderLink(selectedAccountId, linkIndex)}
                 />
               {/if}
             </div>
@@ -722,7 +902,7 @@
         })}</button
       >
       <hr />
-      <button type="button" role="menuitem" onclick={() => onRefresh(menuProvider.id)}
+      <button type="button" role="menuitem" onclick={() => refreshFamily(menuProvider.id)}
         ><Icon name="refresh" size={15} />{t('dashboard.refreshProvider', {
           name: providerDisplayName(menuProvider.id),
         })}</button
@@ -736,7 +916,10 @@
         ><Icon name="sliders" size={15} />{t('common.customizeEllipsis')}</button
       >
       <hr />
-      <button type="button" role="menuitem" onclick={() => onShare(menuProvider.id)}
+      <button
+        type="button"
+        role="menuitem"
+        onclick={() => onShare(menuProvider.id, providerMenu?.accountId)}
         ><Icon name="share" size={15} />{t('app.shareScreenshot')}</button
       >
     </div>
@@ -779,7 +962,7 @@
         >
       {/if}
       <hr />
-      <button type="button" role="menuitem" onclick={() => onRefresh(metricProvider.id)}
+      <button type="button" role="menuitem" onclick={() => refreshFamily(metricProvider.id)}
         ><Icon name="refresh" size={15} />{t('dashboard.refreshProvider', {
           name: providerDisplayName(metricProvider.id),
         })}</button
@@ -814,6 +997,171 @@
       align-items: center;
       gap: 7px;
       padding: 0 4px 4px 2px;
+    }
+
+    .account-capsules-shell {
+      padding: 4px 9px 4px;
+    }
+
+    .account-capsules-shell + .metric-context-target .metric {
+      padding-top: 6px;
+    }
+
+    :root[data-density='compact'] .account-capsules-shell {
+      padding: 2px 8px 2px;
+    }
+
+    :root[data-density='compact'] .account-capsules-shell + .metric-context-target .metric {
+      padding-top: 4px;
+    }
+
+    .account-capsules {
+      position: relative;
+      display: grid;
+      grid-template-columns: repeat(var(--capsule-cols, 2), minmax(0, 1fr));
+      gap: 3px;
+      padding: 3px;
+      border-radius: 999px;
+      background: var(--meter-track);
+    }
+
+    .account-capsules.multi-row {
+      border-radius: 10px;
+    }
+
+    .account-capsules__selection {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: calc((100% - 6px - (var(--capsule-cols, 2) - 1) * 3px) / var(--capsule-cols, 2));
+      height: 24px;
+      border-radius: 999px;
+      background: var(--tray);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+      pointer-events: none;
+      transition: transform var(--motion-spring);
+    }
+
+    :root[data-density='compact'] .account-capsules__selection {
+      height: 21px;
+    }
+
+    .account-capsules.multi-row .account-capsules__selection {
+      border-radius: 7px;
+    }
+
+    .account-capsule {
+      position: relative;
+      z-index: 1;
+      display: flex;
+      width: 100%;
+      min-width: 0;
+      height: 24px;
+      min-height: 24px;
+      box-sizing: border-box;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin: 0;
+      padding: 0 9px;
+      border: 0;
+      border-radius: 999px;
+      color: var(--secondary);
+      background: transparent;
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      line-height: 16px;
+      cursor: pointer;
+      transition: color var(--motion-switch);
+    }
+
+    :root[data-density='compact'] .account-capsule {
+      height: 21px;
+      min-height: 21px;
+      padding: 0 8px;
+    }
+
+    .account-capsules.multi-row .account-capsule {
+      border-radius: 7px;
+    }
+
+    .account-capsule:hover:not(.selected) {
+      color: var(--text);
+    }
+
+    .account-capsule.selected {
+      color: var(--text);
+      background: transparent;
+      box-shadow: none;
+      font-weight: 600;
+    }
+
+    .account-capsule:focus-visible {
+      outline: 2px solid color-mix(in srgb, var(--meter-fill) 72%, transparent);
+      outline-offset: 1px;
+    }
+
+    .account-capsule__label {
+      display: block;
+      min-width: 0;
+      flex: 1 1 auto;
+      overflow: hidden;
+      font-size: 11px;
+      line-height: 16px;
+      text-align: left;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .account-capsule__meta {
+      display: inline-flex;
+      flex: 0 0 auto;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .account-capsule__pct {
+      display: block;
+      color: var(--secondary);
+      font-size: 11px;
+      line-height: 16px;
+      font-variant-numeric: tabular-nums;
+      transition: color var(--motion-switch);
+    }
+
+    .account-capsule__dot-slot {
+      display: grid;
+      width: 6px;
+      height: 6px;
+      flex: 0 0 6px;
+      place-items: center;
+    }
+
+    .account-capsule__dot {
+      display: block;
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--meter-fill);
+    }
+
+    .account-capsule.selected .account-capsule__pct {
+      color: var(--text);
+    }
+
+    .account-capsule.low .account-capsule__pct {
+      color: var(--warning);
+    }
+
+    .account-capsule.exhausted .account-capsule__pct,
+    .account-capsule__pct.warn {
+      color: var(--error);
+    }
+
+    .account-capsule__pct.warn {
+      display: inline-flex;
+      align-items: center;
     }
 
     .provider-header h1 {
@@ -908,58 +1256,56 @@
     }
 
     .provider-error-row {
+      margin: 4px 9px;
+    }
+
+    :root[data-density='compact'] .provider-error-row {
+      margin: 3px 8px;
+    }
+
+    .demand-section-anchor {
+      height: 0;
+      margin: 0;
+    }
+
+    .demand-section-anchor--expanded {
+      height: 1px;
+      margin: 4px 9px;
+      background: var(--separator);
+    }
+
+    :root[data-density='compact'] .demand-section-anchor--expanded {
+      margin: 3px 8px;
+    }
+
+    .header-expand-toggle {
       display: grid;
-      grid-template-columns: 14px minmax(0, 1fr) auto;
-      align-items: center;
-      gap: 7px;
-      padding: 7px 0;
-      border-bottom: 1px solid var(--separator);
-      color: var(--text);
-      font-size: 10px;
-      line-height: 1.3;
-    }
-
-    .provider-error-row__icon {
-      display: grid;
-      color: var(--warning);
-      place-items: center;
-    }
-
-    .provider-error-row__message {
-      min-width: 0;
-      overflow-wrap: anywhere;
-    }
-
-    .provider-error-row__actions {
-      display: flex;
-      gap: 4px;
-    }
-
-    .provider-error-row button {
-      padding: 3px 6px;
-      border: 1px solid var(--separator);
-      border-radius: 5px;
-      color: var(--text);
+      width: 24px;
+      height: 18px;
+      flex: 0 0 24px;
+      margin: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 6px;
+      color: var(--secondary);
       background: transparent;
-      font: inherit;
-      font-weight: 600;
       cursor: pointer;
+      place-items: center;
+      transition:
+        background-color 120ms ease,
+        color 120ms ease;
     }
 
-    .provider-error-row button:hover {
+    .provider-header--expandable:hover .header-expand-toggle,
+    .header-expand-toggle:hover,
+    .header-expand-toggle:focus-visible {
+      color: var(--text);
       background: var(--button-hover);
     }
 
-    .demand-divider {
-      display: grid;
-      width: 100%;
-      min-height: 24px;
-      padding: 5px 14px;
-      border: 0;
-      color: var(--secondary);
-      background: none;
-      cursor: pointer;
-      place-items: center;
+    .header-expand-toggle:focus-visible {
+      outline: 2px solid color-mix(in srgb, var(--meter-fill) 65%, transparent);
+      outline-offset: 1px;
     }
 
     .demand-metrics {
@@ -1012,11 +1358,11 @@
       gap: 2px;
     }
 
-    .hint-card strong {
+    .hint-card > div > strong {
       font-size: 12px;
     }
 
-    .hint-card span {
+    .hint-card > div > span {
       color: var(--secondary);
       font-size: 10px;
       line-height: 13px;
@@ -1106,22 +1452,7 @@
     }
 
     .update-error {
-      gap: 1px;
-      margin-top: 4px;
-      padding: 6px 7px;
-      border-radius: 7px;
-      color: var(--error);
-      background: var(--error-bg);
-    }
-
-    .update-error strong {
-      font-size: 10px;
-    }
-
-    .update-error small {
-      color: var(--error);
-      font-size: 9px;
-      line-height: 12px;
+      margin-top: 5px;
     }
 
     .update-progress {
@@ -1205,20 +1536,26 @@
       font-size: 12px;
     }
 
-    .warning {
-      margin: 9px 2px 0;
-    }
-
     .provider-header {
-      min-height: 24px;
-      gap: 6px;
+      min-height: 22px;
+      gap: 5.5px;
       margin-bottom: 4px;
-      padding: 0 4px 2px 2px;
+      padding: 0 2px;
       cursor: grab;
     }
 
-    .provider-header:active {
+    .provider-header--expandable {
+      border-radius: 7px;
+      cursor: pointer;
+    }
+
+    .provider-header:active,
+    .drag-grip:active {
       cursor: grabbing;
+    }
+
+    .drag-grip {
+      cursor: grab;
     }
 
     .provider-header h1 {
@@ -1238,8 +1575,10 @@
     }
 
     .provider-mark {
-      width: 16px;
-      height: 16px;
+      width: 15px;
+      height: 15px;
+      flex: 0 0 15px;
+      margin-left: 0;
       color: var(--text);
     }
 
@@ -1248,7 +1587,8 @@
       grid-template-columns: repeat(2, 1.75px);
       grid-template-rows: repeat(3, 1.75px);
       gap: 2px;
-      opacity: 1;
+      margin-right: 1px;
+      opacity: 0.75;
     }
 
     .drag-grip i {
@@ -1257,9 +1597,13 @@
     }
 
     .provider-card {
-      padding: 5px 8px;
+      padding: 6px 5px;
       border: 0;
       border-radius: 12px;
+    }
+
+    :root[data-density='compact'] .provider-card {
+      padding: 4px 4px;
     }
 
     .detection-card {
@@ -1291,10 +1635,10 @@
     .metric-reorder-handle {
       position: absolute;
       top: 50%;
-      left: -7px;
+      left: -5px;
       z-index: 2;
       display: grid;
-      width: 18px;
+      width: 16px;
       height: 24px;
       padding: 0;
       border: 0;

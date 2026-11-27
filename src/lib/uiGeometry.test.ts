@@ -40,10 +40,11 @@ describe('popover geometry contract', () => {
       /html,\s*body,\s*#app,\s*\.popover\s*{[^}]*width: 100%;[^}]*min-width: 0;[^}]*max-width: var\(--panel-width, 320px\);/s,
     );
     expect(css).not.toMatch(/\.popover\s*{[^}]*\n\s*width: 320px;/s);
+    expect(css).not.toMatch(/max-width:\s*320px\s*;/);
   });
 
   it('keeps regular-density spacing and chrome dimensions', () => {
-    expect(css).toMatch(/\.content\s*{[^}]*padding: 14px 14px 12px;/s);
+    expect(css).toMatch(/\.content\s*{[^}]*padding: 8px 14px 12px;/s);
     expect(css).toMatch(/\.content\s*{[^}]*overflow-y: auto;[^}]*scrollbar-width: none;/s);
     expect(css).toMatch(/\.content::-webkit-scrollbar\s*{[^}]*width: 0;[^}]*height: 0;/s);
     expect(css).toMatch(/\.provider-card\s*{[^}]*border-radius: 12px;/s);
@@ -55,10 +56,47 @@ describe('popover geometry contract', () => {
       /\.total-card__info::after,[\s\S]*right: auto;[\s\S]*left: 0;[\s\S]*transform-origin: top left;/,
     );
     expect(css).toContain('max-width: min(190px, calc(100vw - 24px))');
-    expect(css).toMatch(/\.metric\s*{[^}]*padding: 10px 14px;/s);
+    expect(css).toMatch(/\.metric\s*{[^}]*padding: 7px 9px;/s);
     expect(css).toMatch(/\.meter\s*{[^}]*height: 5px;/s);
     expect(css).toMatch(/\.app-top-bar\s*{[^}]*min-height: 44px;/s);
-    expect(css).toMatch(/\.footer\s*{[^}]*min-height: 52px;/s);
+    expect(css).toMatch(/\.footer\s*{[^}]*min-height: 48px;/s);
+    expect(css).toMatch(/\.header-expand-toggle\s*{[^}]*width: 24px;[^}]*height: 18px;/s);
+  });
+
+  it('uses spring sliding indicator on account capsules and suppresses dark chrome smudge in light mode', () => {
+    expect(css).toMatch(
+      /\.account-capsules__selection\s*{[^}]*transition:\s*transform var\(--motion-spring\);/s,
+    );
+    expect(css).toMatch(
+      /\.footer\s*{[^}]*background:\s*var\(--tray\);[^}]*box-shadow:\s*var\(--chrome-edge-shadow-bottom\);/s,
+    );
+    expect(tokensCss).toMatch(
+      /:root\[data-theme='light'\]\s*{[^}]*--chrome-edge-shadow-top:\s*none;[^}]*--chrome-edge-shadow-bottom:\s*none;/s,
+    );
+    expect(componentCss).toMatch(
+      /\.metric__heading\s*{[^}]*min-height:\s*18px;[^}]*align-items:\s*center;/s,
+    );
+    expect(css).toMatch(/\.metric__heading \.pace-warning\s*{[^}]*line-height:\s*16px;/s);
+  });
+
+  it('defines unified 3-level semantic alert tokens and callout/inline-alert containers', () => {
+    expect(tokensCss).toContain('--info:');
+    expect(tokensCss).toContain('--info-bg:');
+    expect(tokensCss).toContain('--info-border:');
+    expect(tokensCss).toContain('--warning-border:');
+    expect(tokensCss).toContain('--error-border:');
+    expect(componentCss).toMatch(
+      /\.ui-callout--info\s*{[^}]*border-color:\s*var\(--info-border\);/s,
+    );
+    expect(componentCss).toMatch(
+      /\.ui-callout--warning\s*{[^}]*border-color:\s*var\(--warning-border\);/s,
+    );
+    expect(componentCss).toMatch(
+      /\.ui-callout--error\s*{[^}]*border-color:\s*var\(--error-border\);/s,
+    );
+    expect(componentCss).toMatch(
+      /\.ui-inline-alert--error\s*{[^}]*border-color:\s*var\(--error-border\);/s,
+    );
   });
 
   it('shows the provider focus ring only when keyboard focus should be visible', () => {
@@ -85,8 +123,11 @@ describe('popover geometry contract', () => {
   });
 
   it('keeps compact rows aligned and compact controls genuinely dense', () => {
-    expect(css).toMatch(/:root\[data-density='compact'\] \.usage-row\s*{[^}]*padding: 3px 14px;/s);
-    expect(css).toMatch(/:root\[data-density='compact'\] \.trend-row\s*{[^}]*padding: 6px 14px;/s);
+    expect(css).toMatch(/:root\[data-density='compact'\] \.usage-row\s*{[^}]*padding: 3px 8px;/s);
+    expect(css).toMatch(/:root\[data-density='compact'\] \.trend-row\s*{[^}]*padding: 5px 8px;/s);
+    expect(css).toMatch(
+      /:root\[data-density='compact'\] \.total-spend-section \+ \.provider-reorder-shell\s*{[^}]*margin-top: 8px;[^}]*margin-bottom: 0;/s,
+    );
     expect(css).toMatch(
       /:root\[data-density='compact'\] \.select-menu__trigger\s*{[^}]*min-height: 26px;/s,
     );
@@ -94,7 +135,7 @@ describe('popover geometry contract', () => {
       /:root\[data-density='compact'\] \.screen-cross-link\s*{[^}]*min-height: 42px;/s,
     );
     expect(css).toMatch(
-      /:root\[data-density='compact'\] \.spend-ring\s*{[^}]*width: 88px;[^}]*height: 88px;/s,
+      /:root\[data-density='compact'\] \.spend-ring\s*{[^}]*width: 82px;[^}]*height: 82px;/s,
     );
   });
 

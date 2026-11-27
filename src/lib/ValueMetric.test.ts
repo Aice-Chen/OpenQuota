@@ -10,14 +10,14 @@ describe('ValueMetric', () => {
     mocks.invoke.mockReset();
   });
   afterEach(cleanup);
-  it('renders combined credit values with an exact tooltip for large balances', () => {
+  it('renders single-line credits inline with USD equivalent in tooltip', () => {
     render(ValueMetric, {
       label: 'Extra Usage',
       metric: {
         id: 'credits',
         label: 'Extra Usage',
         values: [
-          { number: 1200, kind: 'dollars', estimated: false },
+          { number: 1200, kind: 'dollars', estimated: true },
           { number: 30000, kind: 'count', label: 'credits', estimated: false },
         ],
         expiriesAt: [],
@@ -27,22 +27,40 @@ describe('ValueMetric', () => {
       timeFormat: 'twentyFourHour',
     });
 
-    expect(screen.getByText('$1.2K · 30K credits')).toHaveAttribute(
+    expect(screen.getByText('30K credits')).toHaveAttribute(
       'data-tooltip',
-      '$1,200.00 · 30,000 credits',
+      '30,000 credits · ~$1,200.00',
     );
   });
 
-  it('marks only value rows that contain an estimated value', () => {
-    render(ValueMetric, {
+  it('renders Claude capped monthly extra usage as single-line $used / $limit and marks standalone estimated values', () => {
+    const { rerender } = render(ValueMetric, {
       label: 'Extra Usage',
       metric: {
-        id: 'credits',
+        id: 'extra',
         label: 'Extra Usage',
         values: [
-          { number: 4, kind: 'dollars', estimated: true },
-          { number: 100, kind: 'count', label: 'credits', estimated: false },
+          { number: 12.5, kind: 'dollars', label: 'used', estimated: false },
+          { number: 50, kind: 'dollars', label: 'limit', estimated: false },
         ],
+        expiriesAt: [],
+      },
+      now: Date.parse('2026-02-20T16:00:00Z'),
+      resetDisplay: 'countdown',
+      timeFormat: 'twentyFourHour',
+    });
+
+    expect(screen.getByText('$12.50 / $50')).toHaveAttribute(
+      'data-tooltip',
+      'Spent $12.50 · $37.50 remaining of $50.00 monthly cap',
+    );
+
+    rerender({
+      label: 'Balance',
+      metric: {
+        id: 'balance',
+        label: 'Balance',
+        values: [{ number: 4, kind: 'dollars', estimated: true }],
         expiriesAt: [],
       },
       now: Date.parse('2026-02-20T16:00:00Z'),

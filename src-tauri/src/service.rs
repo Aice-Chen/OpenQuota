@@ -136,8 +136,12 @@ impl ProviderService {
             .read()
             .map(|value| value.clone())
             .unwrap_or_default();
-        for state in providers.values_mut() {
+        for (id, state) in providers.iter_mut() {
             update_staleness_from_snapshot_age(state);
+            if let Some(runtime) = self.registry.runtime(id) {
+                state.account_label = runtime.account_label();
+                state.active_account = runtime.is_active_account();
+            }
         }
         let last_full_refresh_at = self
             .last_full_refresh_at

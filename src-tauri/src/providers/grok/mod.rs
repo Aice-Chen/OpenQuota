@@ -40,7 +40,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         metrics: vec![
             MetricDefinition::quota(
                 "grok.weekly",
-                "Weekly",
+                "Grok · Week",
                 "weekly",
                 false,
                 true,

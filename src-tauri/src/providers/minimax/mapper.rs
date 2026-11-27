@@ -48,11 +48,53 @@ pub fn map_usage(body: &Value) -> Result<MiniMaxMappedUsage, MiniMaxError> {
         .find(|model| model.get("model_name").and_then(Value::as_str) == Some("general"))
         .ok_or(MiniMaxError::InvalidResponse)?;
 
-    let weekly = quota_from_model(general, Window::Weekly)?;
-    let session = quota_from_model(general, Window::Interval)?;
+    let weekly = quota_from_model(general, "weekly", "MiniMax · Week", Window::Weekly)?;
+    let session = quota_from_model(general, "session", "MiniMax · 5h", Window::Interval)?;
+    let mut quotas: Vec<QuotaWindow> = [session, weekly].into_iter().flatten().collect();
+    for model in models {
+        let Some(name) = model
+            .get("model_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != "general")
+        else {
+            continue;
+        };
+        let slug: String = name
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() {
+                    ch.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_owned();
+        if slug.is_empty() {
+            continue;
+        }
+        if let Ok(Some(q)) = quota_from_model(
+            model,
+            &format!("dyn:{slug}"),
+            &format!("{name} · 5h"),
+            Window::Interval,
+        ) {
+            quotas.push(q);
+        }
+        if let Ok(Some(q)) = quota_from_model(
+            model,
+            &format!("dyn:{slug}:weekly"),
+            &format!("{name} · Week"),
+            Window::Weekly,
+        ) {
+            quotas.push(q);
+        }
+    }
     Ok(MiniMaxMappedUsage {
         plan: Some("Token Plan".into()),
-        quotas: [session, weekly].into_iter().flatten().collect(),
+        quotas,
     })
 }
 
@@ -62,15 +104,18 @@ enum Window {
     Interval,
 }
 
-fn quota_from_model(model: &Value, window: Window) -> Result<Option<QuotaWindow>, MiniMaxError> {
-    let (remaining_key, status_key, end_key, start_key, id, label, default_period) = match window {
+fn quota_from_model(
+    model: &Value,
+    id: &str,
+    label: &str,
+    window: Window,
+) -> Result<Option<QuotaWindow>, MiniMaxError> {
+    let (remaining_key, status_key, end_key, start_key, default_period) = match window {
         Window::Weekly => (
             "current_weekly_remaining_percent",
             "current_weekly_status",
             "weekly_end_time",
             "weekly_start_time",
-            "weekly",
-            "Weekly",
             WEEKLY_PERIOD_SECONDS,
         ),
         Window::Interval => (
@@ -78,8 +123,6 @@ fn quota_from_model(model: &Value, window: Window) -> Result<Option<QuotaWindow>
             "current_interval_status",
             "end_time",
             "start_time",
-            "session",
-            "Session",
             DEFAULT_INTERVAL_PERIOD_SECONDS,
         ),
     };
@@ -280,7 +323,7 @@ mod tests {
             .iter()
             .find(|quota| quota.id == "weekly")
             .unwrap();
-        assert_eq!(weekly.label, "Weekly (Unlimited)");
+        assert_eq!(weekly.label, "MiniMax · Week (Unlimited)");
     }
 
     #[test]

@@ -6,6 +6,13 @@
   import { t } from './i18n.svelte';
   import ProviderIcon from './ProviderIcon.svelte';
   import { reorderFlip } from './motion';
+  import {
+    familyAccountLayouts,
+    familyPrimaryProviders,
+    providerFamily,
+    reorderProviderFamilies,
+    withFamilyEnabled,
+  } from './multiAccount';
   import { pointerReorder } from './pointerReorder';
 
   interface Props {
@@ -29,30 +36,19 @@
     reducedMotion,
   }: Props = $props();
   const providerDisplayName = (id: string) => catalog.displayName(id, settings.providerNames);
-  function updateProvider(provider: ProviderLayout) {
-    onChange({
-      ...settings,
-      providers: settings.providers.map((item) => (item.id === provider.id ? provider : item)),
-    });
+  function toggleProvider(provider: ProviderLayout, enabled: boolean) {
+    onChange(withFamilyEnabled(settings, providerFamily(provider.id), enabled));
   }
   function reorder(draggedId: string, targetId: string) {
-    if (draggedId === targetId) return;
-    const enabled = settings.providers.filter((provider) => provider.enabled);
-    const from = enabled.findIndex((provider) => provider.id === draggedId);
-    const to = enabled.findIndex((provider) => provider.id === targetId);
-    if (from < 0 || to < 0) return;
-    const [provider] = enabled.splice(from, 1);
-    enabled.splice(to, 0, provider);
-    onChange({
-      ...settings,
-      providers: [...enabled, ...settings.providers.filter((provider) => !provider.enabled)],
-    });
+    const next = reorderProviderFamilies(settings, catalog, draggedId, targetId);
+    if (next) onChange(next);
   }
 </script>
 
 <section class="screen customize-screen" aria-label={t('common.customize')}>
   <div class="customize-list" role="list">
-    {#each settings.providers.filter( (provider) => catalog.provider(provider.id) ) as provider (provider.id)}
+    {#each familyPrimaryProviders(settings, catalog, false) as provider (provider.id)}
+      {@const accountCount = familyAccountLayouts(settings, catalog, provider.id).length}
       <div
         role="listitem"
         class:inactive={!provider.enabled}
@@ -86,7 +82,12 @@
         <button class="provider-list-main" type="button" onclick={() => onOpen(provider.id)}
           ><ProviderIcon providerId={provider.id} /><span
             ><b>{providerDisplayName(provider.id)}</b><small
-              >{t('customize.metricsCount', { count: provider.metrics.length })}</small
+              >{accountCount > 1
+                ? t('customize.accountsAndMetricsCount', {
+                    accounts: accountCount,
+                    count: provider.metrics.length,
+                  })
+                : t('customize.metricsCount', { count: provider.metrics.length })}</small
             ></span
           ></button
         >
@@ -95,8 +96,7 @@
             aria-label={t('customize.enableProvider', { id: provider.id })}
             type="checkbox"
             checked={provider.enabled}
-            onchange={(event) =>
-              updateProvider({ ...provider, enabled: event.currentTarget.checked })}
+            onchange={(event) => toggleProvider(provider, event.currentTarget.checked)}
           /><span></span></label
         >
         <button
@@ -125,10 +125,10 @@
   :global {
     .provider-list-row {
       display: flex;
-      min-height: 52px;
+      min-height: 42px;
       align-items: center;
-      gap: 5px;
-      padding: 5px 7px;
+      gap: 10px;
+      padding: 9px 12px;
       border-top: 1px solid var(--separator);
     }
 
@@ -173,22 +173,6 @@
       flex-direction: column;
     }
 
-    .provider-list-main b {
-      font-size: 13px;
-    }
-
-    .provider-list-main small {
-      color: var(--secondary);
-      font-size: 9px;
-    }
-
-    .provider-list-row {
-      min-height: 42px;
-      gap: 10px;
-      padding: 9px 12px;
-      border-top-color: var(--separator);
-    }
-
     .provider-list-row > .provider-icon {
       color: var(--text);
     }
@@ -199,6 +183,7 @@
     }
 
     .provider-list-main small {
+      color: var(--secondary);
       font-size: 11px;
     }
 

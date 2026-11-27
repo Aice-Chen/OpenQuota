@@ -35,7 +35,7 @@ pub(crate) fn definition() -> ProviderDefinition {
         display_name: "Copilot".into(),
         short_name: "Co".into(),
         fallback_enabled: false,
-        dynamic_quotas: false,
+        dynamic_quotas: true,
         local_usage_source_note: None,
         links: vec![
             ProviderLink::new("Status", "https://www.githubstatus.com/"),
