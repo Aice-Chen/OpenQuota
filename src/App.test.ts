@@ -1685,13 +1685,30 @@ describe('OpenQuota dashboard', () => {
       await waitFor(() => expect(heightMode).toHaveTextContent('Manual'));
 
       await fireEvent.click(screen.getByLabelText('Back'));
+      const restoreAutoButton = await screen.findByRole('button', {
+        name: 'Restore automatic height',
+      });
+      expect(restoreAutoButton).toHaveAttribute('data-tooltip', 'Restore automatic height');
+      await fireEvent.click(restoreAutoButton);
+      await waitFor(() =>
+        expect(
+          mocks.invoke.mock.calls.filter(([command]) => command === 'set_panel_height_automatic'),
+        ).toHaveLength(2),
+      );
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('button', { name: 'Restore automatic height' }),
+        ).not.toBeInTheDocument(),
+      );
+
+      persistedHeightMode = 'manual';
       const grip = screen.getByRole('separator', { name: 'Resize panel height' });
       await fireEvent.pointerDown(grip, { button: 0, detail: 1 });
       await fireEvent.pointerDown(grip, { button: 0, detail: 2 });
       await waitFor(() =>
         expect(
           mocks.invoke.mock.calls.filter(([command]) => command === 'set_panel_height_automatic'),
-        ).toHaveLength(2),
+        ).toHaveLength(3),
       );
     } finally {
       delete (window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;

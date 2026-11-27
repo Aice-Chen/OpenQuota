@@ -36,6 +36,7 @@
   "app.updating": "Updating…",
   "app.returnToTrayPopup": "Unpin from Top",
   "app.keepWindowOpen": "Pin on Top",
+  "app.restoreAutomaticHeight": "Restore automatic height",
   "app.openOptions": "Open options",
   "app.optionsMenu": "Options menu",
   "app.shareScreenshot": "Share Screenshot",

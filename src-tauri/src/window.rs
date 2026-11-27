@@ -49,6 +49,7 @@ pub struct PanelResizeSession {
     generation: Arc<AtomicU64>,
     gesture_origin: Mutex<Option<(bool, u32)>>,
     latest_height: Mutex<Option<u32>>,
+    locked_resize_edge: Mutex<Option<PanelResizeEdge>>,
     pinned_position: Arc<Mutex<Option<(i32, i32)>>>,
     suppress_move_count: AtomicUsize,
     height_sender: Sender<PendingPanelHeight>,
@@ -120,6 +121,7 @@ impl PanelResizeSession {
             generation,
             gesture_origin: Mutex::new(None),
             latest_height: Mutex::new(None),
+            locked_resize_edge: Mutex::new(None),
             pinned_position,
             suppress_move_count: AtomicUsize::new(0),
             height_sender,
@@ -288,6 +290,20 @@ impl PanelResizeSession {
         self.pinned_position.lock().ok().and_then(|pos| *pos)
     }
 
+    pub fn locked_resize_edge(&self) -> Option<PanelResizeEdge> {
+        self.locked_resize_edge.lock().ok().and_then(|edge| *edge)
+    }
+
+    pub fn set_locked_resize_edge(&self, edge: Option<PanelResizeEdge>) {
+        if let Ok(mut current) = self.locked_resize_edge.lock() {
+            *current = edge;
+        }
+    }
+
+    fn is_move_suppressed(&self) -> bool {
+        self.suppress_move_count.load(Ordering::SeqCst) > 0
+    }
+
     fn with_suppressed_move<R>(&self, f: impl FnOnce() -> R) -> R {
         self.suppress_move_count.fetch_add(1, Ordering::SeqCst);
         let result = f();
@@ -295,12 +311,21 @@ impl PanelResizeSession {
         result
     }
 
-    pub fn record_user_move(&self, x: i32, y: i32, notify: Option<Box<dyn FnOnce() + Send>>) {
-        if self.suppress_move_count.load(Ordering::SeqCst) > 0 || x <= -16_000 || y <= -16_000 {
+    pub fn record_user_move(
+        &self,
+        x: i32,
+        y: i32,
+        edge: Option<PanelResizeEdge>,
+        notify: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        if self.is_move_suppressed() || x <= -16_000 || y <= -16_000 {
             return;
         }
         if let Ok(mut pos) = self.pinned_position.lock() {
             *pos = Some((x, y));
+        }
+        if let Some(edge) = edge {
+            self.set_locked_resize_edge(Some(edge));
         }
         let _ = self
             .position_sender
@@ -335,6 +360,7 @@ impl PanelResizeSession {
             .lock()
             .map_err(|_| "OpenQuota panel state is unavailable.".to_owned())?
             .take();
+        self.set_locked_resize_edge(None);
         self.storage
             .clear_pinned_position()
             .map_err(|_| "OpenQuota panel state could not be saved.".to_owned())?;
@@ -506,6 +532,7 @@ fn apply_saved_pinned_position(window: &WebviewWindow, saved: (i32, i32)) {
     with_suppressed_window_move(window, || {
         let _ = window.set_position(PhysicalPosition::new(clamped_x, clamped_y));
     });
+    let _ = refresh_locked_resize_edge(window);
 }
 
 fn position_popup(window: &WebviewWindow) {
@@ -519,6 +546,7 @@ fn position_popup(window: &WebviewWindow) {
                 .move_window_constrained(Position::TrayCenter);
         }
     });
+    let _ = refresh_locked_resize_edge(window);
 }
 
 pub fn show_main_window(window: &WebviewWindow) {
@@ -544,6 +572,8 @@ pub fn show_main_window(window: &WebviewWindow) {
             apply_saved_pinned_position(window, saved);
         } else if !was_visible {
             position_popup(window);
+        } else {
+            ensure_locked_resize_edge(window);
         }
         let _ = restore_manual_panel_height(window);
     } else {
@@ -610,6 +640,8 @@ pub fn apply_window_mode(
                 apply_saved_pinned_position(window, saved);
             } else if !was_visible {
                 position_popup(window);
+            } else {
+                ensure_locked_resize_edge(window);
             }
         } else {
             position_popup(window);
@@ -699,15 +731,16 @@ fn panel_resize_edge_for_context(
     }
 }
 
-fn anchored_vertical_frame(
+fn anchored_vertical_frame_for_edge(
     current: VerticalFrame,
     work_area: VerticalFrame,
     new_height: u32,
+    edge: PanelResizeEdge,
 ) -> VerticalFrame {
     let current_bottom = i64::from(current.top) + i64::from(current.height);
     let work_top = i64::from(work_area.top);
     let work_bottom = work_top + i64::from(work_area.height);
-    let raw_top = match panel_resize_edge_for_frames(current, work_area) {
+    let raw_top = match edge {
         PanelResizeEdge::Top => current_bottom.saturating_sub(i64::from(new_height)),
         PanelResizeEdge::Bottom => i64::from(current.top),
     };
@@ -721,33 +754,86 @@ fn anchored_vertical_frame(
     }
 }
 
-pub fn panel_resize_edge(window: &WebviewWindow) -> Result<PanelResizeEdge, String> {
-    let position = window
-        .outer_position()
-        .map_err(|_| "OpenQuota window position is unavailable.")?;
-    let size = window
-        .outer_size()
-        .map_err(|_| "OpenQuota window size is unavailable.")?;
-    let monitor = window
-        .current_monitor()
-        .map_err(|_| "OpenQuota display is unavailable.")?
-        .ok_or("OpenQuota display is unavailable.")?;
-    let work_area = monitor.work_area();
+#[cfg(test)]
+fn anchored_vertical_frame(
+    current: VerticalFrame,
+    work_area: VerticalFrame,
+    new_height: u32,
+) -> VerticalFrame {
+    anchored_vertical_frame_for_edge(
+        current,
+        work_area,
+        new_height,
+        panel_resize_edge_for_frames(current, work_area),
+    )
+}
+
+fn compute_window_resize_edge(
+    window: &Window,
+    override_top: Option<i32>,
+) -> Option<PanelResizeEdge> {
     let standalone = !window
         .app_handle()
         .state::<DesktopIntegration>()
         .tray_available();
-    Ok(panel_resize_edge_for_context(
+    if standalone {
+        return Some(PanelResizeEdge::Bottom);
+    }
+    let top = match override_top {
+        Some(top) => top,
+        None => window.outer_position().ok()?.y,
+    };
+    let size = window.outer_size().ok()?;
+    let monitor = window.current_monitor().ok()??;
+    let work_area = monitor.work_area();
+    Some(panel_resize_edge_for_context(
         VerticalFrame {
-            top: position.y,
+            top,
             height: size.height,
         },
         VerticalFrame {
             top: work_area.position.y,
             height: work_area.size.height,
         },
-        standalone,
+        false,
     ))
+}
+
+fn refresh_locked_resize_edge(window: &WebviewWindow) -> Option<PanelResizeEdge> {
+    let edge = compute_window_resize_edge(&window.as_ref().window(), None);
+    if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
+        session.set_locked_resize_edge(edge);
+    }
+    edge
+}
+
+fn ensure_locked_resize_edge(window: &WebviewWindow) {
+    let already_locked = window
+        .app_handle()
+        .try_state::<Arc<PanelResizeSession>>()
+        .and_then(|session| session.locked_resize_edge())
+        .is_some();
+    if !already_locked {
+        let _ = refresh_locked_resize_edge(window);
+    }
+}
+
+pub fn panel_resize_edge(window: &WebviewWindow) -> Result<PanelResizeEdge, String> {
+    let standalone = !window
+        .app_handle()
+        .state::<DesktopIntegration>()
+        .tray_available();
+    if standalone {
+        return Ok(PanelResizeEdge::Bottom);
+    }
+    if let Some(edge) = window
+        .app_handle()
+        .try_state::<Arc<PanelResizeSession>>()
+        .and_then(|session| session.locked_resize_edge())
+    {
+        return Ok(edge);
+    }
+    refresh_locked_resize_edge(window).ok_or_else(|| "OpenQuota display is unavailable.".to_owned())
 }
 
 fn panel_maximum_height(window: &WebviewWindow) -> Result<u32, String> {
@@ -778,18 +864,12 @@ fn panel_maximum_height(window: &WebviewWindow) -> Result<u32, String> {
     };
     let current_bottom = i64::from(current.top) + i64::from(current.height);
     let work_bottom = i64::from(work.top) + i64::from(work.height);
-    let integration = window.app_handle().state::<DesktopIntegration>();
-    let standalone = !integration.tray_available();
-    let pinned = integration.is_floating() && integration.tray_available();
-    let room = if pinned {
-        f64::from(work.height.max(1))
-    } else {
-        match panel_resize_edge_for_context(current, work, standalone) {
-            PanelResizeEdge::Top => current_bottom.saturating_sub(i64::from(work.top)),
-            PanelResizeEdge::Bottom => work_bottom.saturating_sub(i64::from(current.top)),
-        }
-        .max(1) as f64
-    };
+    let edge = panel_resize_edge(window)?;
+    let room = match edge {
+        PanelResizeEdge::Top => current_bottom.saturating_sub(i64::from(work.top)),
+        PanelResizeEdge::Bottom => work_bottom.saturating_sub(i64::from(current.top)),
+    }
+    .max(1) as f64;
     let aesthetic_cap = f64::from(work.height) * PANEL_SCREEN_FRACTION;
     let frame_overhead = outer_size.height.saturating_sub(inner_size.height);
     let inner_cap =
@@ -1059,7 +1139,8 @@ fn resize_popup_anchored_with_width(
     let anchored_x = desired_left
         .clamp(work_left, max_left)
         .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-    let anchored = anchored_vertical_frame(
+    let edge = panel_resize_edge(window)?;
+    let anchored = anchored_vertical_frame_for_edge(
         VerticalFrame {
             top: outer_position.y,
             height: outer_size.height,
@@ -1069,6 +1150,7 @@ fn resize_popup_anchored_with_width(
             height: work_area.size.height,
         },
         target_outer_height,
+        edge,
     );
     if outer_position.x == anchored_x
         && outer_position.y == anchored.top
@@ -1125,7 +1207,8 @@ fn resize_popup_anchored_with_width(
         .scale_factor()
         .map_err(|_| "OpenQuota display scale is unavailable.")?;
     let target_outer_height = (height * scale).round().clamp(1.0, f64::from(u32::MAX)) as u32;
-    let anchored = anchored_vertical_frame(
+    let edge = panel_resize_edge(window)?;
+    let anchored = anchored_vertical_frame_for_edge(
         VerticalFrame {
             top: outer_position.y,
             height: outer_size.height,
@@ -1135,6 +1218,7 @@ fn resize_popup_anchored_with_width(
             height: work_area.size.height,
         },
         target_outer_height,
+        edge,
     );
     window
         .set_size(tauri::LogicalSize::new(width, height))
@@ -1188,14 +1272,23 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                 && !window.is_minimized().unwrap_or(false)
             {
                 if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
-                    let app_for_emit = window.app_handle().clone();
-                    session.record_user_move(
-                        position.x,
-                        position.y,
-                        Some(Box::new(move || {
-                            let _ = app_for_emit.emit("main-window-moved", ());
-                        })),
-                    );
+                    if session.is_active() {
+                        session.update_pinned_position_if_set(position.x, position.y);
+                    } else if !session.is_move_suppressed()
+                        && position.x > -16_000
+                        && position.y > -16_000
+                    {
+                        let edge = compute_window_resize_edge(window, Some(position.y));
+                        let app_for_emit = window.app_handle().clone();
+                        session.record_user_move(
+                            position.x,
+                            position.y,
+                            edge,
+                            Some(Box::new(move || {
+                                let _ = app_for_emit.emit("main-window-moved", ());
+                            })),
+                        );
+                    }
                 }
             }
         }
@@ -1247,9 +1340,10 @@ mod tests {
     use tempfile::tempdir;
 
     use super::{
-        anchored_vertical_frame, clamp_rect_to_work_area, panel_resize_edge_for_context,
-        panel_resize_edge_for_frames, panel_surface_color, PanelHeightMode, PanelResizeEdge,
-        PanelResizeSession, VerticalFrame, DARK_PANEL_SURFACE, LIGHT_PANEL_SURFACE,
+        anchored_vertical_frame, anchored_vertical_frame_for_edge, clamp_rect_to_work_area,
+        panel_resize_edge_for_context, panel_resize_edge_for_frames, panel_surface_color,
+        PanelHeightMode, PanelResizeEdge, PanelResizeSession, VerticalFrame, DARK_PANEL_SURFACE,
+        LIGHT_PANEL_SURFACE,
     };
     use crate::models::ThemePreference;
     use crate::storage::Storage;
@@ -1445,20 +1539,74 @@ mod tests {
     }
 
     #[test]
+    fn locked_resize_edge_prevents_midpoint_oscillation_across_expand_and_collapse() {
+        let work = VerticalFrame {
+            top: 0,
+            height: 1_000,
+        };
+        // Window dropped slightly above the screen midpoint -> locked to Bottom (top anchored).
+        let mut upper_frame = VerticalFrame {
+            top: 260,
+            height: 470,
+        };
+        assert_eq!(
+            panel_resize_edge_for_frames(upper_frame, work),
+            PanelResizeEdge::Bottom
+        );
+        for next_height in [485, 505, 540, 620, 540, 505, 485, 470] {
+            upper_frame = anchored_vertical_frame_for_edge(
+                upper_frame,
+                work,
+                next_height,
+                PanelResizeEdge::Bottom,
+            );
+            assert_eq!(upper_frame.top, 260);
+            assert_eq!(upper_frame.height, next_height);
+        }
+
+        // Window dropped slightly below the screen midpoint -> locked to Top (bottom anchored).
+        let mut lower_frame = VerticalFrame {
+            top: 270,
+            height: 470,
+        };
+        assert_eq!(
+            panel_resize_edge_for_frames(lower_frame, work),
+            PanelResizeEdge::Top
+        );
+        for next_height in [485, 505, 540, 620, 540, 505, 485, 470] {
+            lower_frame = anchored_vertical_frame_for_edge(
+                lower_frame,
+                work,
+                next_height,
+                PanelResizeEdge::Top,
+            );
+            assert_eq!(lower_frame.top + lower_frame.height as i32, 740);
+            assert_eq!(lower_frame.height, next_height);
+        }
+        assert_eq!(lower_frame.top, 270);
+    }
+
+    #[test]
     fn pinned_position_persists_user_moves_and_ignores_suppressed_or_minimized_moves() {
         let directory = tempdir().unwrap();
         let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
         let session = PanelResizeSession::new(storage.clone());
 
         assert_eq!(session.pinned_position(), None);
-        session.with_suppressed_move(|| session.record_user_move(400, 300, None));
+        assert_eq!(session.locked_resize_edge(), None);
+        session.with_suppressed_move(|| {
+            session.record_user_move(400, 300, Some(PanelResizeEdge::Bottom), None)
+        });
         assert_eq!(session.pinned_position(), None);
+        assert_eq!(session.locked_resize_edge(), None);
 
-        session.record_user_move(-32_000, -32_000, None);
+        session.record_user_move(-32_000, -32_000, Some(PanelResizeEdge::Top), None);
         assert_eq!(session.pinned_position(), None);
+        assert_eq!(session.locked_resize_edge(), None);
 
-        session.record_user_move(1820, 64, None);
+        session.record_user_move(1820, 64, Some(PanelResizeEdge::Bottom), None);
         assert_eq!(session.pinned_position(), Some((1820, 64)));
+        assert_eq!(session.locked_resize_edge(), Some(PanelResizeEdge::Bottom));
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert_eq!(storage.load_pinned_position().unwrap(), Some((1820, 64)));
 
@@ -1468,6 +1616,7 @@ mod tests {
         let cleared = restarted.clear_pinned_position().unwrap();
         assert_eq!(cleared, Some((1820, 64)));
         assert_eq!(restarted.pinned_position(), None);
+        assert_eq!(restarted.locked_resize_edge(), None);
         assert_eq!(storage.load_pinned_position().unwrap(), None);
     }
 }

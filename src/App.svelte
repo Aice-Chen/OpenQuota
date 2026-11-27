@@ -710,7 +710,7 @@
       .then((mode) => {
         if (request !== panelHeightModeRequest) return;
         panelHeightMode = mode;
-        if (mode === 'automatic') scheduleWindowFit();
+        if (mode === 'automatic') requestImmediateWindowFit();
       })
       .catch(() => undefined);
   }
@@ -1139,6 +1139,17 @@
         </button>
         {#if screen === 'dashboard'}
           <div class="footer-actions">
+            {#if panelHeightMode === 'manual'}
+              <button
+                class="window-mode-toggle window-mode-toggle--auto-height"
+                type="button"
+                aria-label={t('app.restoreAutomaticHeight')}
+                data-tooltip={t('app.restoreAutomaticHeight')}
+                onclick={() => void changePanelHeightMode('automatic')}
+              >
+                <Icon name="auto-height" size={14} strokeWidth={1.9} />
+              </button>
+            {/if}
             {#if settingsState.trayAvailable}
               <button
                 class="window-mode-toggle"
@@ -1683,6 +1694,16 @@
     .window-mode-toggle--active:hover {
       color: var(--meter-fill);
       background: color-mix(in srgb, var(--meter-fill) 20%, transparent);
+    }
+
+    .window-mode-toggle--auto-height {
+      color: var(--meter-fill);
+      background: color-mix(in srgb, var(--meter-fill) 12%, transparent);
+    }
+
+    .window-mode-toggle--auto-height:hover {
+      color: var(--meter-fill);
+      background: color-mix(in srgb, var(--meter-fill) 18%, transparent);
     }
 
     .popover--pinned .footer,

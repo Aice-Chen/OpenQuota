@@ -2,6 +2,7 @@
   type IconName =
     | 'about'
     | 'alert-circle'
+    | 'auto-height'
     | 'back'
     | 'check'
     | 'clear-filled'
@@ -108,6 +109,10 @@
     /><path d="M12 13v9" />
   {:else if name === 'about'}
     <circle cx="12" cy="12" r="9" /><path d="M12 11v6" /><path d="M12 7h.01" />
+  {:else if name === 'auto-height'}
+    <path d="M5 3.5h14M5 20.5h14" /><path
+      d="M12 7.5v9M9.5 10 12 7.5 14.5 10M9.5 14 12 16.5 14.5 14"
+    />
   {:else if name === 'alert-circle'}
     <circle cx="12" cy="12" r="9" /><path d="M12 8v4.5" /><path d="M12 16h.01" />
   {:else if name === 'power'}
