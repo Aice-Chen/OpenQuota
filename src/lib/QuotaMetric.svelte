@@ -7,6 +7,7 @@
     isFreshSessionWindow,
     paceTooltip,
     projectPace,
+    quotaBarSeverity,
   } from './pacing';
   import type { QuotaWindow } from './types';
 
@@ -104,20 +105,7 @@
   const freshSession = $derived(isFreshSessionWindow(quota, now, isSessionWindow));
   const pace = $derived(projectPace(quota, now));
   const paceDetail = $derived(paceTooltip(pace));
-  const roundedUsed = $derived(Math.round(used));
-  const severity = $derived(
-    pace.severity === 'level'
-      ? roundedUsed >= 90
-        ? 'critical'
-        : roundedUsed >= 80
-          ? 'warning'
-          : 'normal'
-      : pace.severity === 'healthy'
-        ? 'normal'
-        : pace.severity === 'close'
-          ? 'warning'
-          : 'critical',
-  );
+  const severity = $derived(quotaBarSeverity(quota));
   const showPace = $derived(
     pace.severity === 'close' ||
       pace.severity === 'runningOut' ||

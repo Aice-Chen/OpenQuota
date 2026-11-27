@@ -21,8 +21,8 @@ const TRACK_COLOR: Rgba = (142, 142, 147, 150);
 const HEALTHY_COLOR: Rgba = (22, 137, 239, 255);
 const CAUTION_COLOR: Rgba = (240, 195, 60, 255);
 const CRITICAL_COLOR: Rgba = (227, 72, 63, 255);
-const CRITICAL_THRESHOLD: f64 = 0.2;
-const HEALTHY_THRESHOLD: f64 = 0.6;
+const CRITICAL_PERCENT_THRESHOLD: f64 = 10.0;
+const CAUTION_PERCENT_THRESHOLD: f64 = 25.0;
 
 struct GaugePaths {
     track: Vec<Path>,
@@ -129,13 +129,16 @@ fn sanitized_fraction(fraction: f64) -> f64 {
 }
 
 fn quota_color(remaining_fraction: f64) -> Rgba {
-    let remaining = sanitized_fraction(remaining_fraction);
-    if remaining >= HEALTHY_THRESHOLD {
-        HEALTHY_COLOR
-    } else if remaining > CRITICAL_THRESHOLD {
+    if !remaining_fraction.is_finite() {
+        return CRITICAL_COLOR;
+    }
+    let rounded_percent = (remaining_fraction.clamp(0.0, 1.0) * 100.0).round();
+    if rounded_percent <= CRITICAL_PERCENT_THRESHOLD {
+        CRITICAL_COLOR
+    } else if rounded_percent <= CAUTION_PERCENT_THRESHOLD {
         CAUTION_COLOR
     } else {
-        CRITICAL_COLOR
+        HEALTHY_COLOR
     }
 }
 
@@ -273,10 +276,11 @@ mod tests {
     fn remaining_quota_uses_three_status_colors() {
         assert_eq!(quota_color(f64::NAN), CRITICAL_COLOR);
         assert_eq!(quota_color(0.0), CRITICAL_COLOR);
-        assert_eq!(quota_color(0.2), CRITICAL_COLOR);
-        assert_eq!(quota_color(0.21), CAUTION_COLOR);
-        assert_eq!(quota_color(0.59), CAUTION_COLOR);
-        assert_eq!(quota_color(0.6), HEALTHY_COLOR);
+        assert_eq!(quota_color(0.10), CRITICAL_COLOR);
+        assert_eq!(quota_color(0.11), CAUTION_COLOR);
+        assert_eq!(quota_color(0.25), CAUTION_COLOR);
+        assert_eq!(quota_color(0.26), HEALTHY_COLOR);
+        assert_eq!(quota_color(0.60), HEALTHY_COLOR);
         assert_eq!(quota_color(1.0), HEALTHY_COLOR);
     }
 

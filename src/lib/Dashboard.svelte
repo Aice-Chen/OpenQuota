@@ -676,10 +676,10 @@
                   class="account-capsule"
                   class:selected={capsule.id === selectedAccountId}
                   class:exhausted={capsule.remainingPercent !== null &&
-                    capsule.remainingPercent <= 0}
+                    capsule.remainingPercent <= 10}
                   class:low={capsule.remainingPercent !== null &&
-                    capsule.remainingPercent > 0 &&
-                    capsule.remainingPercent <= 15}
+                    capsule.remainingPercent > 10 &&
+                    capsule.remainingPercent <= 25}
                   aria-selected={capsule.id === selectedAccountId}
                   onclick={() => {
                     manualAccountIds = { ...manualAccountIds, [provider.id]: capsule.id };

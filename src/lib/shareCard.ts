@@ -6,7 +6,7 @@ import {
   formatSpendValue,
   totalSpendRingCenter,
 } from './metricFormat';
-import { formatLimit, formatReset, projectPace } from './pacing';
+import { formatLimit, formatReset, projectPace, quotaBarSeverity } from './pacing';
 import {
   providerFamily,
   providerIconColor,
@@ -366,16 +366,7 @@ function quotaShareRow(quota: QuotaWindow, settings: AppSettings, now: number): 
   }
 
   const pace = projectPace(quota, now);
-  const severity =
-    pace.severity === 'spent' || pace.severity === 'runningOut'
-      ? 'critical'
-      : pace.severity === 'close'
-        ? 'warning'
-        : used >= 90
-          ? 'critical'
-          : used >= 80
-            ? 'warning'
-            : 'normal';
+  const severity = quotaBarSeverity(quota);
   const paceLabel =
     pace.severity === 'spent'
       ? t('quota.limitReached')

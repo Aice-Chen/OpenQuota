@@ -64,6 +64,8 @@ describe('quota pacing presentation', () => {
       'data-tooltip',
       '~20% over limit at reset',
     );
+    expect(container.querySelector('.meter')).toHaveClass('meter--normal');
+    expect(container.querySelector('.meter')).not.toHaveClass('meter--critical');
     expect(container.querySelector('.meter__fill')).toHaveStyle('--fill-percent: 40%');
     expect(screen.getByRole('button', { name: '40% left' })).toHaveAttribute(
       'data-tooltip',
@@ -141,5 +143,21 @@ describe('quota pacing presentation', () => {
       'data-tooltip',
       'Estimated from local records.',
     );
+  });
+
+  it('colors the meter strictly by actual remaining quota instead of pace extrapolation', () => {
+    // 94% left right after reset (fast early burst -> runningOut pace): bar must stay normal blue
+    const earlyBurst = show(quota(6, 0.03));
+    expect(earlyBurst.container.querySelector('.meter')).toHaveClass('meter--normal');
+    cleanup();
+
+    // 20% left near reset (healthy pace): bar must still warn based on low remaining quota
+    const lowNearReset = show(quota(80, 0.98));
+    expect(lowNearReset.container.querySelector('.meter')).toHaveClass('meter--warning');
+    cleanup();
+
+    // 10% left: bar turns critical red
+    const criticalRemaining = show(quota(90, 0.98));
+    expect(criticalRemaining.container.querySelector('.meter')).toHaveClass('meter--critical');
   });
 });

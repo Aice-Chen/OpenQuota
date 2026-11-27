@@ -185,6 +185,31 @@ describe('share card layout', () => {
     });
   });
 
+  it('colors exported quota bars by actual remaining quota rather than early burn-rate spikes', () => {
+    const now = Date.parse('2026-08-12T12:00:00Z');
+    const snapshot = structuredClone(codexState.snapshot!);
+    snapshot.quotas[0] = {
+      ...snapshot.quotas[0],
+      usedPercent: 60,
+      resetsAt: new Date(now + (snapshot.quotas[0].periodSeconds * 1000) / 2).toISOString(),
+    };
+    snapshot.quotas[1] = {
+      ...snapshot.quotas[1],
+      usedPercent: 80,
+      resetsAt: new Date(now + snapshot.quotas[1].periodSeconds * 20).toISOString(),
+    };
+
+    const rows = buildProviderShareRows(
+      'codex',
+      snapshot,
+      settingsState.settings.providers[0],
+      settingsState.settings,
+      now,
+    );
+    expect(rows[0]).toMatchObject({ kind: 'quota', severity: 'normal' });
+    expect(rows[1]).toMatchObject({ kind: 'quota', severity: 'warning' });
+  });
+
   it('exports customizable status metrics as text rows', () => {
     const catalog = new ProviderCatalogIndex({
       providers: [

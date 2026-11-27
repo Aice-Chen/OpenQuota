@@ -2,12 +2,22 @@ import { i18n, t } from './i18n.svelte';
 import type { QuotaWindow } from './types';
 
 export type PaceSeverity = 'level' | 'healthy' | 'close' | 'runningOut' | 'spent';
+export type QuotaBarSeverity = 'normal' | 'warning' | 'critical';
 
 export interface PaceProjection {
   severity: PaceSeverity;
   projectedUsedPercent: number | null;
   evenPacePercent: number | null;
   runOutAt: number | null;
+}
+
+export function quotaBarSeverity(window: QuotaWindow): QuotaBarSeverity {
+  const used = clamp(window.usedPercent, 0, 100);
+  if (isVisiblySpent(window, used)) return 'critical';
+  const roundedRemaining = Math.round(Math.max(0, 100 - used));
+  if (roundedRemaining <= 10) return 'critical';
+  if (roundedRemaining <= 25) return 'warning';
+  return 'normal';
 }
 
 export function projectPace(window: QuotaWindow, now: number): PaceProjection {
