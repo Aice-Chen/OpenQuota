@@ -46,8 +46,9 @@
     color: var(--text);
     background: transparent;
     font: inherit;
-    font-size: 10px;
-    font-weight: 600;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
     cursor: pointer;
   }
 
@@ -74,6 +75,6 @@
 
   :global(html[data-density='compact']) button {
     min-height: 24px;
-    font-size: 9px;
+    font-size: 10.5px;
   }
 </style>

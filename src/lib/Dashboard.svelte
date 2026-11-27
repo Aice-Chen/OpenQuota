@@ -1071,7 +1071,7 @@
       color: var(--secondary);
       background: transparent;
       font-family: inherit;
-      font-size: 11px;
+      font-size: 11.5px;
       font-weight: 500;
       line-height: 16px;
       cursor: pointer;
@@ -1109,7 +1109,7 @@
       min-width: 0;
       flex: 1 1 auto;
       overflow: hidden;
-      font-size: 11px;
+      font-size: 11.5px;
       line-height: 16px;
       text-align: left;
       text-overflow: ellipsis;
@@ -1126,7 +1126,7 @@
     .account-capsule__pct {
       display: block;
       color: var(--secondary);
-      font-size: 11px;
+      font-size: 11.5px;
       line-height: 16px;
       font-variant-numeric: tabular-nums;
       transition: color var(--motion-switch);
@@ -1168,14 +1168,22 @@
 
     .provider-header h1 {
       margin: 0;
-      font-size: 14px;
-      font-weight: 650;
-      letter-spacing: -0.01em;
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 18px;
+      letter-spacing: 0.01em;
     }
 
     .plan {
+      display: inline-flex;
+      height: 17px;
+      align-items: center;
+      padding: 0 6px;
+      border-radius: 999px;
       color: var(--secondary);
-      font-size: 11px;
+      background: color-mix(in srgb, var(--text) 7.5%, transparent);
+      font-size: 10.5px;
+      font-weight: 500;
       line-height: 1;
       white-space: nowrap;
     }
@@ -1543,8 +1551,8 @@
 
     .provider-header {
       min-height: 22px;
-      gap: 5.5px;
-      margin-bottom: 4px;
+      gap: 6px;
+      margin-bottom: 5px;
       padding: 0 2px;
       cursor: grab;
     }
@@ -1560,45 +1568,45 @@
     }
 
     .drag-grip {
+      display: inline-flex;
+      width: 13px;
+      height: 18px;
+      flex: 0 0 13px;
+      align-items: center;
+      justify-content: center;
+      opacity: 0.78;
       cursor: grab;
     }
 
     .provider-header h1 {
-      font-size: 14px;
+      font-size: 13.5px;
       font-weight: 600;
-      letter-spacing: 0;
+      line-height: 18px;
+      letter-spacing: 0.01em;
     }
 
     .status-badge {
+      display: inline-flex;
+      align-items: center;
       padding: 0;
       color: var(--tertiary);
       background: transparent;
       font-size: 11px;
       font-weight: 400;
+      line-height: 1;
       text-transform: none;
       letter-spacing: 0;
     }
 
     .provider-mark {
+      display: inline-flex;
       width: 15px;
-      height: 15px;
+      height: 18px;
       flex: 0 0 15px;
+      align-items: center;
+      justify-content: center;
       margin-left: 0;
       color: var(--text);
-    }
-
-    .drag-grip {
-      width: 7px;
-      grid-template-columns: repeat(2, 1.75px);
-      grid-template-rows: repeat(3, 1.75px);
-      gap: 2px;
-      margin-right: 1px;
-      opacity: 0.75;
-    }
-
-    .drag-grip i {
-      width: 1.75px;
-      height: 1.75px;
     }
 
     .provider-card {

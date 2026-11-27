@@ -32,13 +32,14 @@
       justify-content: space-between;
       gap: 8px;
       padding: 5px 9px;
-      font-size: 12px;
-      line-height: 15px;
+      font-size: 11.5px;
+      line-height: 17px;
     }
 
     .status-row > span:first-child {
-      color: color-mix(in srgb, var(--text) 88%, var(--card));
-      font-weight: 600;
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
     }
 
     .status-badge {

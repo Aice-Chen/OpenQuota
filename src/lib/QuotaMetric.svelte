@@ -251,14 +251,14 @@
       color: var(--secondary);
       background: transparent;
       font: inherit;
-      font-size: 13px;
+      font-size: 11px;
+      font-weight: 500;
       line-height: 16px;
     }
 
     .metric__heading .metric-estimate {
       display: inline-flex;
       align-items: center;
-      margin-left: 3px;
       color: var(--secondary);
     }
 
@@ -320,8 +320,14 @@
     }
 
     .metric__reading button:first-child {
-      color: var(--text);
+      color: color-mix(in srgb, var(--text) 90%, var(--secondary));
+      font-size: 11.5px;
       font-weight: 500;
+    }
+
+    .metric__reading > :last-child {
+      font-size: 11px;
+      font-weight: 400;
     }
 
     .metric__reading button:hover,

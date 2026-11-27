@@ -111,8 +111,9 @@
   :global {
     .usage-row {
       padding: 5px 9px;
-      font-size: 12px;
-      line-height: 15px;
+      font-size: 11.5px;
+      line-height: 17px;
+      font-variant-numeric: tabular-nums;
     }
 
     .usage-row--condensed {
@@ -120,13 +121,16 @@
     }
 
     .usage-row span {
-      color: color-mix(in srgb, var(--text) 88%, var(--card));
-      font-weight: 600;
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
     }
 
     .usage-row strong,
     .usage-row > button {
-      font-weight: 450;
+      color: var(--secondary);
+      font-size: 11.5px;
+      font-weight: 500;
       text-align: right;
     }
 

@@ -156,8 +156,9 @@
 
     .trend-row > strong {
       flex: 0 0 auto;
-      font-size: 12px;
-      font-weight: 600;
+      font-size: 12.5px;
+      font-weight: 500;
+      line-height: 17px;
     }
 
     .trend-chart-wrap {

@@ -14,10 +14,14 @@ const css = `${tokensCss}\n${layoutCss}\n${sharedComponentCss}\n${coLocatedCompo
 
 describe('native UI language contract', () => {
   it('uses the platform system font and reference type sizes', () => {
-    expect(css).toMatch(/font-family:\s*system-ui,/);
+    expect(css).toMatch(/font-family:\s*'Segoe UI Variable Text',/);
+    expect(css).toContain("'Microsoft YaHei UI'");
     expect(css).not.toMatch(/font-family:\s*Inter/);
-    expect(css).toMatch(/\.provider-header h1\s*{[^}]*font-size: 14px;[^}]*font-weight: 600;/s);
-    expect(css).toMatch(/\.provider-list-main b\s*{[^}]*font-size: 14px;[^}]*font-weight: 600;/s);
+    expect(css).toMatch(/\.provider-header h1\s*{[^}]*font-size: 13\.5px;[^}]*font-weight: 600;/s);
+    expect(css).toMatch(/\.plan\s*{[^}]*align-items: center;[^}]*border-radius: 999px;/s);
+    expect(css).toMatch(
+      /\.provider-list-main b\s*{[^}]*font-size: 13\.5px;[^}]*font-weight: 600;/s,
+    );
     expect(css).toMatch(/\.setting-row\s*{[^}]*font-size: 13px;/s);
   });
 

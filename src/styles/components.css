@@ -35,14 +35,16 @@
     align-items: center;
   }
 
-  .metric__heading h2,
-  .metric__heading > span {
-    font-size: 13px;
-    line-height: 16px;
+  .metric__heading h2 {
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 17px;
   }
 
-  .metric__heading h2 {
-    font-weight: 600;
+  .metric__heading > span {
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 16px;
   }
 
   .meter {
@@ -57,8 +59,8 @@
   .metric__reading {
     min-height: 16px;
     align-items: center;
-    font-size: 12px;
-    line-height: 15px;
+    font-size: 11.5px;
+    line-height: 16px;
   }
 
   .ui-callout {
@@ -120,17 +122,17 @@
   .ui-callout__body strong,
   .ui-callout__body b {
     color: var(--text);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
-    line-height: 14px;
+    line-height: 15px;
     overflow-wrap: anywhere;
   }
 
   .ui-callout__body small {
     color: var(--secondary);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 400;
-    line-height: 13px;
+    line-height: 15px;
     overflow-wrap: anywhere;
   }
 
@@ -222,9 +224,9 @@
     background: color-mix(in srgb, var(--tray) 96%, transparent);
     box-shadow: 0 5px 18px rgba(0, 0, 0, 0.24);
     content: attr(data-tooltip);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 400;
-    line-height: 13px;
+    line-height: 14px;
     white-space: pre-line;
     overflow-wrap: anywhere;
     opacity: 0;
@@ -410,13 +412,15 @@
   }
 
   .screen-cross-link b {
-    font-size: 14px;
+    font-size: 13.5px;
     font-weight: 600;
+    line-height: 18px;
   }
 
   .screen-cross-link small {
     color: var(--secondary);
     font-size: 11px;
+    line-height: 15px;
   }
 
   .options-menu__panel hr,

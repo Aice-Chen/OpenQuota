@@ -49,7 +49,7 @@ describe('i18n localization', () => {
         Date.UTC(2026, 6, 12, 10, 0, 0),
         'countdown',
       ),
-    ).toBe('2小时 30分后重置');
+    ).toBe('2 小时 30 分钟后重置');
 
     i18n.setPreference('en');
     expect(i18n.locale).toBe('en');
@@ -105,7 +105,7 @@ describe('i18n localization', () => {
     });
     expect(screen.getByText('5h')).toBeInTheDocument();
     expect(screen.getByText('剩余 75%')).toBeInTheDocument();
-    expect(screen.getByText('3小时后重置')).toBeInTheDocument();
+    expect(screen.getByText('3 小时后重置')).toBeInTheDocument();
   });
 
   it('translates all 12 provider backend errors, shared metrics, and updater error codes in Chinese', () => {

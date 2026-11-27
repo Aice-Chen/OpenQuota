@@ -1580,29 +1580,28 @@
 
     .screen-header h1 {
       margin: 0;
-      font-size: 14px;
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 18px;
       text-align: center;
     }
 
     .screen-header button {
-      width: fit-content;
-      padding: 3px 7px;
+      display: inline-grid;
+      width: 28px;
+      height: 28px;
+      padding: 0;
       border: 0;
-      border-radius: 6px;
+      border-radius: 7px;
       color: var(--secondary);
       background: transparent;
       cursor: pointer;
-    }
-
-    .screen-header > button:first-child {
-      font-size: 23px;
-      line-height: 20px;
+      place-items: center;
     }
 
     .screen-header .text-button {
       justify-self: end;
       color: var(--meter-fill);
-      font-size: 10px;
     }
 
     .screen-header button:hover {
@@ -1654,14 +1653,36 @@
     }
 
     .identity {
+      display: inline-flex;
+      flex-direction: column;
+      gap: 2px;
       padding: 0;
       border: 0;
       color: var(--secondary);
       background: none;
-      font-size: 10px;
-      line-height: 12px;
+      font-size: 11px;
+      line-height: 14px;
       text-align: left;
       cursor: pointer;
+    }
+
+    .identity > span {
+      color: color-mix(in srgb, var(--text) 88%, var(--secondary));
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 14px;
+    }
+
+    .identity__version {
+      color: var(--secondary);
+      font-style: normal;
+      font-weight: 400;
+    }
+
+    .identity > small {
+      font-size: 11px;
+      font-weight: 400;
+      line-height: 14px;
     }
 
     .identity:disabled {
@@ -1767,8 +1788,14 @@
       border-radius: 8px;
       color: var(--text);
       background: color-mix(in srgb, var(--card) 72%, transparent);
-      font-size: 11px;
-      font-weight: 550;
+      font-size: 11.5px;
+      font-weight: 500;
+      line-height: 1;
+    }
+
+    .options-menu > summary > span {
+      display: inline-block;
+      line-height: 1;
     }
 
     .options-menu > summary i {

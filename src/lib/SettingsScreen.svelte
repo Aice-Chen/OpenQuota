@@ -743,8 +743,8 @@
 
     .setting-row small {
       color: var(--secondary);
-      font-size: 10px;
-      line-height: 12px;
+      font-size: 11px;
+      line-height: 15px;
     }
 
     input[type='checkbox'] {

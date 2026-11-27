@@ -178,13 +178,15 @@
     }
 
     .provider-list-main b {
-      font-size: 14px;
+      font-size: 13.5px;
       font-weight: 600;
+      line-height: 18px;
     }
 
     .provider-list-main small {
       color: var(--secondary);
       font-size: 11px;
+      line-height: 15px;
     }
 
     .switch input {

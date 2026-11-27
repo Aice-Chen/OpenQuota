@@ -267,17 +267,34 @@
       display: grid;
       flex: 1;
       grid-template-columns: 1fr auto;
-      gap: 2px 8px;
-      font-size: 11px;
+      align-items: center;
+      gap: 4px 10px;
+      font-size: 11.5px;
+      line-height: 16px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .spend-legend span {
+      display: inline-flex;
+      min-width: 0;
+      align-items: center;
+      gap: 6px;
+      font-weight: 500;
     }
 
     .spend-legend span i {
-      display: inline-block;
-      width: 7px;
-      height: 7px;
-      margin-right: 5px;
+      display: block;
+      width: 7.5px;
+      height: 7.5px;
+      flex: 0 0 7.5px;
+      margin-right: 0;
       border-radius: 50%;
       background: var(--provider);
+    }
+
+    .spend-legend strong {
+      font-weight: 600;
+      text-align: right;
     }
 
     .spend-legend small {
@@ -344,8 +361,9 @@
       padding: 0;
       border: 0;
       background: transparent;
-      font-size: 14px;
+      font-size: 13.5px;
       font-weight: 600;
+      line-height: 18px;
     }
 
     .select-menu--title .select-menu__trigger:hover,
@@ -420,20 +438,23 @@
     }
 
     .spend-legend {
+      align-items: center;
       align-content: center;
-      gap: 6px 8px;
-      font-size: var(--total-legend-size);
+      gap: 6px 10px;
+      font-size: 11.5px;
     }
 
     .spend-legend span i {
-      width: 8px;
-      height: 8px;
-      margin-right: 7px;
+      width: 7.5px;
+      height: 7.5px;
+      flex: 0 0 7.5px;
+      margin-right: 0;
     }
 
     .spend-legend strong {
       color: var(--secondary);
       font-weight: 500;
+      font-variant-numeric: tabular-nums;
       text-align: right;
     }
 
