@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering},
         mpsc::{self, Sender},
         Arc, Mutex,
     },
@@ -317,6 +317,7 @@ pub fn show_main_window(window: &WebviewWindow) {
         position_popup(window);
         let _ = restore_manual_panel_height(window);
     }
+    sync_webview_canvas_anchor(window);
     let _ = window.show();
     let _ = window.set_focus();
 }
@@ -366,6 +367,7 @@ pub fn apply_window_mode(
             position_popup(window);
         }
         let _ = restore_manual_panel_height(window);
+        sync_webview_canvas_anchor(window);
         window
             .show()
             .and_then(|_| window.set_focus())
@@ -615,6 +617,7 @@ pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), Strin
         .set_min_size(Some(LogicalSize::new(width, f64::from(minimum))))
         .and_then(|_| window.set_max_size(Some(LogicalSize::new(width, f64::from(maximum)))))
         .map_err(|_| "OpenQuota panel size limits could not be applied.".to_owned())?;
+    sync_webview_canvas_anchor_with_max(window, Some(maximum));
     resize_result
 }
 
@@ -658,6 +661,7 @@ pub fn fit_panel_to_content(window: &WebviewWindow, height: u32) -> Result<bool,
     // causes unnecessary platform window-manager work.
     let maximum = panel_maximum_height(window)?;
     let minimum = PANEL_MIN_HEIGHT.min(maximum);
+    sync_webview_canvas_anchor_with_max(window, Some(maximum));
     resize_panel_for_context(window, height.clamp(minimum, maximum))?;
     Ok(true)
 }
@@ -673,16 +677,19 @@ pub fn prepare_native_panel_resize(window: &WebviewWindow) -> Result<PanelResize
             .ok_or("OpenQuota content size is unavailable.")?;
         session.begin(height)?;
     }
+    sync_webview_canvas_anchor(window);
     Ok(edge)
 }
 
 pub fn set_manual_panel_height(window: &WebviewWindow) -> Result<(), String> {
     let height = current_logical_height(&window.as_ref().window())
         .ok_or("OpenQuota content size is unavailable.")?;
-    window
+    let result = window
         .app_handle()
         .state::<Arc<PanelResizeSession>>()
-        .set_manual(height)
+        .set_manual(height);
+    sync_webview_canvas_anchor(window);
+    result
 }
 
 pub fn finish_native_panel_resize(window: &WebviewWindow) {
@@ -723,13 +730,286 @@ fn current_logical_height(window: &Window) -> Option<u32> {
 }
 
 #[cfg(target_os = "windows")]
+const WEBVIEW_ANCHOR_SUBCLASS_ID: usize = 0x4F51_5756;
+#[cfg(target_os = "windows")]
+const WM_APP_SYNC_WEBVIEW_ANCHOR: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x4F;
+
+#[cfg(target_os = "windows")]
+pub struct WebviewCanvasAnchor {
+    parent_hwnd: AtomicIsize,
+    target_canvas_height_px: AtomicI32,
+}
+
+#[cfg(target_os = "windows")]
+struct WebviewSubclassData {
+    anchor: Arc<WebviewCanvasAnchor>,
+    controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
+    wry_hwnd: windows::Win32::Foundation::HWND,
+    last_width: i32,
+    last_canvas_height: i32,
+    last_y_offset: i32,
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn apply_webview_anchor_layout(
+    parent_hwnd: windows::Win32::Foundation::HWND,
+    state: &mut WebviewSubclassData,
+    canvas_h: i32,
+) {
+    use windows::Win32::Foundation::RECT as WinRect;
+    use windows_sys::Win32::Foundation::RECT as SysRect;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+
+    let mut rect = SysRect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if GetClientRect(parent_hwnd.0, &mut rect) == 0 {
+        return;
+    }
+    let client_w = (rect.right - rect.left).max(1);
+    let client_h = (rect.bottom - rect.top).max(1);
+
+    if canvas_h <= 0 {
+        let _ = state.controller.SetBounds(WinRect {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: client_h,
+        });
+        let _ = SetWindowPos(
+            state.wry_hwnd.0,
+            std::ptr::null_mut(),
+            0,
+            0,
+            client_w,
+            client_h,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        );
+        let _ = state.controller.NotifyParentWindowPositionChanged();
+        state.last_width = 0;
+        state.last_canvas_height = 0;
+        state.last_y_offset = 0;
+        return;
+    }
+
+    let effective_canvas_h = canvas_h.max(client_h);
+    let size_changed =
+        state.last_width != client_w || state.last_canvas_height != effective_canvas_h;
+    if size_changed {
+        let _ = state.controller.SetBounds(WinRect {
+            left: 0,
+            top: 0,
+            right: client_w,
+            bottom: effective_canvas_h,
+        });
+        state.last_width = client_w;
+        state.last_canvas_height = effective_canvas_h;
+    }
+
+    let y_offset = client_h - effective_canvas_h;
+    if size_changed || state.last_y_offset != y_offset {
+        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS;
+        if !size_changed {
+            flags |= SWP_NOSIZE;
+        }
+        let _ = SetWindowPos(
+            state.wry_hwnd.0,
+            std::ptr::null_mut(),
+            0,
+            y_offset,
+            client_w,
+            effective_canvas_h,
+            flags,
+        );
+        state.last_y_offset = y_offset;
+        let _ = state.controller.NotifyParentWindowPositionChanged();
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn webview_anchor_subclass_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    uidsubclass: usize,
+    dwrefdata: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SIZE_MINIMIZED, WM_NCDESTROY, WM_SIZE};
+
+    if dwrefdata == 0 {
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(webview_anchor_subclass_proc), uidsubclass);
+        drop(Box::from_raw(dwrefdata as *mut WebviewSubclassData));
+        return DefSubclassProc(hwnd, msg, wparam, lparam);
+    }
+
+    if msg == WM_APP_SYNC_WEBVIEW_ANCHOR {
+        let state = &mut *(dwrefdata as *mut WebviewSubclassData);
+        let canvas_h = state.anchor.target_canvas_height_px.load(Ordering::SeqCst);
+        apply_webview_anchor_layout(hwnd, state, canvas_h);
+        return LRESULT(0);
+    }
+
+    if msg == WM_SIZE && wparam.0 != SIZE_MINIMIZED as usize {
+        let state = &mut *(dwrefdata as *mut WebviewSubclassData);
+        let canvas_h = state.anchor.target_canvas_height_px.load(Ordering::SeqCst);
+        if canvas_h > 0 {
+            apply_webview_anchor_layout(hwnd, state, canvas_h);
+            return LRESULT(0);
+        }
+        state.last_width = 0;
+        state.last_canvas_height = 0;
+        state.last_y_offset = 0;
+    }
+
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(target_os = "windows")]
+pub fn install_webview_canvas_anchor(window: &WebviewWindow) {
+    use windows::Win32::Foundation::HWND as WinHwnd;
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE, WS_CLIPCHILDREN,
+    };
+
+    let Ok(parent_hwnd) = window.hwnd() else {
+        return;
+    };
+    let raw_parent = parent_hwnd.0 as isize;
+    let anchor = Arc::new(WebviewCanvasAnchor {
+        parent_hwnd: AtomicIsize::new(0),
+        target_canvas_height_px: AtomicI32::new(0),
+    });
+    window.app_handle().manage(anchor.clone());
+    sync_webview_canvas_anchor(window);
+
+    let anchor_for_webview = anchor;
+    let _ = window.with_webview(move |webview| unsafe {
+        let controller = webview.controller().clone();
+        let mut wry_hwnd = WinHwnd::default();
+        if controller.ParentWindow(&mut wry_hwnd).is_err() || wry_hwnd.0.is_null() {
+            return;
+        }
+        let parent_ptr = raw_parent as *mut core::ffi::c_void;
+        let style = GetWindowLongPtrW(parent_ptr, GWL_STYLE);
+        let _ = SetWindowLongPtrW(parent_ptr, GWL_STYLE, style | (WS_CLIPCHILDREN as isize));
+
+        let data = Box::new(WebviewSubclassData {
+            anchor: anchor_for_webview.clone(),
+            controller,
+            wry_hwnd,
+            last_width: 0,
+            last_canvas_height: 0,
+            last_y_offset: 0,
+        });
+        let raw_data = Box::into_raw(data);
+        if SetWindowSubclass(
+            WinHwnd(parent_ptr),
+            Some(webview_anchor_subclass_proc),
+            WEBVIEW_ANCHOR_SUBCLASS_ID,
+            raw_data as usize,
+        )
+        .as_bool()
+        {
+            anchor_for_webview
+                .parent_hwnd
+                .store(raw_parent, Ordering::SeqCst);
+            let initial_canvas = anchor_for_webview
+                .target_canvas_height_px
+                .load(Ordering::SeqCst);
+            if initial_canvas > 0 {
+                apply_webview_anchor_layout(WinHwnd(parent_ptr), &mut *raw_data, initial_canvas);
+            }
+        } else {
+            drop(Box::from_raw(raw_data));
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn install_webview_canvas_anchor(_window: &WebviewWindow) {}
+
+#[cfg(target_os = "windows")]
+pub fn sync_webview_canvas_anchor(window: &WebviewWindow) {
+    sync_webview_canvas_anchor_with_max(window, None);
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sync_webview_canvas_anchor(_window: &WebviewWindow) {}
+
+#[cfg(target_os = "windows")]
+fn sync_webview_canvas_anchor_with_max(window: &WebviewWindow, known_maximum: Option<u32>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    let app = window.app_handle();
+    let Some(anchor) = app.try_state::<Arc<WebviewCanvasAnchor>>() else {
+        return;
+    };
+    let floating = app
+        .try_state::<DesktopIntegration>()
+        .is_none_or(|integration| integration.is_floating());
+    let automatic = app
+        .try_state::<Arc<PanelResizeSession>>()
+        .is_some_and(|session| session.allows_automatic_fit());
+    let bottom_anchored =
+        !floating && automatic && matches!(panel_resize_edge(window), Ok(PanelResizeEdge::Top));
+
+    let desired_canvas_px = if bottom_anchored {
+        let max_logical = known_maximum.or_else(|| panel_maximum_height(window).ok());
+        let scale = window.scale_factor().ok();
+        match (max_logical, scale) {
+            (Some(max_logical), Some(scale)) => (f64::from(max_logical) * scale)
+                .round()
+                .clamp(1.0, f64::from(i32::MAX))
+                as i32,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+
+    let previous = anchor
+        .target_canvas_height_px
+        .swap(desired_canvas_px, Ordering::SeqCst);
+    if previous != desired_canvas_px {
+        let raw_parent = anchor.parent_hwnd.load(Ordering::SeqCst);
+        if raw_parent != 0 {
+            unsafe {
+                let _ = SendMessageW(
+                    raw_parent as *mut core::ffi::c_void,
+                    WM_APP_SYNC_WEBVIEW_ANCHOR,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn sync_webview_canvas_anchor_with_max(_window: &WebviewWindow, _known_maximum: Option<u32>) {}
+
+#[cfg(target_os = "windows")]
 fn resize_popup_anchored_with_width(
     window: &WebviewWindow,
     width: f64,
     height: u32,
 ) -> Result<(), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
     };
 
     let outer_position = window
@@ -803,7 +1083,7 @@ fn resize_popup_anchored_with_width(
             anchored.top,
             i32::try_from(target_outer_width).unwrap_or(i32::MAX),
             i32::try_from(anchored.height).unwrap_or(i32::MAX),
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER | SWP_NOCOPYBITS,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
         )
     };
     if result == 0 {

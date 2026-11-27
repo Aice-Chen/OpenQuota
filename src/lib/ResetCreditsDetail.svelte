@@ -229,7 +229,7 @@
       z-index: 100;
       box-sizing: border-box;
       width: 250px;
-      max-height: calc(100vh - 16px);
+      max-height: calc(var(--visible-panel-height, 100vh) - 16px);
       overflow: hidden;
       border: 1px solid var(--separator);
       border-radius: 11px;
@@ -243,7 +243,7 @@
     }
 
     .reset-detail-body {
-      max-height: calc(100vh - 16px);
+      max-height: calc(var(--visible-panel-height, 100vh) - 16px);
       padding: 14px;
       overflow-y: auto;
     }

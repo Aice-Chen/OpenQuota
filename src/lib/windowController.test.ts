@@ -298,4 +298,53 @@ describe('hybrid window controller', () => {
     expect(document.querySelector<HTMLElement>('.screen-stage')).toHaveStyle({ height: '310px' });
     controller.dispose();
   });
+
+  it('locks popover height on Settings and unlocks it for bottom-anchored Dashboard morphs', async () => {
+    const main = document.querySelector<HTMLElement>('main')!;
+    main.classList.add('popover');
+    let activeScreen: 'dashboard' | 'settings' = 'dashboard';
+    const page = document.querySelector<HTMLElement>('.screen-page')!;
+    let renderedHeight = 300;
+    page.getBoundingClientRect = vi.fn(
+      () =>
+        ({
+          width: 292,
+          height: renderedHeight,
+          top: 0,
+          right: 292,
+          bottom: renderedHeight,
+          left: 0,
+          x: 0,
+          y: 0,
+        }) as DOMRect,
+    );
+    const controller = createWindowController({
+      screen: () => activeScreen,
+      refreshing: () => false,
+      reordering: () => false,
+      automatic: () => true,
+      reducedMotion: () => true,
+      onError: vi.fn(),
+    });
+
+    controller.scheduleFit();
+    await waitFor(() => expect(mocks.fitPanelToContent).toHaveBeenLastCalledWith(430));
+    expect(main.style.getPropertyValue('--panel-locked-height')).toBe('');
+
+    activeScreen = 'settings';
+    page.dataset.screen = 'settings';
+    renderedHeight = 760;
+    controller.scheduleFit();
+    await waitFor(() => expect(mocks.fitPanelToContent).toHaveBeenCalledTimes(2));
+    expect(main.style.getPropertyValue('--panel-locked-height')).toBe('430px');
+
+    activeScreen = 'dashboard';
+    page.dataset.screen = 'dashboard';
+    renderedHeight = 360;
+    controller.beginContentMorph();
+    controller.fitFromObserver();
+    await waitFor(() => expect(mocks.fitPanelToContent).toHaveBeenLastCalledWith(490));
+    expect(main.style.getPropertyValue('--panel-locked-height')).toBe('');
+    controller.dispose();
+  });
 });

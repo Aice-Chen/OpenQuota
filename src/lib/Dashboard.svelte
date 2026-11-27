@@ -3,6 +3,7 @@
   import { flip } from 'svelte/animate';
   import { scale, slide } from 'svelte/transition';
   import { reorderFlip, springMotion } from './motion';
+  import { visibleViewportTop } from './panelSizing';
   import {
     buildFamilyAccountCapsules,
     combineFamilyUsage,
@@ -332,11 +333,12 @@
     const focusFirstItem = event.button !== 2;
     const provider = settings.providers.find((item) => item.id === providerId);
     const menuHeight = provider && canRenameProvider(provider.id, renamableProviderIds) ? 204 : 174;
+    const minTop = visibleViewportTop() + 6;
     providerMenu = {
       id: providerId,
       accountId,
       x: Math.max(6, Math.min(event.clientX, window.innerWidth - 196)),
-      y: Math.max(6, Math.min(event.clientY, window.innerHeight - menuHeight)),
+      y: Math.max(minTop, Math.min(event.clientY, window.innerHeight - menuHeight)),
     };
     queueMicrotask(() => focusContextMenu(focusFirstItem));
   }
@@ -345,11 +347,12 @@
     event.stopPropagation();
     providerMenu = null;
     const focusFirstItem = event.button !== 2;
+    const minTop = visibleViewportTop() + 6;
     metricMenu = {
       providerId,
       metricId,
       x: Math.max(6, Math.min(event.clientX, window.innerWidth - 196)),
-      y: Math.max(6, Math.min(event.clientY, window.innerHeight - 154)),
+      y: Math.max(minTop, Math.min(event.clientY, window.innerHeight - 154)),
     };
     queueMicrotask(() => focusContextMenu(focusFirstItem));
   }

@@ -22,3 +22,16 @@ export function screenPanelHeight(
 ) {
   return screen === 'settings' ? dashboardHeight : contentTarget;
 }
+
+export function visibleViewportTop() {
+  if (
+    typeof document === 'undefined' ||
+    !document.documentElement.hasAttribute('data-bottom-anchor')
+  ) {
+    return 0;
+  }
+  return Math.max(
+    0,
+    Math.round(document.querySelector<HTMLElement>('.popover')?.getBoundingClientRect().top ?? 0),
+  );
+}

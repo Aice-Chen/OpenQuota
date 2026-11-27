@@ -3,6 +3,7 @@
   import { cubicOut } from 'svelte/easing';
   import type { TransitionConfig } from 'svelte/transition';
   import Icon from './Icon.svelte';
+  import { visibleViewportTop } from './panelSizing';
 
   export interface SelectOption {
     value: string;
@@ -62,7 +63,7 @@
     if (!root || !trigger) return;
 
     const triggerBounds = trigger.getBoundingClientRect();
-    const boundaryTop = 8;
+    const boundaryTop = visibleViewportTop() + 8;
     const boundaryBottom = window.innerHeight - 8;
     const gap = 5;
     const spaceAbove = Math.max(0, triggerBounds.top - boundaryTop - gap);
@@ -273,7 +274,10 @@
       width: max-content;
       min-width: max(var(--select-menu-trigger-width), 132px);
       max-width: min(240px, calc(100vw - 16px));
-      max-height: min(var(--select-menu-max-height), calc(100vh - 16px));
+      max-height: min(
+        var(--select-menu-max-height),
+        calc(var(--visible-panel-height, 100vh) - 16px)
+      );
       padding: 5px;
       overflow-y: auto;
       overscroll-behavior: contain;

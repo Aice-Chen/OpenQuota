@@ -4,6 +4,7 @@
   import { t } from './i18n.svelte';
   import { formatMetricNumber, formatMetricValue } from './metricFormat';
   import ModelUsageDetail from './ModelUsageDetail.svelte';
+  import { visibleViewportTop } from './panelSizing';
   import type { UsagePeriod } from './types';
 
   interface Props {
@@ -51,7 +52,11 @@
     const target = event.currentTarget as HTMLElement;
     const rect = target.getBoundingClientRect();
     const estimatedHeight = Math.min(86 + period.modelBreakdown.models.length * 52, 360);
-    detailTop = Math.max(8, Math.min(rect.bottom + 7, window.innerHeight - estimatedHeight - 8));
+    const minTop = visibleViewportTop() + 8;
+    detailTop = Math.max(
+      minTop,
+      Math.min(rect.bottom + 7, window.innerHeight - estimatedHeight - 8),
+    );
     showTimer = setTimeout(() => {
       open = true;
       showTimer = undefined;
