@@ -239,10 +239,6 @@ pub async fn reset_customization(
     let state = settings_view_state(&app, &settings);
     let _ = app.emit("settings-state", &state);
     drop(command_guard);
-    if let Some(window) = app.get_webview_window(crate::window::MAIN_WINDOW) {
-        crate::window::sync_webview_canvas_anchor(&window);
-    }
-
     spawn_provider_reseed(
         app,
         registry.inner().clone(),
@@ -294,10 +290,6 @@ pub async fn reset_all_settings(
             return Err(error);
         }
     };
-
-    if let Some(window) = app.get_webview_window(crate::window::MAIN_WINDOW) {
-        crate::window::sync_webview_canvas_anchor(&window);
-    }
 
     spawn_provider_reseed(
         app,

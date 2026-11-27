@@ -107,12 +107,6 @@
   let resizeEdge = $state<PanelResizeEdge>(platform === 'windows' ? 'top' : 'bottom');
   const renderedResizeEdge = $derived(floatingWindow ? 'bottom' : resizeEdge);
   let panelHeightMode = $state<PanelHeightMode>('automatic');
-  const bottomAnchoredCanvas = $derived(
-    platform === 'windows' &&
-      !floatingWindow &&
-      renderedResizeEdge === 'top' &&
-      panelHeightMode === 'automatic',
-  );
   let panelHeightModeRequest = 0;
   let panelHeightModeMutation: Promise<void> = Promise.resolve();
   let renameCard = $state<{
@@ -134,7 +128,6 @@
   $effect(() => {
     const root = document.documentElement;
     root.toggleAttribute('data-reduced-motion', reducedMotion);
-    root.toggleAttribute('data-bottom-anchor', bottomAnchoredCanvas);
     if (!settingsState) return;
     i18n.setPreference(settingsState.settings.language ?? 'system');
     root.lang = i18n.locale;
@@ -773,9 +766,7 @@
 
     const popover = document.querySelector<HTMLElement>('.popover');
     const resizeObserver =
-      typeof ResizeObserver === 'undefined'
-        ? null
-        : new ResizeObserver(() => windowController.fitFromObserver());
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleWindowFit);
     const observePanelParts = () => {
       resizeObserver?.disconnect();
       document
@@ -866,6 +857,7 @@
         viewState = state.usage;
         settingsController.setState(state.settings);
         automaticUpdatesReady = true;
+        requestImmediateWindowFit();
       })
       .catch(() => (settingsError = t('error.backendUnavailable')));
     return () => {
@@ -875,7 +867,6 @@
       motionQuery.removeEventListener('change', updateMotionPreference);
       window.removeEventListener('focus', refreshWindowState);
       document.documentElement.removeAttribute('data-reduced-motion');
-      document.documentElement.removeAttribute('data-bottom-anchor');
       mutationObserver.disconnect();
       resizeObserver?.disconnect();
       listeners.dispose();
@@ -1391,7 +1382,7 @@
     }
 
     .content {
-      flex: 1 1 auto;
+      flex: 1;
       min-height: 0;
       padding: 14px 14px 12px;
       overflow-y: auto;
@@ -1933,17 +1924,6 @@
       width: 100%;
       min-width: 0;
       max-width: var(--panel-width, 320px);
-    }
-
-    :root[data-bottom-anchor] #app {
-      display: flex;
-      flex-direction: column;
-      justify-content: flex-end;
-    }
-
-    :root[data-bottom-anchor] .popover {
-      height: var(--panel-locked-height, auto);
-      max-height: 100%;
     }
   }
 </style>

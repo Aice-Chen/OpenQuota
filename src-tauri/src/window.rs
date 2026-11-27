@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
         Arc, Mutex,
     },
@@ -41,6 +41,7 @@ pub struct PanelResizeSession {
     active: AtomicBool,
     automatic: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
+    gesture_origin: Mutex<Option<(bool, u32)>>,
     latest_height: Mutex<Option<u32>>,
     height_sender: Sender<PendingPanelHeight>,
     persistence: Arc<Mutex<()>>,
@@ -83,6 +84,7 @@ impl PanelResizeSession {
             active: AtomicBool::new(false),
             automatic,
             generation,
+            gesture_origin: Mutex::new(None),
             latest_height: Mutex::new(None),
             height_sender,
             persistence,
@@ -90,13 +92,24 @@ impl PanelResizeSession {
         }
     }
 
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
     fn begin(&self, height: u32) -> Result<(), String> {
+        let was_automatic = self.automatic.load(Ordering::SeqCst);
         self.active.store(true, Ordering::SeqCst);
+        if let Ok(mut origin) = self.gesture_origin.lock() {
+            *origin = Some((was_automatic, height));
+        }
         if let Ok(mut latest) = self.latest_height.lock() {
             *latest = None;
         }
         if let Err(error) = self.set_manual(height) {
             self.active.store(false, Ordering::SeqCst);
+            if let Ok(mut origin) = self.gesture_origin.lock() {
+                *origin = None;
+            }
             return Err(error);
         }
         Ok(())
@@ -104,6 +117,11 @@ impl PanelResizeSession {
 
     pub fn finish(&self, current_height: Option<u32>) {
         let was_active = self.active.swap(false, Ordering::SeqCst);
+        let origin = self
+            .gesture_origin
+            .lock()
+            .ok()
+            .and_then(|mut origin| origin.take());
         let recorded_height = self
             .latest_height
             .lock()
@@ -114,6 +132,14 @@ impl PanelResizeSession {
         };
         if !was_active {
             return;
+        }
+        if let Some((true, initial_height)) = origin {
+            let unmoved = height.abs_diff(initial_height) <= 1
+                && recorded_height.is_none_or(|recorded| recorded.abs_diff(initial_height) <= 1);
+            if unmoved && !self.automatic.load(Ordering::SeqCst) {
+                let _ = self.set_automatic();
+                return;
+            }
         }
         let Ok(_guard) = self.persistence.lock() else {
             return;
@@ -257,6 +283,7 @@ pub fn apply_panel_surface(
     window: &WebviewWindow,
     preference: ThemePreference,
 ) -> tauri::Result<()> {
+    clear_panel_size_constraints(window);
     let native_theme = match preference {
         ThemePreference::Dark => Some(Theme::Dark),
         ThemePreference::Light => Some(Theme::Light),
@@ -317,7 +344,6 @@ pub fn show_main_window(window: &WebviewWindow) {
         position_popup(window);
         let _ = restore_manual_panel_height(window);
     }
-    sync_webview_canvas_anchor(window);
     let _ = window.show();
     let _ = window.set_focus();
 }
@@ -367,7 +393,6 @@ pub fn apply_window_mode(
             position_popup(window);
         }
         let _ = restore_manual_panel_height(window);
-        sync_webview_canvas_anchor(window);
         window
             .show()
             .and_then(|_| window.set_focus())
@@ -560,16 +585,46 @@ fn configure_panel_size_constraints(window: &WebviewWindow) -> Result<u32, Strin
     let width = configured_panel_width(window);
     let maximum = panel_maximum_height(window)?;
     let minimum = PANEL_MIN_HEIGHT.min(maximum);
+    let (width_overhead, height_overhead) = {
+        #[cfg(target_os = "windows")]
+        {
+            let outer = window.outer_size().ok();
+            let inner = window.inner_size().ok();
+            let scale = window.scale_factor().ok().unwrap_or(1.0);
+            match (outer, inner) {
+                (Some(outer), Some(inner)) if scale > 0.0 => (
+                    f64::from(outer.width.saturating_sub(inner.width)) / scale,
+                    f64::from(outer.height.saturating_sub(inner.height)) / scale,
+                ),
+                _ => (0.0, 0.0),
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (0.0, 0.0)
+        }
+    };
+    let constrained_width = width + width_overhead;
+    let constrained_min = f64::from(minimum) + height_overhead;
+    let constrained_max = f64::from(maximum) + height_overhead;
     let _ = window.set_min_size(None::<LogicalSize<f64>>);
     let _ = window.set_max_size(None::<LogicalSize<f64>>);
     window
-        .set_min_size(Some(LogicalSize::new(width, f64::from(minimum))))
-        .and_then(|_| window.set_max_size(Some(LogicalSize::new(width, f64::from(maximum)))))
+        .set_min_size(Some(LogicalSize::new(constrained_width, constrained_min)))
+        .and_then(|_| {
+            window.set_max_size(Some(LogicalSize::new(constrained_width, constrained_max)))
+        })
         .map_err(|_| "OpenQuota panel size limits could not be applied.".to_owned())?;
     Ok(maximum)
 }
 
+fn clear_panel_size_constraints(window: &WebviewWindow) {
+    let _ = window.set_min_size(None::<LogicalSize<f64>>);
+    let _ = window.set_max_size(None::<LogicalSize<f64>>);
+}
+
 fn ensure_window_width(window: &WebviewWindow, width: f64) -> Result<(), String> {
+    clear_panel_size_constraints(window);
     let current_inner = window
         .inner_size()
         .map_err(|_| "OpenQuota content size is unavailable.")?;
@@ -583,11 +638,17 @@ fn ensure_window_width(window: &WebviewWindow, width: f64) -> Result<(), String>
     let height = (f64::from(current_inner.height) / scale)
         .round()
         .max(f64::from(PANEL_MIN_HEIGHT));
-    let _ = window.set_min_size(None::<LogicalSize<f64>>);
-    let _ = window.set_max_size(None::<LogicalSize<f64>>);
-    window
-        .set_size(LogicalSize::new(width, height))
-        .map_err(|_| "OpenQuota window could not be resized.".to_owned())
+    if window
+        .app_handle()
+        .state::<DesktopIntegration>()
+        .is_floating()
+    {
+        window
+            .set_size(LogicalSize::new(width, height))
+            .map_err(|_| "OpenQuota window could not be resized.".to_owned())
+    } else {
+        resize_popup_anchored_with_width(window, width, height as u32)
+    }
 }
 
 pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), String> {
@@ -600,9 +661,8 @@ pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), Strin
     let height = current_logical_height(&window.as_ref().window())
         .unwrap_or(minimum)
         .clamp(minimum, maximum);
-    let _ = window.set_min_size(None::<LogicalSize<f64>>);
-    let _ = window.set_max_size(None::<LogicalSize<f64>>);
-    let resize_result = if window
+    clear_panel_size_constraints(window);
+    if window
         .app_handle()
         .state::<DesktopIntegration>()
         .is_floating()
@@ -612,16 +672,11 @@ pub fn apply_panel_width(window: &WebviewWindow, width: u32) -> Result<(), Strin
             .map_err(|_| "OpenQuota window could not be resized.".to_owned())
     } else {
         resize_popup_anchored_with_width(window, width, height)
-    };
-    window
-        .set_min_size(Some(LogicalSize::new(width, f64::from(minimum))))
-        .and_then(|_| window.set_max_size(Some(LogicalSize::new(width, f64::from(maximum)))))
-        .map_err(|_| "OpenQuota panel size limits could not be applied.".to_owned())?;
-    sync_webview_canvas_anchor_with_max(window, Some(maximum));
-    resize_result
+    }
 }
 
 fn restore_manual_panel_height(window: &WebviewWindow) -> Result<(), String> {
+    clear_panel_size_constraints(window);
     let maximum = panel_maximum_height(window)?;
     let minimum = PANEL_MIN_HEIGHT.min(maximum);
     let saved = window
@@ -631,7 +686,6 @@ fn restore_manual_panel_height(window: &WebviewWindow) -> Result<(), String> {
     if let Some(saved) = saved {
         resize_panel_for_context(window, saved.clamp(minimum, maximum))?;
     }
-    configure_panel_size_constraints(window)?;
     Ok(())
 }
 
@@ -661,7 +715,6 @@ pub fn fit_panel_to_content(window: &WebviewWindow, height: u32) -> Result<bool,
     // causes unnecessary platform window-manager work.
     let maximum = panel_maximum_height(window)?;
     let minimum = PANEL_MIN_HEIGHT.min(maximum);
-    sync_webview_canvas_anchor_with_max(window, Some(maximum));
     resize_panel_for_context(window, height.clamp(minimum, maximum))?;
     Ok(true)
 }
@@ -677,45 +730,45 @@ pub fn prepare_native_panel_resize(window: &WebviewWindow) -> Result<PanelResize
             .ok_or("OpenQuota content size is unavailable.")?;
         session.begin(height)?;
     }
-    sync_webview_canvas_anchor(window);
     Ok(edge)
 }
 
 pub fn set_manual_panel_height(window: &WebviewWindow) -> Result<(), String> {
     let height = current_logical_height(&window.as_ref().window())
         .ok_or("OpenQuota content size is unavailable.")?;
-    let result = window
+    window
         .app_handle()
         .state::<Arc<PanelResizeSession>>()
-        .set_manual(height);
-    sync_webview_canvas_anchor(window);
-    result
+        .set_manual(height)
 }
 
 pub fn finish_native_panel_resize(window: &WebviewWindow) {
-    if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
-        session.finish(current_logical_height(&window.as_ref().window()));
+    let was_active = window
+        .app_handle()
+        .try_state::<Arc<PanelResizeSession>>()
+        .is_some_and(|session| {
+            let active = session.is_active();
+            session.finish(current_logical_height(&window.as_ref().window()));
+            active
+        });
+    if was_active {
+        let _ = lock_native_panel_resize_axis(window);
     }
-    let _ = lock_native_panel_resize_axis(window);
 }
 
 pub fn lock_native_panel_resize_axis(window: &WebviewWindow) -> Result<(), String> {
+    if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
+        session.finish(current_logical_height(&window.as_ref().window()));
+    }
     // Keep the system's invisible left/right resize borders disabled outside the explicit vertical
     // gesture. Re-applying the logical width also repairs any transient WebView viewport change if a
     // platform briefly reported a horizontal resize before the native constraint took effect.
     window
         .set_resizable(false)
         .map_err(|_| "OpenQuota panel resize could not be settled.".to_owned())?;
-    let size = window
-        .inner_size()
-        .map_err(|_| "OpenQuota content size is unavailable.")?;
-    let scale = window
-        .scale_factor()
-        .map_err(|_| "OpenQuota display scale is unavailable.")?;
-    let height = f64::from(size.height) / scale;
-    let width = configured_panel_width(window);
-    window
-        .set_size(LogicalSize::new(width, height))
+    clear_panel_size_constraints(window);
+    let height = current_logical_height(&window.as_ref().window()).unwrap_or(PANEL_MIN_HEIGHT);
+    resize_panel_for_context(window, height)
         .map_err(|_| "OpenQuota panel resize could not be settled.".to_owned())
 }
 
@@ -728,279 +781,6 @@ fn current_logical_height(window: &Window) -> Option<u32> {
             .clamp(1.0, f64::from(u32::MAX)) as u32,
     )
 }
-
-#[cfg(target_os = "windows")]
-const WEBVIEW_ANCHOR_SUBCLASS_ID: usize = 0x4F51_5756;
-#[cfg(target_os = "windows")]
-const WM_APP_SYNC_WEBVIEW_ANCHOR: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 0x4F;
-
-#[cfg(target_os = "windows")]
-pub struct WebviewCanvasAnchor {
-    parent_hwnd: AtomicIsize,
-    target_canvas_height_px: AtomicI32,
-}
-
-#[cfg(target_os = "windows")]
-struct WebviewSubclassData {
-    anchor: Arc<WebviewCanvasAnchor>,
-    controller: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Controller,
-    wry_hwnd: windows::Win32::Foundation::HWND,
-    last_width: i32,
-    last_canvas_height: i32,
-    last_y_offset: i32,
-}
-
-#[cfg(target_os = "windows")]
-unsafe fn apply_webview_anchor_layout(
-    parent_hwnd: windows::Win32::Foundation::HWND,
-    state: &mut WebviewSubclassData,
-    canvas_h: i32,
-) {
-    use windows::Win32::Foundation::RECT as WinRect;
-    use windows_sys::Win32::Foundation::RECT as SysRect;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, SetWindowPos, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER,
-    };
-
-    let mut rect = SysRect {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    if GetClientRect(parent_hwnd.0, &mut rect) == 0 {
-        return;
-    }
-    let client_w = (rect.right - rect.left).max(1);
-    let client_h = (rect.bottom - rect.top).max(1);
-
-    if canvas_h <= 0 {
-        let _ = state.controller.SetBounds(WinRect {
-            left: 0,
-            top: 0,
-            right: client_w,
-            bottom: client_h,
-        });
-        let _ = SetWindowPos(
-            state.wry_hwnd.0,
-            std::ptr::null_mut(),
-            0,
-            0,
-            client_w,
-            client_h,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
-        );
-        let _ = state.controller.NotifyParentWindowPositionChanged();
-        state.last_width = 0;
-        state.last_canvas_height = 0;
-        state.last_y_offset = 0;
-        return;
-    }
-
-    let effective_canvas_h = canvas_h.max(client_h);
-    let size_changed =
-        state.last_width != client_w || state.last_canvas_height != effective_canvas_h;
-    if size_changed {
-        let _ = state.controller.SetBounds(WinRect {
-            left: 0,
-            top: 0,
-            right: client_w,
-            bottom: effective_canvas_h,
-        });
-        state.last_width = client_w;
-        state.last_canvas_height = effective_canvas_h;
-    }
-
-    let y_offset = client_h - effective_canvas_h;
-    if size_changed || state.last_y_offset != y_offset {
-        let mut flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOCOPYBITS;
-        if !size_changed {
-            flags |= SWP_NOSIZE;
-        }
-        let _ = SetWindowPos(
-            state.wry_hwnd.0,
-            std::ptr::null_mut(),
-            0,
-            y_offset,
-            client_w,
-            effective_canvas_h,
-            flags,
-        );
-        state.last_y_offset = y_offset;
-        let _ = state.controller.NotifyParentWindowPositionChanged();
-    }
-}
-
-#[cfg(target_os = "windows")]
-unsafe extern "system" fn webview_anchor_subclass_proc(
-    hwnd: windows::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-    uidsubclass: usize,
-    dwrefdata: usize,
-) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::LRESULT;
-    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SIZE_MINIMIZED, WM_NCDESTROY, WM_SIZE};
-
-    if dwrefdata == 0 {
-        return DefSubclassProc(hwnd, msg, wparam, lparam);
-    }
-
-    if msg == WM_NCDESTROY {
-        let _ = RemoveWindowSubclass(hwnd, Some(webview_anchor_subclass_proc), uidsubclass);
-        drop(Box::from_raw(dwrefdata as *mut WebviewSubclassData));
-        return DefSubclassProc(hwnd, msg, wparam, lparam);
-    }
-
-    if msg == WM_APP_SYNC_WEBVIEW_ANCHOR {
-        let state = &mut *(dwrefdata as *mut WebviewSubclassData);
-        let canvas_h = state.anchor.target_canvas_height_px.load(Ordering::SeqCst);
-        apply_webview_anchor_layout(hwnd, state, canvas_h);
-        return LRESULT(0);
-    }
-
-    if msg == WM_SIZE && wparam.0 != SIZE_MINIMIZED as usize {
-        let state = &mut *(dwrefdata as *mut WebviewSubclassData);
-        let canvas_h = state.anchor.target_canvas_height_px.load(Ordering::SeqCst);
-        if canvas_h > 0 {
-            apply_webview_anchor_layout(hwnd, state, canvas_h);
-            return LRESULT(0);
-        }
-        state.last_width = 0;
-        state.last_canvas_height = 0;
-        state.last_y_offset = 0;
-    }
-
-    DefSubclassProc(hwnd, msg, wparam, lparam)
-}
-
-#[cfg(target_os = "windows")]
-pub fn install_webview_canvas_anchor(window: &WebviewWindow) {
-    use windows::Win32::Foundation::HWND as WinHwnd;
-    use windows::Win32::UI::Shell::SetWindowSubclass;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_STYLE, WS_CLIPCHILDREN,
-    };
-
-    let Ok(parent_hwnd) = window.hwnd() else {
-        return;
-    };
-    let raw_parent = parent_hwnd.0 as isize;
-    let anchor = Arc::new(WebviewCanvasAnchor {
-        parent_hwnd: AtomicIsize::new(0),
-        target_canvas_height_px: AtomicI32::new(0),
-    });
-    window.app_handle().manage(anchor.clone());
-    sync_webview_canvas_anchor(window);
-
-    let anchor_for_webview = anchor;
-    let _ = window.with_webview(move |webview| unsafe {
-        let controller = webview.controller().clone();
-        let mut wry_hwnd = WinHwnd::default();
-        if controller.ParentWindow(&mut wry_hwnd).is_err() || wry_hwnd.0.is_null() {
-            return;
-        }
-        let parent_ptr = raw_parent as *mut core::ffi::c_void;
-        let style = GetWindowLongPtrW(parent_ptr, GWL_STYLE);
-        let _ = SetWindowLongPtrW(parent_ptr, GWL_STYLE, style | (WS_CLIPCHILDREN as isize));
-
-        let data = Box::new(WebviewSubclassData {
-            anchor: anchor_for_webview.clone(),
-            controller,
-            wry_hwnd,
-            last_width: 0,
-            last_canvas_height: 0,
-            last_y_offset: 0,
-        });
-        let raw_data = Box::into_raw(data);
-        if SetWindowSubclass(
-            WinHwnd(parent_ptr),
-            Some(webview_anchor_subclass_proc),
-            WEBVIEW_ANCHOR_SUBCLASS_ID,
-            raw_data as usize,
-        )
-        .as_bool()
-        {
-            anchor_for_webview
-                .parent_hwnd
-                .store(raw_parent, Ordering::SeqCst);
-            let initial_canvas = anchor_for_webview
-                .target_canvas_height_px
-                .load(Ordering::SeqCst);
-            if initial_canvas > 0 {
-                apply_webview_anchor_layout(WinHwnd(parent_ptr), &mut *raw_data, initial_canvas);
-            }
-        } else {
-            drop(Box::from_raw(raw_data));
-        }
-    });
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn install_webview_canvas_anchor(_window: &WebviewWindow) {}
-
-#[cfg(target_os = "windows")]
-pub fn sync_webview_canvas_anchor(window: &WebviewWindow) {
-    sync_webview_canvas_anchor_with_max(window, None);
-}
-
-#[cfg(not(target_os = "windows"))]
-pub fn sync_webview_canvas_anchor(_window: &WebviewWindow) {}
-
-#[cfg(target_os = "windows")]
-fn sync_webview_canvas_anchor_with_max(window: &WebviewWindow, known_maximum: Option<u32>) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
-
-    let app = window.app_handle();
-    let Some(anchor) = app.try_state::<Arc<WebviewCanvasAnchor>>() else {
-        return;
-    };
-    let floating = app
-        .try_state::<DesktopIntegration>()
-        .is_none_or(|integration| integration.is_floating());
-    let automatic = app
-        .try_state::<Arc<PanelResizeSession>>()
-        .is_some_and(|session| session.allows_automatic_fit());
-    let bottom_anchored =
-        !floating && automatic && matches!(panel_resize_edge(window), Ok(PanelResizeEdge::Top));
-
-    let desired_canvas_px = if bottom_anchored {
-        let max_logical = known_maximum.or_else(|| panel_maximum_height(window).ok());
-        let scale = window.scale_factor().ok();
-        match (max_logical, scale) {
-            (Some(max_logical), Some(scale)) => (f64::from(max_logical) * scale)
-                .round()
-                .clamp(1.0, f64::from(i32::MAX))
-                as i32,
-            _ => 0,
-        }
-    } else {
-        0
-    };
-
-    let previous = anchor
-        .target_canvas_height_px
-        .swap(desired_canvas_px, Ordering::SeqCst);
-    if previous != desired_canvas_px {
-        let raw_parent = anchor.parent_hwnd.load(Ordering::SeqCst);
-        if raw_parent != 0 {
-            unsafe {
-                let _ = SendMessageW(
-                    raw_parent as *mut core::ffi::c_void,
-                    WM_APP_SYNC_WEBVIEW_ANCHOR,
-                    0,
-                    0,
-                );
-            }
-        }
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn sync_webview_canvas_anchor_with_max(_window: &WebviewWindow, _known_maximum: Option<u32>) {}
 
 #[cfg(target_os = "windows")]
 fn resize_popup_anchored_with_width(
@@ -1068,9 +848,6 @@ fn resize_popup_anchored_with_width(
         && outer_size.height == anchored.height
     {
         return Ok(());
-    }
-    if (i64::from(inner_size.width) - (target_inner_width as i64)).abs() > 1 {
-        let _ = window.set_size(LogicalSize::new(width, f64::from(height)));
     }
     let result = unsafe {
         SetWindowPos(
@@ -1254,6 +1031,20 @@ mod tests {
         session.record(720);
         session.set_automatic().unwrap();
         session.finish(Some(720));
+        assert_eq!(session.mode(), PanelHeightMode::Automatic);
+        assert_eq!(storage.load_panel_height().unwrap(), None);
+    }
+
+    #[test]
+    fn accidental_grip_click_without_dragging_preserves_automatic_mode() {
+        let directory = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let session = PanelResizeSession::new(storage.clone());
+
+        assert_eq!(session.mode(), PanelHeightMode::Automatic);
+        session.begin(670).unwrap();
+        assert_eq!(session.mode(), PanelHeightMode::Manual);
+        session.finish(Some(670));
         assert_eq!(session.mode(), PanelHeightMode::Automatic);
         assert_eq!(storage.load_panel_height().unwrap(), None);
     }

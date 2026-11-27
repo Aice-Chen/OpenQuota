@@ -4,7 +4,6 @@
   import { formatMetricNumber, formatMetricValue } from './metricFormat';
   import { formatExpiryParts } from './pacing';
   import Icon from './Icon.svelte';
-  import { visibleViewportTop } from './panelSizing';
   import ResetCreditsDetail from './ResetCreditsDetail.svelte';
   import type { ValueMetric } from './types';
 
@@ -135,11 +134,7 @@
     const target = event.currentTarget as HTMLElement;
     const rect = target.getBoundingClientRect();
     const estimatedHeight = Math.min(72 + (metric?.expiriesAt.length ?? 0) * 34, 340);
-    const minTop = visibleViewportTop() + 8;
-    detailTop = Math.max(
-      minTop,
-      Math.min(rect.bottom + 7, window.innerHeight - estimatedHeight - 8),
-    );
+    detailTop = Math.max(8, Math.min(rect.bottom + 7, window.innerHeight - estimatedHeight - 8));
     showTimer = setTimeout(() => {
       detailOpen = true;
       showTimer = undefined;

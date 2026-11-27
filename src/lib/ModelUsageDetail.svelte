@@ -84,7 +84,7 @@
       z-index: 100;
       box-sizing: border-box;
       width: 280px;
-      max-height: calc(var(--visible-panel-height, 100vh) - 16px);
+      max-height: calc(100vh - 16px);
       padding: 14px;
       overflow-y: auto;
       border: 1px solid var(--separator);

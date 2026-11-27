@@ -480,7 +480,6 @@ pub fn run() {
                 {
                     app_warn!("window", "initial panel width could not be applied");
                 }
-                window::install_webview_canvas_anchor(&window);
                 if !floating_window {
                     webview_memory::set_inactive(&window, true);
                 }

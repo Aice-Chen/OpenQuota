@@ -38,28 +38,11 @@ export function createWindowController(options: WindowControllerOptions) {
     return shouldDeferPanelFit(options.screen(), options.refreshing());
   }
 
-  function syncPopoverLockedHeight(lockedHeight: number | null, visibleHeight?: number) {
-    if (typeof document === 'undefined') return;
-    if (visibleHeight !== undefined) {
-      document.documentElement.style.setProperty('--visible-panel-height', `${visibleHeight}px`);
-    }
-    const popover = document.querySelector<HTMLElement>('.popover');
-    if (!popover) return;
-    if (lockedHeight !== null) {
-      popover.style.setProperty('--panel-locked-height', `${lockedHeight}px`);
-    } else {
-      popover.style.removeProperty('--panel-locked-height');
-    }
-  }
-
   function cancelPendingResize() {
     if (typeof window === 'undefined') return;
     window.cancelAnimationFrame(resizeFrame);
     pendingResizeHeight = null;
     resizeGeneration += 1;
-    if (options.screen() !== 'settings') {
-      syncPopoverLockedHeight(null);
-    }
   }
 
   function refreshMonitor() {
@@ -123,16 +106,6 @@ export function createWindowController(options: WindowControllerOptions) {
     measureFrame = window.requestAnimationFrame(() => void fit());
   }
 
-  function fitFromObserver() {
-    if (typeof window === 'undefined') return;
-    if (contentMorphActive && cachedWorkAreaHeight !== null && !options.reordering()) {
-      window.cancelAnimationFrame(measureFrame);
-      void fit();
-      return;
-    }
-    scheduleFit();
-  }
-
   async function fit() {
     if (options.reordering()) return;
     const screen = options.screen();
@@ -165,8 +138,7 @@ export function createWindowController(options: WindowControllerOptions) {
       (footer?.offsetHeight ?? 0) +
       (dragger?.offsetHeight ?? 0) +
       chromeHeight;
-    const workAreaHeight =
-      cachedWorkAreaHeight !== null ? cachedWorkAreaHeight : await resolveWorkAreaHeight();
+    const workAreaHeight = await resolveWorkAreaHeight();
     const contentTarget = panelTargetHeight(idealHeight, workAreaHeight);
     if (screen === 'dashboard') dashboardBodyHeight = contentTarget - chromeHeight;
 
@@ -185,7 +157,6 @@ export function createWindowController(options: WindowControllerOptions) {
     if (options.reducedMotion() || contentMorphActive) {
       ++resizeGeneration;
       window.cancelAnimationFrame(resizeFrame);
-      syncPopoverLockedHeight(screen === 'settings' ? target : null, target);
       await resize(target);
       return;
     }
@@ -197,10 +168,7 @@ export function createWindowController(options: WindowControllerOptions) {
     }
     const generation = ++resizeGeneration;
     window.cancelAnimationFrame(resizeFrame);
-    if (Math.abs(current - target) < 1) {
-      syncPopoverLockedHeight(screen === 'settings' ? target : null, target);
-      return;
-    }
+    if (Math.abs(current - target) < 1) return;
 
     const started = performance.now();
     const motion = springMotion(false);
@@ -208,12 +176,7 @@ export function createWindowController(options: WindowControllerOptions) {
       if (generation !== resizeGeneration || !options.automatic()) return;
       const progress = Math.min(1, (time - started) / motion.duration);
       const eased = motion.easing(progress);
-      const nextHeight = Math.round(current + (target - current) * eased);
-      syncPopoverLockedHeight(
-        progress < 1 || options.screen() === 'settings' ? nextHeight : null,
-        nextHeight,
-      );
-      void resize(nextHeight);
+      void resize(Math.round(current + (target - current) * eased));
       if (progress < 1) resizeFrame = window.requestAnimationFrame(animate);
     };
     resizeFrame = window.requestAnimationFrame(animate);
@@ -240,7 +203,6 @@ export function createWindowController(options: WindowControllerOptions) {
 
   return {
     beginContentMorph,
-    fitFromObserver,
     invalidateDashboardHeight,
     refreshMonitor,
     requestImmediateFit,
@@ -252,12 +214,6 @@ export function createWindowController(options: WindowControllerOptions) {
       cachedWorkAreaHeight = null;
       window.cancelAnimationFrame(measureFrame);
       cancelPendingResize();
-      if (typeof document !== 'undefined') {
-        document.documentElement.style.removeProperty('--visible-panel-height');
-        document
-          .querySelector<HTMLElement>('.popover')
-          ?.style.removeProperty('--panel-locked-height');
-      }
     },
   };
 }

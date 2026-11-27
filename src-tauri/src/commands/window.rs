@@ -5,8 +5,8 @@ use crate::{
     window::{
         finish_native_panel_resize, fit_panel_to_content as fit_native_panel_to_content,
         hide_main_window, lock_native_panel_resize_axis, panel_resize_edge,
-        prepare_native_panel_resize, set_manual_panel_height, sync_webview_canvas_anchor,
-        PanelHeightMode, PanelResizeEdge, PanelResizeSession, MAIN_WINDOW,
+        prepare_native_panel_resize, set_manual_panel_height, PanelHeightMode, PanelResizeEdge,
+        PanelResizeSession, MAIN_WINDOW,
     },
 };
 
@@ -47,11 +47,7 @@ pub fn fit_panel_to_content(app: AppHandle, height: u32) -> Result<bool, String>
 #[tauri::command]
 pub fn set_panel_height_automatic(app: AppHandle) -> Result<(), String> {
     app.state::<std::sync::Arc<PanelResizeSession>>()
-        .set_automatic()?;
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        sync_webview_canvas_anchor(&window);
-    }
-    Ok(())
+        .set_automatic()
 }
 
 #[tauri::command]
