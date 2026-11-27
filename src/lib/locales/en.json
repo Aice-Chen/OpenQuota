@@ -149,8 +149,6 @@
   "minihub.dragHandle": "Drag to move",
   "minihub.openMainPanel": "Toggle OpenQuota panel",
   "minihub.switchAccount": "Switch account ({label})",
-  "minihub.resetAfter": "{duration} reset",
-  "minihub.resetsSoon": "Resets soon",
   "minihub.empty": "No active providers",
   "minihub.error": "Unavailable",
   "settings.panelHeight": "Panel Height",

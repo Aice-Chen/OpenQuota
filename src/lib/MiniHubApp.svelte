@@ -32,15 +32,11 @@
   let hoveredId = $state<string | null>(null);
   let pinnedId = $state<string | null>(null);
   let manualAccountIds = $state<Record<string, string>>({});
-  let deltaByAccount = $state<Record<string, number>>({});
   let windowExpanded = false;
   let collapseTimer: ReturnType<typeof setTimeout> | undefined;
   let dragCleanup: (() => void) | null = null;
   let suppressClickUntil = 0;
   let podElement = $state<HTMLElement>();
-
-  const previousPercents: Record<string, number> = {};
-  const deltaTimers: Record<string, ReturnType<typeof setTimeout>> = {};
 
   const resolvedDark = $derived.by(() => {
     const pref = settingsState?.settings.theme ?? 'system';
@@ -76,72 +72,65 @@
   });
 
   $effect(() => {
-    // Re-sync layout whenever the set of visible items or language changes.
-    void items.length;
+    // Re-sync intrinsic bounds whenever items, quota rows, or locale change.
+    void items;
     void i18n.locale;
     void tick().then(() => syncBounds(windowExpanded));
   });
 
-  function recordQuotaDeltas(nextState: UsageViewState) {
-    if (!settingsState) return;
-    const projected = buildMiniHubItems(
-      settingsState.settings,
-      nextState,
-      catalog,
-      manualAccountIds,
-      now,
-      !resolvedDark,
-    );
-    for (const item of projected) {
-      if (item.remainingPercent === null) continue;
-      const key = item.selectedAccountId;
-      const prev = previousPercents[key];
-      previousPercents[key] = item.remainingPercent;
-      if (prev !== undefined && item.remainingPercent < prev) {
-        const drop = item.remainingPercent - prev;
-        deltaByAccount = { ...deltaByAccount, [key]: drop };
-        const existingTimer = deltaTimers[key];
-        if (existingTimer) clearTimeout(existingTimer);
-        deltaTimers[key] = setTimeout(() => {
-          const copy = { ...deltaByAccount };
-          delete copy[key];
-          deltaByAccount = copy;
-          delete deltaTimers[key];
-        }, 3200);
-      }
+  function computeIntrinsicPodBounds(
+    pod: HTMLElement | undefined,
+    itemCount: number,
+  ): { collapsedWidth: number; maxExpandedWidth: number; height: number } {
+    if (!pod) {
+      return { collapsedWidth: 236, maxExpandedWidth: 380, height: 66 };
     }
-  }
+    // Sum intrinsic widths of non-drawer elements so Flexbox viewport width can never crush measurement.
+    const podPadX = 12; // 6px left + 6px right
+    const gripWidth = 12;
+    const dividerWidth = 5; // 1px width + 2px left/right margin
+    const expandBtnWidth = 26;
+    const dialCollapsedWidth = 46; // 38px dial + 4px left/right unit padding
+    const childCount = pod.children.length;
+    const totalGaps = Math.max(0, childCount - 1) * 2;
 
-  function measurePodBounds(): {
-    collapsedWidth: number;
-    maxExpandedWidth: number;
-    height: number;
-  } {
-    if (!podElement) {
-      return { collapsedWidth: 220, maxExpandedWidth: 360, height: 64 };
+    let middleCollapsed: number;
+    if (itemCount > 0) {
+      middleCollapsed = itemCount * dialCollapsedWidth;
+    } else {
+      const emptyEl = pod.querySelector<HTMLElement>('.mh-empty');
+      middleCollapsed = emptyEl ? Math.ceil(emptyEl.scrollWidth) + 16 : 96;
     }
-    const drawers = Array.from(podElement.querySelectorAll<HTMLElement>('.unit-drawer'));
-    const openDrawerOccupied = drawers.reduce((sum, el) => {
-      const style = window.getComputedStyle(el);
-      const ml = Number.parseFloat(style.marginLeft) || 0;
-      return sum + el.offsetWidth + ml;
-    }, 0);
-    const basePodWidth = Math.max(96, podElement.offsetWidth - openDrawerOccupied);
-    const inners = Array.from(podElement.querySelectorAll<HTMLElement>('.drawer-inner'));
+
+    const basePodWidth =
+      podPadX + gripWidth + middleCollapsed + dividerWidth + expandBtnWidth + totalGaps;
+
+    const inners = Array.from(pod.querySelectorAll<HTMLElement>('.drawer-inner'));
     const maxDrawerExtra = inners.reduce((max, el) => {
-      return Math.max(max, Math.min(188, el.offsetWidth) + 13);
+      const rectWidth = el.getBoundingClientRect().width;
+      const rawWidth = Math.ceil(Math.max(el.scrollWidth, rectWidth));
+      // 7px margin-left + 6px padding-right + 3px subpixel rounding safety
+      return Math.max(max, rawWidth + 16);
     }, 0);
-    const shadowPadX = 24;
-    const shadowPadY = 18;
-    const collapsedWidth = Math.ceil(basePodWidth + shadowPadX);
-    const maxExpandedWidth = Math.ceil(basePodWidth + maxDrawerExtra + shadowPadX);
-    const height = Math.ceil(Math.max(46, podElement.offsetHeight) + shadowPadY);
-    return { collapsedWidth, maxExpandedWidth, height };
+
+    const shadowPadX = 28; // 14px left + 14px right viewport padding for shadow
+    const expandedBufferX = maxDrawerExtra > 0 ? 10 : 0;
+    const shadowPadY = 20;
+    const podHeight = Math.max(46, Math.ceil(pod.getBoundingClientRect().height || 46));
+
+    return {
+      collapsedWidth: Math.ceil(basePodWidth + shadowPadX),
+      maxExpandedWidth: Math.ceil(basePodWidth + maxDrawerExtra + shadowPadX + expandedBufferX),
+      height: Math.ceil(podHeight + shadowPadY),
+    };
   }
 
   function syncBounds(expanded: boolean) {
     if (!('__TAURI_INTERNALS__' in window)) return;
-    const { collapsedWidth, maxExpandedWidth, height } = measurePodBounds();
+    const { collapsedWidth, maxExpandedWidth, height } = computeIntrinsicPodBounds(
+      podElement,
+      items.length,
+    );
     windowExpanded = expanded;
     void syncMiniHubLayout(collapsedWidth, maxExpandedWidth, height, expanded)
       .then((edge) => {
@@ -155,9 +144,7 @@
       clearTimeout(collapseTimer);
       collapseTimer = undefined;
     }
-    if (!windowExpanded) {
-      syncBounds(true);
-    }
+    syncBounds(true);
   }
 
   function scheduleWindowCollapse() {
@@ -173,7 +160,7 @@
   }
 
   function handlePodMouseEnter() {
-    if (items.length > 0) {
+    if (items.length > 0 && !windowExpanded) {
       expandWindowNow();
     }
   }
@@ -185,7 +172,9 @@
 
   function handleDialEnter(id: string) {
     hoveredId = id;
-    expandWindowNow();
+    if (!windowExpanded) {
+      expandWindowNow();
+    }
   }
 
   function toggleDialPin(id: string) {
@@ -298,45 +287,20 @@
 
     const clock = window.setInterval(() => (now = Date.now()), 30_000);
     const listeners = createListenerRegistry(() => undefined);
-    listeners.add(
-      onUsageState((state) => {
-        recordQuotaDeltas(state);
-        viewState = state;
-      }),
-    );
-    listeners.add(
-      onSettingsState((state) => {
-        settingsState = state;
-      }),
-    );
+    listeners.add(onUsageState((state) => (viewState = state)));
+    listeners.add(onSettingsState((state) => (settingsState = state)));
     listeners.add(
       onCatalogState((nextCatalog) => {
         catalog = new ProviderCatalogIndex(nextCatalog);
       }),
     );
-    listeners.add(
-      onMiniHubAnchorChanged((edge) => {
-        anchorEdge = edge;
-      }),
-    );
+    listeners.add(onMiniHubAnchorChanged((edge) => (anchorEdge = edge)));
 
     void getBootstrapState()
       .then(async (bootstrap) => {
         catalog = new ProviderCatalogIndex(bootstrap.catalog);
         settingsState = bootstrap.settings;
         viewState = bootstrap.usage;
-        for (const item of buildMiniHubItems(
-          bootstrap.settings.settings,
-          bootstrap.usage,
-          catalog,
-          manualAccountIds,
-          now,
-          !resolvedDark,
-        )) {
-          if (item.remainingPercent !== null) {
-            previousPercents[item.selectedAccountId] = item.remainingPercent;
-          }
-        }
         await tick();
         syncBounds(false);
       })
@@ -345,10 +309,6 @@
     return () => {
       clearPendingDrag();
       if (collapseTimer) clearTimeout(collapseTimer);
-      for (const key of Object.keys(deltaTimers)) {
-        clearTimeout(deltaTimers[key]);
-        delete deltaTimers[key];
-      }
       window.clearInterval(clock);
       window.removeEventListener('blur', handleBlur);
       darkQuery.removeEventListener('change', onDarkChange);
@@ -395,12 +355,12 @@
       {#each items as item (item.id)}
         {@const isOpen = hoveredId === item.id || pinnedId === item.id}
         {@const isPinned = pinnedId === item.id}
-        {@const delta = deltaByAccount[item.selectedAccountId]}
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <div
           class="dial-unit"
           class:is-open={isOpen}
           class:is-pinned={isPinned}
+          aria-label={item.ariaName}
           onmouseenter={() => handleDialEnter(item.id)}
           onclick={() => toggleDialPin(item.id)}
         >
@@ -439,25 +399,56 @@
 
           <div class="unit-drawer" aria-hidden={!isOpen}>
             <div class="drawer-inner">
-              <div class="drawer-top">
-                <span class="drawer-name">{item.displayName}</span>
-                {#if item.activeAccountLabel}
-                  <button
-                    type="button"
-                    class="mh-account-pill"
-                    title={t('minihub.switchAccount', { label: item.activeAccountLabel })}
-                    aria-label={t('minihub.switchAccount', { label: item.activeAccountLabel })}
-                    onclick={(event) => cycleAccount(event, item.id)}
-                  >
-                    <span>{item.activeAccountLabel}</span>
-                    <span class="mh-account-pill__arrow" aria-hidden="true">↻</span>
-                  </button>
-                {/if}
-                {#if delta !== undefined}
-                  <span class="mh-delta">{delta}%</span>
-                {/if}
-              </div>
-              <div class="drawer-sub">{item.sublineText}</div>
+              {#if item.rows.length >= 2}
+                <div class="drawer-grid">
+                  {#each item.rows as row (row.id)}
+                    <span
+                      class="grid-label"
+                      class:is-locked={row.locked}
+                      class:is-warning={!row.locked && row.severity === 'warning'}
+                      class:is-critical={!row.locked && row.severity === 'critical'}
+                      >{row.shortLabel}</span
+                    >
+                    <span class="mini-bar-track" class:is-locked={row.locked}>
+                      <span
+                        class="mini-bar-fill"
+                        style:width={`${row.remainingPercent}%`}
+                        style:background={row.barColor}
+                      ></span>
+                    </span>
+                    <span
+                      class="grid-time"
+                      class:is-locked={row.locked}
+                      class:is-warning={!row.locked && row.severity === 'warning'}
+                      class:is-critical={!row.locked && row.severity === 'critical'}
+                      >{row.resetToken}</span
+                    >
+                  {/each}
+                </div>
+              {:else if item.rows.length === 1}
+                {@const single = item.rows[0]}
+                <span class="drawer-single">
+                  <span>{single.shortLabel}</span>
+                  {#if single.resetToken}
+                    <span class="drawer-dot" aria-hidden="true">·</span>
+                    <span>{single.resetToken}</span>
+                  {/if}
+                </span>
+              {:else if item.fallbackText}
+                <span class="drawer-single">{item.fallbackText}</span>
+              {/if}
+
+              {#if item.activeAccountLabel}
+                <button
+                  type="button"
+                  class="mh-account-pill"
+                  title={t('minihub.switchAccount', { label: item.activeAccountLabel })}
+                  aria-label={t('minihub.switchAccount', { label: item.activeAccountLabel })}
+                  onclick={(event) => cycleAccount(event, item.id)}
+                >
+                  {item.activeAccountLabel}
+                </button>
+              {/if}
             </div>
           </div>
         </div>
@@ -484,7 +475,7 @@
     display: flex;
     align-items: center;
     justify-content: flex-start;
-    padding: 9px 12px;
+    padding: 9px 14px;
     background: transparent;
     font-family: var(--font-sans);
     font-variant-numeric: tabular-nums;
@@ -509,8 +500,8 @@
     --mh-dial-ring: inset 0 1px 1px rgba(255, 255, 255, 0.06), 0 1px 2px rgba(0, 0, 0, 0.24);
     --mh-hover: rgba(255, 255, 255, 0.065);
     --mh-pinned: rgba(255, 255, 255, 0.09);
-    --mh-pill-bg: rgba(255, 255, 255, 0.085);
-    --mh-pill-hover: rgba(255, 255, 255, 0.16);
+    --mh-pill-bg: rgba(255, 255, 255, 0.09);
+    --mh-pill-hover: rgba(255, 255, 255, 0.165);
     --mh-text: #f4f4f6;
     --mh-num: #e8e8ed;
     --mh-sec: #9ca3af;
@@ -548,6 +539,8 @@
 
   .minihub-pod {
     display: inline-flex;
+    flex: 0 0 auto;
+    width: max-content;
     align-items: center;
     gap: 2px;
     padding: 4px 6px;
@@ -560,6 +553,7 @@
   .mh-drag-grip {
     width: 12px;
     height: 26px;
+    flex: 0 0 auto;
     display: grid;
     place-items: center;
     color: var(--mh-muted);
@@ -578,6 +572,7 @@
 
   .mh-empty {
     display: inline-flex;
+    flex: 0 0 auto;
     align-items: center;
     gap: 6px;
     height: 34px;
@@ -598,6 +593,7 @@
 
   .dial-unit {
     display: inline-flex;
+    flex: 0 0 auto;
     align-items: center;
     padding: 3px 4px;
     border-radius: 999px;
@@ -623,7 +619,7 @@
     border-radius: 999px;
     background: var(--mh-dial-well);
     box-shadow: var(--mh-dial-ring);
-    flex-shrink: 0;
+    flex: 0 0 auto;
   }
 
   .dial-svg {
@@ -678,38 +674,92 @@
   }
 
   .dial-unit.is-open .unit-drawer {
-    max-width: 188px;
+    max-width: 240px;
     opacity: 1;
     margin-left: 7px;
     padding-right: 6px;
   }
 
   .drawer-inner {
-    width: max-content;
-    max-width: 188px;
-  }
-
-  .drawer-top {
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 5px;
-    line-height: 15px;
+    width: max-content;
   }
 
-  .drawer-name {
-    font-size: 12px;
+  .drawer-grid {
+    display: grid;
+    grid-template-columns: auto 34px auto;
+    align-items: center;
+    column-gap: 6px;
+    row-gap: 3px;
+    font-size: 10.5px;
+    line-height: 13px;
+  }
+
+  .grid-label {
+    color: var(--mh-sec);
+    font-weight: 500;
+  }
+
+  .grid-time {
+    color: var(--mh-sec);
+  }
+
+  .grid-label.is-warning,
+  .grid-time.is-warning {
+    color: var(--mh-amber);
     font-weight: 600;
-    color: var(--mh-text);
+  }
+
+  .grid-label.is-critical,
+  .grid-time.is-critical {
+    color: var(--mh-red);
+    font-weight: 600;
+  }
+
+  .grid-label.is-locked,
+  .grid-time.is-locked,
+  .mini-bar-track.is-locked {
+    opacity: 0.38;
+  }
+
+  .mini-bar-track {
+    width: 34px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--mh-track);
     overflow: hidden;
-    text-overflow: ellipsis;
+    flex-shrink: 0;
+  }
+
+  .mini-bar-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    transition:
+      width 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      background-color 180ms ease;
+  }
+
+  .drawer-single {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    line-height: 15px;
+    color: var(--mh-sec);
+  }
+
+  .drawer-dot {
+    opacity: 0.55;
   }
 
   .mh-account-pill {
     display: inline-flex;
     align-items: center;
-    gap: 2.5px;
-    height: 15px;
+    height: 16px;
     padding: 0 5.5px;
+    margin-left: 6px;
     border: 0;
     border-radius: 999px;
     background: var(--mh-pill-bg);
@@ -718,6 +768,7 @@
     font-weight: 500;
     line-height: 1;
     cursor: pointer;
+    flex-shrink: 0;
     transition:
       background-color 140ms ease,
       color 140ms ease;
@@ -728,39 +779,12 @@
     color: var(--mh-text);
   }
 
-  .mh-account-pill__arrow {
-    font-size: 9px;
-    opacity: 0.68;
-  }
-
-  .mh-delta {
-    display: inline-flex;
-    align-items: center;
-    height: 15px;
-    padding: 0 4.5px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 600;
-    line-height: 1;
-    color: var(--mh-amber);
-    background: color-mix(in srgb, var(--mh-amber) 16%, transparent);
-  }
-
-  .drawer-sub {
-    margin-top: 1px;
-    font-size: 10.5px;
-    line-height: 14px;
-    color: var(--mh-sec);
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
   .mh-divider {
     width: 1px;
     height: 18px;
     margin: 0 2px;
     background: var(--mh-divider);
-    flex-shrink: 0;
+    flex: 0 0 auto;
   }
 
   .mh-expand-btn {
@@ -773,7 +797,7 @@
     background: transparent;
     color: var(--mh-sec);
     cursor: pointer;
-    flex-shrink: 0;
+    flex: 0 0 auto;
     transition:
       background-color 140ms ease,
       color 140ms ease;
@@ -785,7 +809,8 @@
   }
 
   :global(html[data-reduced-motion]) .dial-arc,
-  :global(html[data-reduced-motion]) .unit-drawer {
+  :global(html[data-reduced-motion]) .unit-drawer,
+  :global(html[data-reduced-motion]) .mini-bar-fill {
     transition: none;
   }
 </style>

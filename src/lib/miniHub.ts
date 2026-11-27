@@ -74,10 +74,27 @@ const LIGHT_BRAND_RING_COLORS: Record<string, string> = {
   zai: '#2563eb',
 };
 
+const SHORT_QUOTA_LABELS: Record<string, string> = {
+  session: '5h',
+  '5-hour': '5h',
+  weekly: 'Week',
+  'this week': 'Week',
+  monthly: 'Month',
+  'this month': 'Month',
+  daily: 'Day',
+  'claude weekly': 'Claude·W',
+  'spark weekly': 'Spark·W',
+};
+
 export function miniHubBrandColor(providerId: string, isLight: boolean): string {
   const family = providerFamily(providerId);
   const table = isLight ? LIGHT_BRAND_RING_COLORS : DARK_BRAND_RING_COLORS;
   return table[family] ?? (isLight ? '#1689ef' : '#2997ff');
+}
+
+export function miniHubShortQuotaLabel(label: string): string {
+  const normalized = label.trim().toLowerCase();
+  return SHORT_QUOTA_LABELS[normalized] ?? translateMetricLabel(label);
 }
 
 export function formatMiniHubCompactDuration(remainingSeconds: number): string {
@@ -96,27 +113,26 @@ export function formatMiniHubCompactDuration(remainingSeconds: number): string {
   return days < 7 && hours > 0 ? `${days}d ${hours}h` : `${days}d`;
 }
 
-export function formatMiniHubResetLabel(
+export function formatMiniHubResetToken(
   quota: QuotaWindow,
   isSessionWindow: boolean,
   now: number,
-): string | null {
+): string {
   if (isFreshSessionWindow(quota, now, isSessionWindow)) {
-    return t('quota.notStarted');
+    return '—';
   }
   if (!quota.resetsAt) {
-    return null;
+    return '';
   }
   const target = Date.parse(quota.resetsAt);
   if (!Number.isFinite(target)) {
-    return null;
+    return '';
   }
   const diffSeconds = Math.max(0, Math.floor((target - now) / 1000));
   if (diffSeconds < 60) {
-    return t('minihub.resetsSoon');
+    return '<1m';
   }
-  const duration = formatMiniHubCompactDuration(diffSeconds);
-  return t('minihub.resetAfter', { duration });
+  return formatMiniHubCompactDuration(diffSeconds);
 }
 
 export interface SelectedMiniHubQuota {
@@ -125,48 +141,77 @@ export interface SelectedMiniHubQuota {
   shortLabel: string;
 }
 
-export function selectPrimaryMiniHubQuota(
+export function selectMiniHubQuotas(
   provider: ProviderLayout,
   snapshot: ProviderSnapshot,
   catalog: ProviderCatalogIndex,
-): SelectedMiniHubQuota | null {
+): SelectedMiniHubQuota[] {
   if (snapshot.quotas.length === 0) {
-    return null;
+    return [];
   }
   const byId = new Map(snapshot.quotas.map((q) => [q.id, q]));
   const enabledMetrics = provider.metrics.filter((m) => m.enabled);
-  const orderedCandidates = [
+  const primaryLayouts = [
     ...enabledMetrics.filter((m) => m.pinned),
     ...enabledMetrics.filter((m) => !m.pinned && m.section === 'alwaysVisible'),
-    ...enabledMetrics.filter((m) => !m.pinned && m.section !== 'alwaysVisible'),
   ];
 
-  for (const layout of orderedCandidates) {
-    const def = catalog.metric(layout.id);
-    if (!def) continue;
-    if (def.source.kind === 'quota' || def.source.kind === 'quotaOrValue') {
-      const matched = byId.get(def.source.sourceId);
-      if (matched) {
-        return {
-          quota: matched,
-          isSessionWindow: def.source.sessionWindow,
-          shortLabel: translateMetricLabel(matched.label),
-        };
+  const collectFrom = (layouts: typeof enabledMetrics): SelectedMiniHubQuota[] => {
+    const result: SelectedMiniHubQuota[] = [];
+    const seenSourceIds = new Set<string>();
+    for (const layout of layouts) {
+      if (result.length >= 2) break;
+      const def = catalog.metric(layout.id);
+      if (!def) continue;
+      if (def.source.kind === 'quota' || def.source.kind === 'quotaOrValue') {
+        if (seenSourceIds.has(def.source.sourceId)) continue;
+        const matched = byId.get(def.source.sourceId);
+        if (matched) {
+          seenSourceIds.add(def.source.sourceId);
+          result.push({
+            quota: matched,
+            isSessionWindow: def.source.sessionWindow,
+            shortLabel: miniHubShortQuotaLabel(matched.label),
+          });
+        }
       }
     }
+    return result;
+  };
+
+  const primaryMatched = collectFrom(primaryLayouts);
+  if (primaryMatched.length > 0) {
+    return primaryMatched;
   }
 
-  const fallback = snapshot.quotas[0];
-  return {
-    quota: fallback,
+  const fallbackMatched = collectFrom(
+    enabledMetrics.filter((m) => !m.pinned && m.section !== 'alwaysVisible'),
+  );
+  if (fallbackMatched.length > 0) {
+    return fallbackMatched;
+  }
+
+  return snapshot.quotas.slice(0, 2).map((q) => ({
+    quota: q,
     isSessionWindow: false,
-    shortLabel: translateMetricLabel(fallback.label),
-  };
+    shortLabel: miniHubShortQuotaLabel(q.label),
+  }));
+}
+
+export interface MiniHubQuotaRow {
+  id: string;
+  shortLabel: string;
+  remainingPercent: number;
+  periodSeconds: number;
+  severity: QuotaBarSeverity;
+  barColor: string;
+  resetToken: string;
+  locked: boolean;
 }
 
 export interface MiniHubDialItem {
   id: string;
-  displayName: string;
+  ariaName: string;
   selectedAccountId: string;
   capsules: AccountCapsuleInfo[];
   activeAccountLabel: string | null;
@@ -175,8 +220,20 @@ export interface MiniHubDialItem {
   severity: QuotaBarSeverity;
   ringColor: string;
   arcFillDashArray: string;
-  sublineText: string;
+  rows: MiniHubQuotaRow[];
+  fallbackText: string | null;
   refreshing: boolean;
+}
+
+function colorForSeverity(severity: QuotaBarSeverity, brandColor: string): string {
+  if (severity === 'critical') return 'var(--mh-red)';
+  if (severity === 'warning') return 'var(--mh-amber)';
+  return brandColor;
+}
+
+function remainingPercentOf(quota: QuotaWindow): number {
+  const used = Math.min(100, Math.max(0, quota.usedPercent));
+  return Math.round(Math.max(0, 100 - used));
 }
 
 export function buildMiniHubItems(
@@ -190,12 +247,13 @@ export function buildMiniHubItems(
   const families = familyPrimaryProviders(settings, catalog, true);
 
   return families.map((provider) => {
-    const displayName = catalog.displayName(provider.id, settings.providerNames);
+    const ariaName = catalog.displayName(provider.id, settings.providerNames);
+    const brandColor = miniHubBrandColor(provider.id, isLight);
     const familyAccounts = familyAccountLayouts(settings, catalog, provider.id, true);
     const capsules = buildFamilyAccountCapsules(
       familyAccounts,
       provider,
-      displayName,
+      ariaName,
       settings,
       viewState,
       catalog,
@@ -214,22 +272,23 @@ export function buildMiniHubItems(
     const activeCapsule = capsules.find((c) => c.id === selectedAccountId);
     const activeAccountLabel = capsules.length > 1 ? (activeCapsule?.label ?? null) : null;
 
-    const primary = selectPrimaryMiniHubQuota(provider, snapshot, catalog);
-    if (!primary) {
+    const selectedQuotas = selectMiniHubQuotas(provider, snapshot, catalog);
+    if (selectedQuotas.length === 0) {
       const hasError = Boolean(state?.error && !state?.snapshot);
       const severity: QuotaBarSeverity = hasError ? 'warning' : 'normal';
       return {
         id: provider.id,
-        displayName,
+        ariaName,
         selectedAccountId,
         capsules,
         activeAccountLabel,
         remainingPercent: null,
         dialNumber: refreshing && !state?.snapshot ? '…' : hasError ? '!' : '—',
         severity,
-        ringColor: hasError ? 'var(--mh-amber)' : miniHubBrandColor(provider.id, isLight),
+        ringColor: hasError ? 'var(--mh-amber)' : brandColor,
         arcFillDashArray: `0 ${MINIHUB_ARC_GAP_CAPACITY}`,
-        sublineText:
+        rows: [],
+        fallbackText:
           refreshing && !state?.snapshot
             ? t('dashboard.refreshing')
             : hasError
@@ -239,22 +298,60 @@ export function buildMiniHubItems(
       };
     }
 
-    const used = Math.min(100, Math.max(0, primary.quota.usedPercent));
-    const remainingPercent = Math.round(Math.max(0, 100 - used));
-    const severity = quotaBarSeverity(primary.quota);
-    const ringColor =
-      severity === 'critical'
-        ? 'var(--mh-red)'
-        : severity === 'warning'
-          ? 'var(--mh-amber)'
-          : miniHubBrandColor(provider.id, isLight);
+    const baseRows = selectedQuotas.map((entry) => {
+      const remainingPercent = remainingPercentOf(entry.quota);
+      const severity = quotaBarSeverity(entry.quota);
+      return {
+        id: entry.quota.id,
+        shortLabel: entry.shortLabel,
+        remainingPercent,
+        periodSeconds: entry.quota.periodSeconds,
+        severity,
+        resetToken: formatMiniHubResetToken(entry.quota, entry.isSessionWindow, now),
+      };
+    });
+
+    const rows: MiniHubQuotaRow[] = baseRows.map((current, index) => {
+      const lockedByLongerCap = baseRows.some(
+        (other, otherIdx) =>
+          otherIdx !== index &&
+          other.remainingPercent === 0 &&
+          other.periodSeconds > current.periodSeconds,
+      );
+      return {
+        ...current,
+        locked: lockedByLongerCap,
+        barColor: lockedByLongerCap
+          ? 'var(--mh-muted)'
+          : colorForSeverity(current.severity, brandColor),
+      };
+    });
+
+    // Scheme 1 dial takeover rule:
+    // 1. If any primary window hit 0%, effective usable quota is 0 (critical).
+    // 2. If secondary/longer window is in warning/critical (<= 25%) and lower than primary, dial takes over.
+    // 3. Otherwise dial tracks primary short window (rows[0]).
+    let activeDialRow = rows[0];
+    if (rows.length >= 2) {
+      const exhaustedRow = rows.find((r) => r.remainingPercent === 0);
+      if (exhaustedRow) {
+        activeDialRow = exhaustedRow;
+      } else if (
+        rows[1].remainingPercent <= 25 &&
+        rows[1].remainingPercent < rows[0].remainingPercent
+      ) {
+        activeDialRow = rows[1];
+      }
+    }
+
+    const remainingPercent = activeDialRow.remainingPercent;
+    const severity = activeDialRow.severity;
+    const ringColor = colorForSeverity(severity, brandColor);
     const fillLength = ((MINIHUB_ARC_SWEEP_LENGTH * remainingPercent) / 100).toFixed(2);
-    const resetLabel = formatMiniHubResetLabel(primary.quota, primary.isSessionWindow, now);
-    const sublineText = resetLabel ? `${primary.shortLabel} · ${resetLabel}` : primary.shortLabel;
 
     return {
       id: provider.id,
-      displayName,
+      ariaName,
       selectedAccountId,
       capsules,
       activeAccountLabel,
@@ -263,7 +360,8 @@ export function buildMiniHubItems(
       severity,
       ringColor,
       arcFillDashArray: `${fillLength} ${MINIHUB_ARC_GAP_CAPACITY}`,
-      sublineText,
+      rows,
+      fallbackText: null,
       refreshing,
     };
   });

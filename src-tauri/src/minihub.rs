@@ -17,8 +17,8 @@ use tauri::{
 use crate::{models::ThemePreference, storage::Storage};
 
 pub const MINIHUB_WINDOW: &str = "minihub";
-const MINIHUB_DEFAULT_WIDTH: f64 = 240.0;
-const MINIHUB_DEFAULT_HEIGHT: f64 = 64.0;
+const MINIHUB_DEFAULT_WIDTH: f64 = 320.0;
+const MINIHUB_DEFAULT_HEIGHT: f64 = 66.0;
 const MINIHUB_POSITION_SAVE_DELAY: Duration = Duration::from_millis(120);
 const MINIHUB_DEFAULT_RIGHT_MARGIN: f64 = 20.0;
 const MINIHUB_DEFAULT_TOP_MARGIN: f64 = 52.0;
@@ -354,10 +354,19 @@ pub fn sync_minihub_layout(
         .ok()
         .filter(|value| *value > 0.0)
         .unwrap_or(1.0);
-    let collapsed_px = (collapsed_width.max(64.0) * scale).round() as u32;
-    let max_expanded_px =
-        (max_expanded_width.max(collapsed_width).max(64.0) * scale).round() as u32;
-    let height_px = (height.max(36.0) * scale).round() as u32;
+    let (width_overhead, height_overhead) = match (window.outer_size(), window.inner_size()) {
+        (Ok(outer), Ok(inner)) => (
+            outer.width.saturating_sub(inner.width),
+            outer.height.saturating_sub(inner.height),
+        ),
+        _ => (0, 0),
+    };
+    let collapsed_px =
+        ((collapsed_width.max(64.0) * scale).ceil() as u32).saturating_add(width_overhead);
+    let max_expanded_px = ((max_expanded_width.max(collapsed_width).max(64.0) * scale).ceil()
+        as u32)
+        .saturating_add(width_overhead);
+    let height_px = ((height.max(36.0) * scale).ceil() as u32).saturating_add(height_overhead);
     let target_width_px = if expanded {
         max_expanded_px
     } else {

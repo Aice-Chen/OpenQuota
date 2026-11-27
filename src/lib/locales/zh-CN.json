@@ -149,8 +149,6 @@
   "minihub.dragHandle": "按住拖动位置",
   "minihub.openMainPanel": "打开或收起主面板",
   "minihub.switchAccount": "切换账号（当前：{label}）",
-  "minihub.resetAfter": "{duration} 重置",
-  "minihub.resetsSoon": "即将重置",
   "minihub.empty": "暂无已启用服务",
   "minihub.error": "读取失败",
   "settings.panelHeight": "面板高度",
