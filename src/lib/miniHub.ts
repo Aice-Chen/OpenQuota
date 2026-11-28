@@ -77,11 +77,15 @@ const LIGHT_BRAND_RING_COLORS: Record<string, string> = {
 const SHORT_QUOTA_LABELS: Record<string, string> = {
   session: '5h',
   '5-hour': '5h',
+  '5h': '5h',
   weekly: 'Week',
+  week: 'Week',
   'this week': 'Week',
   monthly: 'Month',
+  month: 'Month',
   'this month': 'Month',
   daily: 'Day',
+  day: 'Day',
   'claude weekly': 'Claude·W',
   'spark weekly': 'Spark·W',
 };
@@ -92,9 +96,22 @@ export function miniHubBrandColor(providerId: string, isLight: boolean): string 
   return table[family] ?? (isLight ? '#1689ef' : '#2997ff');
 }
 
-export function miniHubShortQuotaLabel(label: string): string {
-  const normalized = label.trim().toLowerCase();
-  return SHORT_QUOTA_LABELS[normalized] ?? translateMetricLabel(label);
+export function miniHubShortQuotaLabel(label: string, providerId?: string): string {
+  const trimmed = label.trim();
+  const normalized = trimmed.toLowerCase();
+  const direct = SHORT_QUOTA_LABELS[normalized];
+  if (direct) {
+    return direct;
+  }
+  if (providerId) {
+    const family = providerFamily(providerId).toLowerCase();
+    const sepMatch = /^([^·]+?)\s*·\s*(.+)$/.exec(trimmed);
+    if (sepMatch && sepMatch[1].trim().toLowerCase() === family) {
+      const rest = sepMatch[2].trim();
+      return SHORT_QUOTA_LABELS[rest.toLowerCase()] ?? translateMetricLabel(rest);
+    }
+  }
+  return translateMetricLabel(trimmed);
 }
 
 export function formatMiniHubCompactDuration(remainingSeconds: number): string {
@@ -171,7 +188,7 @@ export function selectMiniHubQuotas(
           result.push({
             quota: matched,
             isSessionWindow: def.source.sessionWindow,
-            shortLabel: miniHubShortQuotaLabel(matched.label),
+            shortLabel: miniHubShortQuotaLabel(matched.label, provider.id),
           });
         }
       }
@@ -194,7 +211,7 @@ export function selectMiniHubQuotas(
   return snapshot.quotas.slice(0, 2).map((q) => ({
     quota: q,
     isSessionWindow: false,
-    shortLabel: miniHubShortQuotaLabel(q.label),
+    shortLabel: miniHubShortQuotaLabel(q.label, provider.id),
   }));
 }
 

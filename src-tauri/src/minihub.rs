@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Sender},
         Arc, Mutex,
     },
@@ -18,7 +18,7 @@ use crate::{models::ThemePreference, storage::Storage};
 
 pub const MINIHUB_WINDOW: &str = "minihub";
 const MINIHUB_DEFAULT_WIDTH: f64 = 320.0;
-const MINIHUB_DEFAULT_HEIGHT: f64 = 66.0;
+const MINIHUB_DEFAULT_HEIGHT: f64 = 68.0;
 const MINIHUB_POSITION_SAVE_DELAY: Duration = Duration::from_millis(120);
 const MINIHUB_DEFAULT_RIGHT_MARGIN: f64 = 20.0;
 const MINIHUB_DEFAULT_TOP_MARGIN: f64 = 52.0;
@@ -56,6 +56,8 @@ pub struct MiniHubSession {
     saved_position: Arc<Mutex<Option<(i32, i32)>>>,
     geometry: Mutex<MiniHubGeometryState>,
     suppress_move_count: AtomicUsize,
+    // Even = inactive, odd = active generation token.
+    cursor_watch_state: AtomicU64,
     position_sender: Sender<PendingMiniHubPosition>,
     persistence: Arc<Mutex<()>>,
     storage: Arc<Storage>,
@@ -90,6 +92,7 @@ impl MiniHubSession {
             saved_position,
             geometry: Mutex::new(MiniHubGeometryState::default()),
             suppress_move_count: AtomicUsize::new(0),
+            cursor_watch_state: AtomicU64::new(0),
             position_sender,
             persistence,
             storage,
@@ -152,6 +155,57 @@ impl MiniHubSession {
         let result = f();
         self.suppress_move_count.fetch_sub(1, Ordering::SeqCst);
         result
+    }
+
+    fn cancel_cursor_watch(&self) {
+        let mut current = self.cursor_watch_state.load(Ordering::SeqCst);
+        while current & 1 == 1 {
+            match self.cursor_watch_state.compare_exchange_weak(
+                current,
+                current.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn ensure_cursor_watch(&self) -> Option<u64> {
+        let mut current = self.cursor_watch_state.load(Ordering::SeqCst);
+        loop {
+            if current & 1 == 1 {
+                return None;
+            }
+            let next = current.wrapping_add(1);
+            match self.cursor_watch_state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(next),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn is_cursor_watch_active(&self, generation: u64) -> bool {
+        (generation & 1 == 1) && self.cursor_watch_state.load(Ordering::SeqCst) == generation
+    }
+
+    #[cfg(target_os = "windows")]
+    fn release_cursor_watch_if_matching(&self, generation: u64) {
+        if generation & 1 == 1 {
+            let _ = self.cursor_watch_state.compare_exchange(
+                generation,
+                generation.wrapping_add(1),
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
     }
 }
 
@@ -238,6 +292,9 @@ fn ensure_minihub_window(app: &AppHandle, theme: ThemePreference) -> Result<Webv
 
 pub fn sync_minihub_enabled(app: &AppHandle, enabled: bool, theme: ThemePreference) {
     if !enabled {
+        if let Some(session) = app.try_state::<Arc<MiniHubSession>>() {
+            session.cancel_cursor_watch();
+        }
         if let Some(window) = app.get_webview_window(MINIHUB_WINDOW) {
             let _ = window.hide();
             crate::webview_memory::set_inactive(&window, true);
@@ -277,6 +334,9 @@ fn show_minihub_no_activate(window: &WebviewWindow) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             );
         }
+        let _ = window.with_webview(|webview| unsafe {
+            let _ = webview.controller().SetIsVisible(true);
+        });
     } else {
         let _ = window.show();
     }
@@ -349,37 +409,36 @@ pub fn sync_minihub_layout(
     };
     let session = app.state::<Arc<MiniHubSession>>();
     let saved = session.saved_position();
-    let scale = window
+    let window_scale = window
         .scale_factor()
         .ok()
         .filter(|value| *value > 0.0)
         .unwrap_or(1.0);
-    let (width_overhead, height_overhead) = match (window.outer_size(), window.inner_size()) {
-        (Ok(outer), Ok(inner)) => (
-            outer.width.saturating_sub(inner.width),
-            outer.height.saturating_sub(inner.height),
-        ),
-        _ => (0, 0),
+    let work_info = target_monitor_work_area(&window, saved).unwrap_or(MonitorWorkArea {
+        left: 0,
+        top: 0,
+        width: 1920,
+        height: 1080,
+        scale: window_scale,
+    });
+    let scale = if window_scale > 0.0 {
+        window_scale
+    } else {
+        work_info.scale
     };
-    let collapsed_px =
-        ((collapsed_width.max(64.0) * scale).ceil() as u32).saturating_add(width_overhead);
-    let max_expanded_px = ((max_expanded_width.max(collapsed_width).max(64.0) * scale).ceil()
-        as u32)
-        .saturating_add(width_overhead);
-    let height_px = ((height.max(36.0) * scale).ceil() as u32).saturating_add(height_overhead);
+
+    // MiniHub uses undecorated, shadowless popup chrome (`decorations(false)`, `shadow(false)`),
+    // so non-client frame overhead is strictly 0. Avoid reading `outer_size - inner_size`
+    // dynamically, as transient WebView2 child mismatches would otherwise skew right-anchored x.
+    let collapsed_px = (collapsed_width.max(64.0) * scale).ceil() as u32;
+    let max_expanded_px = (max_expanded_width.max(collapsed_width).max(64.0) * scale).ceil() as u32;
+    let height_px = (height.max(36.0) * scale).ceil() as u32;
     let target_width_px = if expanded {
         max_expanded_px
     } else {
         collapsed_px
     };
 
-    let work_info = target_monitor_work_area(&window, saved).unwrap_or(MonitorWorkArea {
-        left: 0,
-        top: 0,
-        width: 1920,
-        height: 1080,
-        scale,
-    });
     let work_left = work_info.left;
     let work_top = work_info.top;
     let work_width = work_info.width;
@@ -450,7 +509,107 @@ pub fn sync_minihub_layout(
         )
     })?;
 
+    if expanded && enabled {
+        spawn_minihub_cursor_leave_watcher(&window, session.inner());
+    } else {
+        session.cancel_cursor_watch();
+    }
+
     Ok(anchor)
+}
+
+#[cfg(target_os = "windows")]
+fn is_primary_mouse_button_down() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let vkey = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0 {
+        i32::from(VK_RBUTTON)
+    } else {
+        i32::from(VK_LBUTTON)
+    };
+    (unsafe { GetAsyncKeyState(vkey) } as u16 & 0x8000) != 0
+}
+
+#[cfg(target_os = "windows")]
+fn is_cursor_over_minihub_hwnd(hwnd: *mut core::ffi::c_void) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetWindowRect, IsChild, WindowFromPoint,
+    };
+
+    unsafe {
+        let mut pt = POINT { x: 0, y: 0 };
+        if GetCursorPos(&mut pt) == 0 {
+            return true;
+        }
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(hwnd, &mut rect) == 0 {
+            return false;
+        }
+        let inside_rect = pt.x >= rect.left - 2
+            && pt.x <= rect.right + 2
+            && pt.y >= rect.top - 2
+            && pt.y <= rect.bottom + 2;
+        if !inside_rect {
+            return false;
+        }
+        let hit = WindowFromPoint(pt);
+        if hit.is_null() {
+            return false;
+        }
+        hit == hwnd || IsChild(hwnd, hit) != 0
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_minihub_cursor_leave_watcher(window: &WebviewWindow, session: &Arc<MiniHubSession>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
+
+    let Some(generation) = session.ensure_cursor_watch() else {
+        return;
+    };
+    let window_clone = window.clone();
+    let session_clone = session.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(80));
+        loop {
+            if !session_clone.is_cursor_watch_active(generation) {
+                return;
+            }
+            let Ok(raw_hwnd) = window_clone.hwnd() else {
+                session_clone.release_cursor_watch_if_matching(generation);
+                return;
+            };
+            let hwnd = raw_hwnd.0 as _;
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                session_clone.release_cursor_watch_if_matching(generation);
+                return;
+            }
+            if !is_primary_mouse_button_down() && !is_cursor_over_minihub_hwnd(hwnd) {
+                thread::sleep(Duration::from_millis(45));
+                if !session_clone.is_cursor_watch_active(generation) {
+                    return;
+                }
+                if !is_primary_mouse_button_down() && !is_cursor_over_minihub_hwnd(hwnd) {
+                    let _ = window_clone.emit("minihub-cursor-left", ());
+                }
+            }
+            thread::sleep(Duration::from_millis(60));
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+fn spawn_minihub_cursor_leave_watcher(_window: &WebviewWindow, session: &Arc<MiniHubSession>) {
+    let _ = session.ensure_cursor_watch();
+    session.cancel_cursor_watch();
 }
 
 #[cfg(target_os = "windows")]
@@ -464,12 +623,11 @@ fn apply_minihub_rect(
 ) -> Result<(), String> {
     use windows::Win32::Foundation::RECT;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW,
     };
 
     let w_i32 = i32::try_from(width_px).unwrap_or(i32::MAX);
     let h_i32 = i32::try_from(height_px).unwrap_or(i32::MAX);
-    let _ = window.set_size(tauri::PhysicalSize::new(width_px, height_px));
     let hwnd = window
         .hwnd()
         .map_err(|_| "OpenQuota MiniHub native window is unavailable.")?
@@ -478,11 +636,27 @@ fn apply_minihub_rect(
     if show {
         flags |= SWP_SHOWWINDOW;
     }
+    // Synchronously position & resize the top-level HWND on the main STA thread without
+    // `tao::Window::set_size` (which uses `SWP_ASYNCWINDOWPOS` and can race with `SetWindowPos`).
     let ok = unsafe { SetWindowPos(hwnd, HWND_TOPMOST, x, y, w_i32, h_i32, flags) };
     if ok == 0 {
         return Err("OpenQuota MiniHub window could not be positioned.".to_owned());
     }
+    // Also synchronously resize Wry's intermediate child container HWND (`WRY_WEBVIEW`) and
+    // the DirectComposition WebView2 controller bounds so neither clips expanded content.
     let _ = window.with_webview(move |webview| unsafe {
+        let mut child_hwnd = windows::Win32::Foundation::HWND::default();
+        if webview.controller().ParentWindow(&mut child_hwnd).is_ok() && !child_hwnd.0.is_null() {
+            let _ = SetWindowPos(
+                child_hwnd.0 as _,
+                std::ptr::null_mut(),
+                0,
+                0,
+                w_i32,
+                h_i32,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+        }
         let bounds = RECT {
             left: 0,
             top: 0,
@@ -490,6 +664,10 @@ fn apply_minihub_rect(
             bottom: h_i32,
         };
         let _ = webview.controller().SetBounds(bounds);
+        let _ = webview.controller().NotifyParentWindowPositionChanged();
+        if show {
+            let _ = webview.controller().SetIsVisible(true);
+        }
     });
     Ok(())
 }
@@ -575,6 +753,9 @@ pub fn handle_minihub_window_event(window: &Window, event: &WindowEvent) {
         }
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
+            if let Some(session) = window.app_handle().try_state::<Arc<MiniHubSession>>() {
+                session.cancel_cursor_watch();
+            }
             let _ = window.hide();
             if let Some(webview) = window.app_handle().get_webview_window(MINIHUB_WINDOW) {
                 crate::webview_memory::set_inactive(&webview, true);
@@ -648,5 +829,30 @@ mod tests {
         session.restore_position(cleared);
         assert_eq!(session.saved_position(), Some((1420, 68)));
         assert_eq!(storage.load_minihub_position().unwrap(), Some((1420, 68)));
+    }
+
+    #[test]
+    fn cursor_watch_stays_single_flight_while_expanded_and_rearms_after_collapse() {
+        let dir = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(&dir.path().join("openquota.db")).unwrap());
+        let session = MiniHubSession::new(storage);
+
+        let gen1 = session
+            .ensure_cursor_watch()
+            .expect("first expand starts watch");
+        assert!(session.is_cursor_watch_active(gen1));
+        // Repeated expanded layout syncs reuse the active watcher instead of spawning duplicates
+        assert_eq!(session.ensure_cursor_watch(), None);
+        assert!(session.is_cursor_watch_active(gen1));
+
+        // Collapsing cancels gen1 and allows the next expansion to start a fresh watcher
+        session.cancel_cursor_watch();
+        assert!(!session.is_cursor_watch_active(gen1));
+
+        let gen2 = session
+            .ensure_cursor_watch()
+            .expect("re-expand starts fresh watch");
+        assert_ne!(gen1, gen2);
+        assert!(session.is_cursor_watch_active(gen2));
     }
 }

@@ -242,6 +242,10 @@ export function onMiniHubAnchorChanged(handler: PayloadHandler<MiniHubAnchorEdge
   return onEvent('minihub-anchor-changed', handler);
 }
 
+export function onMiniHubCursorLeft(handler: PayloadHandler<void>) {
+  return onEvent('minihub-cursor-left', handler);
+}
+
 export function onUpdateProgress(handler: PayloadHandler<UpdateProgress>) {
   return onEvent('update-progress', handler);
 }

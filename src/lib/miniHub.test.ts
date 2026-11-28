@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { i18n } from './i18n.svelte';
 import { ProviderCatalogIndex } from './metrics';
 import {
@@ -7,15 +7,19 @@ import {
   formatMiniHubCompactDuration,
   formatMiniHubResetToken,
   miniHubBrandColor,
+  miniHubShortQuotaLabel,
 } from './miniHub';
 import MiniHubApp from './MiniHubApp.svelte';
 import { antigravityState, providerCatalog, settingsState } from '../test/appFixtures';
 import type { ProviderDefinition, QuotaWindow, SettingsViewState, UsageViewState } from './types';
 
 const invokeMock = vi.fn();
-const listenMock = vi.fn((...args: unknown[]) => {
-  void args;
-  return Promise.resolve(() => {});
+const eventListeners = new Map<string, (event: { payload: unknown }) => void>();
+const listenMock = vi.fn((name: string, cb: (event: { payload: unknown }) => void) => {
+  eventListeners.set(name, cb);
+  return Promise.resolve(() => {
+    eventListeners.delete(name);
+  });
 });
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -23,7 +27,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 }));
 
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: (...args: unknown[]) => listenMock(...args),
+  listen: (name: string, cb: (event: { payload: unknown }) => void) => listenMock(name, cb),
 }));
 
 vi.mock('@tauri-apps/api/window', () => ({
@@ -38,6 +42,19 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
   beforeEach(() => {
     i18n.setPreference('zhCn');
     invokeMock.mockReset();
+    eventListeners.clear();
+  });
+
+  afterEach(() => {
+    cleanup();
+  });
+
+  it('strips redundant self-provider prefixes while preserving multi-model pool labels', () => {
+    expect(miniHubShortQuotaLabel('Codex · Week', 'codex')).toBe('Week');
+    expect(miniHubShortQuotaLabel('Claude · 5h', 'claude@51f5c0f9')).toBe('5h');
+    expect(miniHubShortQuotaLabel('Claude · Week', 'claude')).toBe('Week');
+    expect(miniHubShortQuotaLabel('Gemini · 5h', 'antigravity')).toBe('Gemini · 5h');
+    expect(miniHubShortQuotaLabel('Gemini · Week', 'antigravity')).toBe('Gemini · Week');
   });
 
   it('formats compact reset tokens with zero explanatory prose', () => {
@@ -388,15 +405,202 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
     await fireEvent.click(codexDial);
     await waitFor(() => expect(codexDial.classList.contains('is-open')).toBe(true));
 
-    // Moving mouse away from the pod resets expansion state completely
-    await fireEvent.mouseLeave(pod);
+    // Leaving the dial itself (even onto grip/expand button inside pod) immediately closes it
+    await fireEvent.mouseLeave(codexDial);
     expect(codexDial.classList.contains('is-open')).toBe(false);
 
-    // Re-entering pod outer shell does NOT re-open the previously clicked dial
+    // Clicking again opens, and native cursor-left event resets state even across transparent pixels
+    await fireEvent.click(codexDial);
+    await waitFor(() => expect(codexDial.classList.contains('is-open')).toBe(true));
+    eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
+    await waitFor(() => expect(codexDial.classList.contains('is-open')).toBe(false));
+
+    // Re-entering before the 190ms collapse timer fires, opening again, and leaving across
+    // transparent pixels a second time still resets expansion cleanly
     await fireEvent.mouseEnter(pod);
     expect(codexDial.classList.contains('is-open')).toBe(false);
+    await fireEvent.mouseEnter(codexDial);
+    await waitFor(() => expect(codexDial.classList.contains('is-open')).toBe(true));
+    eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
+    await waitFor(() => expect(codexDial.classList.contains('is-open')).toBe(false));
 
     await fireEvent.click(expandButton);
     expect(invokeMock).toHaveBeenCalledWith('toggle_main_window_visibility');
+  });
+
+  it('cancels stale in-flight expansion callbacks when pointer leaves dial before IPC resolves', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: {},
+      configurable: true,
+    });
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('dark'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+
+    let resolveExpand!: (edge: 'left' | 'right') => void;
+    let layoutCalls = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'get_bootstrap_state') {
+        return Promise.resolve({
+          catalog: providerCatalog,
+          usage: {
+            providers: {
+              codex: {
+                ...antigravityState,
+                snapshot: {
+                  ...antigravityState.snapshot!,
+                  providerId: 'codex',
+                  quotas: [
+                    {
+                      id: 'session',
+                      label: 'Session',
+                      usedPercent: 20,
+                      resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+                      periodSeconds: 18_000,
+                      format: 'percent',
+                      usedValue: null,
+                      limitValue: null,
+                      estimated: false,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          settings: {
+            ...settingsState,
+            settings: { ...settingsState.settings, language: 'zhCn' as const },
+          },
+        });
+      }
+      if (command === 'sync_minihub_layout') {
+        layoutCalls += 1;
+        if (layoutCalls === 1) {
+          return Promise.resolve('left');
+        }
+        return new Promise<'left' | 'right'>((resolve) => {
+          resolveExpand = resolve;
+        });
+      }
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(MiniHubApp);
+    const codexDial = await screen.findByLabelText('Codex');
+    const pod = container.querySelector('.minihub-pod') as HTMLElement;
+
+    // Click dial while sync_minihub_layout(true) is still in flight
+    await fireEvent.click(codexDial);
+    // Pointer leaves pod and re-enters outer pod shell before IPC finishes
+    await fireEvent.mouseLeave(codexDial);
+    await fireEvent.mouseLeave(pod);
+    await fireEvent.mouseEnter(pod);
+
+    resolveExpand('left');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(codexDial.classList.contains('is-open')).toBe(false);
+  });
+
+  it('keeps collapse timer idempotent across repeated native leave ticks and handles sub-sample re-entry', async () => {
+    vi.useFakeTimers();
+    try {
+      Object.defineProperty(window, '__TAURI_INTERNALS__', {
+        value: {},
+        configurable: true,
+      });
+      Object.defineProperty(window, 'matchMedia', {
+        writable: true,
+        value: vi.fn().mockImplementation((query: string) => ({
+          matches: query.includes('dark'),
+          media: query,
+          addEventListener: vi.fn(),
+          removeEventListener: vi.fn(),
+        })),
+      });
+
+      const layoutArgs: boolean[] = [];
+      invokeMock.mockImplementation((command: string, payload?: { expanded?: boolean }) => {
+        if (command === 'get_bootstrap_state') {
+          return Promise.resolve({
+            catalog: providerCatalog,
+            usage: {
+              providers: {
+                codex: {
+                  ...antigravityState,
+                  snapshot: {
+                    ...antigravityState.snapshot!,
+                    providerId: 'codex',
+                    quotas: [
+                      {
+                        id: 'session',
+                        label: 'Session',
+                        usedPercent: 20,
+                        resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+                        periodSeconds: 18_000,
+                        format: 'percent',
+                        usedValue: null,
+                        limitValue: null,
+                        estimated: false,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            settings: {
+              ...settingsState,
+              settings: { ...settingsState.settings, language: 'zhCn' as const },
+            },
+          });
+        }
+        if (command === 'sync_minihub_layout') {
+          layoutArgs.push(Boolean(payload?.expanded));
+          return Promise.resolve('left');
+        }
+        return Promise.resolve(null);
+      });
+
+      const { container } = render(MiniHubApp);
+      await vi.advanceTimersByTimeAsync(10);
+      const codexDial = screen.getByLabelText('Codex');
+      const pod = container.querySelector('.minihub-pod') as HTMLElement;
+
+      await fireEvent.mouseEnter(pod);
+      await vi.advanceTimersByTimeAsync(5);
+      await fireEvent.mouseEnter(codexDial);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(codexDial.classList.contains('is-open')).toBe(true);
+
+      // First native cursor-left starts 190ms collapse timer; repeated ticks at +60ms/+120ms must NOT reset it
+      eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
+      await vi.advanceTimersByTimeAsync(60);
+      eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
+      await vi.advanceTimersByTimeAsync(60);
+      eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
+      expect(layoutArgs.at(-1)).toBe(true);
+      await vi.advanceTimersByTimeAsync(75);
+      expect(layoutArgs.at(-1)).toBe(false);
+
+      // Sub-60ms re-entry + exit before next native sample still collapses cleanly on next tick
+      await fireEvent.mouseEnter(pod);
+      await vi.advanceTimersByTimeAsync(1);
+      await fireEvent.mouseEnter(codexDial);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(codexDial.classList.contains('is-open')).toBe(true);
+      eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(codexDial.classList.contains('is-open')).toBe(false);
+      await vi.advanceTimersByTimeAsync(195);
+      expect(layoutArgs.at(-1)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
