@@ -23,6 +23,9 @@
     computeRailScrollTarget,
     MINIHUB_ARC_GAP_CAPACITY,
     MINIHUB_ARC_SWEEP_LENGTH,
+    MINIHUB_DIAL_LEAVE_GRACE_MS,
+    MINIHUB_INITIAL_HOVER_DWELL_MS,
+    MINIHUB_WARM_SWITCH_DWELL_MS,
     type MiniHubDialItem,
   } from './miniHub';
   import OpenQuotaMark from './OpenQuotaMark.svelte';
@@ -55,6 +58,10 @@
   let syncRetryTimer: number | null = null;
   let syncRetryAttempts = 0;
   let railRevealTimer: number | null = null;
+  let hoverOpenTimer: number | null = null;
+  let pendingHoverId: string | null = null;
+  let pendingPointerClientX: number | null = null;
+  let leaveGraceTimer: number | null = null;
   let activePointerClientX: number | null = null;
   let dragCleanup: (() => void) | null = null;
   let suppressClickUntil = 0;
@@ -72,6 +79,27 @@
       window.clearTimeout(railRevealTimer);
       railRevealTimer = null;
     }
+  }
+
+  function clearHoverOpenTimer() {
+    if (hoverOpenTimer !== null) {
+      window.clearTimeout(hoverOpenTimer);
+      hoverOpenTimer = null;
+    }
+    pendingHoverId = null;
+    pendingPointerClientX = null;
+  }
+
+  function clearLeaveGraceTimer() {
+    if (leaveGraceTimer !== null) {
+      window.clearTimeout(leaveGraceTimer);
+      leaveGraceTimer = null;
+    }
+  }
+
+  function clearHoverTimers() {
+    clearHoverOpenTimer();
+    clearLeaveGraceTimer();
   }
 
   function applyLayoutStateResult(result: MiniHubLayoutState | MiniHubAnchorEdge) {
@@ -316,10 +344,25 @@
   }
 
   function resetPodExpansionState() {
+    clearHoverTimers();
     clearRailRevealTimer();
     activePointerClientX = null;
     pointerInsidePod = false;
     activeId = null;
+  }
+
+  function collapseDialImmediately() {
+    clearHoverTimers();
+    clearRailRevealTimer();
+    activePointerClientX = null;
+    activeId = null;
+  }
+
+  function activateDial(id: string, clientX: number | null) {
+    clearHoverTimers();
+    activePointerClientX = clientX;
+    activeId = id;
+    revealDialInRail(id);
   }
 
   function handleViewportMouseMove(event: MouseEvent) {
@@ -327,7 +370,7 @@
     if (event.target instanceof Node && podElement.contains(event.target)) {
       return;
     }
-    if (pointerInsidePod || activeId !== null) {
+    if (pointerInsidePod || activeId !== null || hoverOpenTimer !== null) {
       resetPodExpansionState();
     }
   }
@@ -338,6 +381,10 @@
 
   function handlePodMouseLeave() {
     resetPodExpansionState();
+  }
+
+  function handleRailMouseLeave() {
+    collapseDialImmediately();
   }
 
   function syncRailScrollForDial(id: string) {
@@ -373,7 +420,7 @@
       railRevealTimer = window.setTimeout(() => {
         railRevealTimer = null;
         syncRailScrollForDial(id);
-      }, 185);
+      }, 255);
     }
   }
 
@@ -394,32 +441,68 @@
 
   function handleDialEnter(event: MouseEvent, id: string) {
     pointerInsidePod = true;
-    activePointerClientX = event.clientX;
-    activeId = id;
-    revealDialInRail(id);
+    if ((event.buttons & 1) !== 0) {
+      return;
+    }
+    clearLeaveGraceTimer();
+    if (activeId === id) {
+      clearHoverOpenTimer();
+      activePointerClientX = event.clientX;
+      return;
+    }
+    clearHoverOpenTimer();
+    const delay = activeId !== null ? MINIHUB_WARM_SWITCH_DWELL_MS : MINIHUB_INITIAL_HOVER_DWELL_MS;
+    pendingHoverId = id;
+    pendingPointerClientX = event.clientX;
+    hoverOpenTimer = window.setTimeout(() => {
+      const targetX = pendingPointerClientX;
+      hoverOpenTimer = null;
+      pendingHoverId = null;
+      pendingPointerClientX = null;
+      if (!pointerInsidePod) return;
+      activateDial(id, targetX);
+    }, delay);
   }
 
   function handleDialMove(event: MouseEvent, id: string) {
+    if (pendingHoverId === id) {
+      pendingPointerClientX = event.clientX;
+    }
     if (activeId === id) {
       activePointerClientX = event.clientX;
     }
   }
 
-  function handleDialLeave(id: string) {
-    if (activeId === id) {
-      clearRailRevealTimer();
-      activePointerClientX = null;
-      activeId = null;
+  function handleDialLeave(event: MouseEvent, id: string) {
+    if (pendingHoverId === id) {
+      clearHoverOpenTimer();
+    }
+    const nextTarget = event.relatedTarget;
+    const stayingInRail = nextTarget instanceof Node && Boolean(railElement?.contains(nextTarget));
+    if (stayingInRail) {
+      if (activeId !== null) {
+        clearLeaveGraceTimer();
+        leaveGraceTimer = window.setTimeout(() => {
+          leaveGraceTimer = null;
+          if (pendingHoverId === null) {
+            collapseDialImmediately();
+          }
+        }, MINIHUB_DIAL_LEAVE_GRACE_MS);
+      }
+      return;
+    }
+    if (activeId === id || activeId !== null) {
+      collapseDialImmediately();
     }
   }
 
   function handleDialClick(event: MouseEvent, id: string) {
     if (Date.now() < suppressClickUntil) return;
     pointerInsidePod = true;
-    activePointerClientX = event.clientX;
-    activeId = activeId === id ? null : id;
     if (activeId === id) {
-      revealDialInRail(id);
+      collapseDialImmediately();
+    } else {
+      activateDial(id, event.clientX);
     }
   }
 
@@ -481,6 +564,7 @@
 
   function handlePodPointerDown(event: PointerEvent) {
     if (event.button !== 0) return;
+    clearHoverOpenTimer();
     if (
       event.target instanceof Element &&
       event.target.closest('.mh-drag-grip, .mh-expand-btn, .mh-account-pill')
@@ -564,6 +648,7 @@
     return () => {
       clearPendingDrag();
       clearSyncRetry();
+      clearHoverTimers();
       clearRailRevealTimer();
       window.clearInterval(clock);
       window.removeEventListener('blur', handleBlur);
@@ -674,7 +759,13 @@
         <span>{t('minihub.empty')}</span>
       </button>
     {:else}
-      <div class="mh-dial-rail" bind:this={railElement} onwheel={handleRailWheel}>
+      <!-- svelte-ignore a11y_no_static_element_interactions -->
+      <div
+        class="mh-dial-rail"
+        bind:this={railElement}
+        onmouseleave={handleRailMouseLeave}
+        onwheel={handleRailWheel}
+      >
         {#each items as item (item.id)}
           {@const isOpen = activeId === item.id}
           {@const drawerWidth = drawerWidths[item.id] ?? FALLBACK_DRAWER_WIDTH}
@@ -686,7 +777,7 @@
             aria-label={item.ariaName}
             onmouseenter={(event) => handleDialEnter(event, item.id)}
             onmousemove={(event) => handleDialMove(event, item.id)}
-            onmouseleave={() => handleDialLeave(item.id)}
+            onmouseleave={(event) => handleDialLeave(event, item.id)}
             onclick={(event) => handleDialClick(event, item.id)}
           >
             <div class="dial-face">
@@ -973,8 +1064,8 @@
     overflow: hidden;
     white-space: nowrap;
     transition:
-      width 170ms cubic-bezier(0.45, 0, 0.55, 1),
-      opacity 130ms ease;
+      width 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 180ms ease;
   }
 
   .dial-unit.is-open .unit-drawer {

@@ -21,6 +21,9 @@ import type {
 
 export const MINIHUB_ARC_SWEEP_LENGTH = 68.98;
 export const MINIHUB_ARC_GAP_CAPACITY = 96;
+export const MINIHUB_INITIAL_HOVER_DWELL_MS = 300;
+export const MINIHUB_WARM_SWITCH_DWELL_MS = 100;
+export const MINIHUB_DIAL_LEAVE_GRACE_MS = 130;
 
 const emptyUsage: UsageHistory = {
   today: null,

@@ -552,9 +552,10 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
     expect(codexDial.classList.contains('is-open')).toBe(false);
     expect(antigravityDial.classList.contains('is-open')).toBe(false);
 
-    // Entering Codex ONLY opens Codex while keeping canvasWidth constant (>= 520px)
+    // Entering Codex waits for initial hover dwell (never instant at 0ms) and keeps canvasWidth constant (>= 520px)
     await fireEvent.mouseEnter(codexDial);
-    expect(codexDial.classList.contains('is-open')).toBe(true);
+    expect(codexDial.classList.contains('is-open')).toBe(false);
+    await waitFor(() => expect(codexDial.classList.contains('is-open')).toBe(true));
     expect(antigravityDial.classList.contains('is-open')).toBe(false);
 
     await waitFor(() => {
@@ -924,6 +925,8 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
 
     // First dial under right-anchor offset (left=264) stays at scrollLeft=0 (never overscrolls!)
     await fireEvent.mouseEnter(dials[0], { clientX: 280 });
+    expect(dials[0].classList.contains('is-open')).toBe(false);
+    await waitFor(() => expect(dials[0].classList.contains('is-open')).toBe(true));
     expect(rail.scrollLeft).toBe(0);
     await fireEvent.transitionEnd(dials[0].querySelector('.unit-drawer') as HTMLElement, {
       propertyName: 'width',
@@ -932,9 +935,10 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
     await fireEvent.mouseLeave(dials[0]);
 
     // Middle dial (#4, [408..454] before expand, pointer at clientX=424 / rail offset 160):
-    // MUST NOT scroll prematurely at t=0ms before width transition finishes, and after transitionend
+    // MUST NOT scroll prematurely before width transition finishes, and after transitionend
     // scrolls to 95 while keeping pointer clientX=424 inside dials[3] ([313..555])!
     await fireEvent.mouseEnter(dials[3], { clientX: 424 });
+    await waitFor(() => expect(dials[3].classList.contains('is-open')).toBe(true));
     expect(rail.scrollLeft).toBe(0);
     await fireEvent.transitionEnd(dials[3].querySelector('.unit-drawer') as HTMLElement, {
       propertyName: 'width',
@@ -948,6 +952,7 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
     // Last dial (#8, [600..646] before expand, scrolled into view at rail.scrollLeft=355, pointer at clientX=520):
     rail.scrollLeft = 355;
     await fireEvent.mouseEnter(dials[7], { clientX: 520 });
+    await waitFor(() => expect(dials[7].classList.contains('is-open')).toBe(true));
     expect(rail.scrollLeft).toBe(355);
     await waitFor(() => {
       const last = layoutCalls.at(-1)!;
@@ -965,5 +970,140 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
     expect(container.querySelector('.mh-drag-grip')).not.toBeNull();
     expect(container.querySelector('.mh-expand-btn')).not.toBeNull();
     expect(container.querySelector('.mh-dial-rail')).not.toBeNull();
+  });
+
+  it('enforces 300ms initial hover dwell, cancels transient brush-overs, warm-switches neighbors in 100ms, and toggles immediately on click', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: {},
+      configurable: true,
+    });
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('dark'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'get_bootstrap_state') {
+        return Promise.resolve({
+          catalog: providerCatalog,
+          usage: {
+            providers: {
+              codex: {
+                ...antigravityState,
+                snapshot: {
+                  ...antigravityState.snapshot!,
+                  providerId: 'codex',
+                  quotas: [
+                    {
+                      id: 'session',
+                      label: 'Session',
+                      usedPercent: 20,
+                      resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+                      periodSeconds: 18_000,
+                      format: 'percent',
+                      usedValue: null,
+                      limitValue: null,
+                      estimated: false,
+                    },
+                  ],
+                },
+              },
+              antigravity: {
+                ...antigravityState,
+                snapshot: {
+                  ...antigravityState.snapshot!,
+                  providerId: 'antigravity',
+                  quotas: [
+                    {
+                      id: 'geminiPro',
+                      label: 'Gemini · 5h',
+                      usedPercent: 25,
+                      resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+                      periodSeconds: 18_000,
+                      format: 'percent',
+                      usedValue: null,
+                      limitValue: null,
+                      estimated: false,
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          settings: {
+            ...settingsState,
+            settings: {
+              ...settingsState.settings,
+              language: 'zhCn' as const,
+              providers: [
+                ...settingsState.settings.providers,
+                {
+                  id: 'antigravity',
+                  enabled: true,
+                  detected: true,
+                  expanded: false,
+                  metrics: [],
+                },
+              ],
+            },
+          },
+        });
+      }
+      if (command === 'sync_minihub_layout') {
+        return Promise.resolve('left');
+      }
+      return Promise.resolve(null);
+    });
+
+    const { container } = render(MiniHubApp);
+    const codexDial = await screen.findByLabelText('Codex');
+    const antigravityDial = await screen.findByLabelText('Antigravity');
+    const expandButton = container.querySelector('.mh-expand-btn') as HTMLElement;
+
+    vi.useFakeTimers();
+    try {
+      // 1) Transient brush-over (< 300ms) never opens drawer
+      await fireEvent.mouseEnter(codexDial);
+      expect(codexDial.classList.contains('is-open')).toBe(false);
+      await vi.advanceTimersByTimeAsync(220);
+      expect(codexDial.classList.contains('is-open')).toBe(false);
+      await fireEvent.mouseLeave(codexDial);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(codexDial.classList.contains('is-open')).toBe(false);
+
+      // 2) Intentional hover (>= 300ms) opens drawer
+      await fireEvent.mouseEnter(codexDial);
+      await vi.advanceTimersByTimeAsync(290);
+      expect(codexDial.classList.contains('is-open')).toBe(false);
+      await vi.advanceTimersByTimeAsync(15);
+      expect(codexDial.classList.contains('is-open')).toBe(true);
+
+      // 3) Warm neighbor handoff across rail switches smoothly at 100ms without intermediate collapse
+      await fireEvent.mouseLeave(codexDial, { relatedTarget: antigravityDial });
+      await fireEvent.mouseEnter(antigravityDial);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(codexDial.classList.contains('is-open')).toBe(true);
+      expect(antigravityDial.classList.contains('is-open')).toBe(false);
+      await vi.advanceTimersByTimeAsync(55);
+      expect(codexDial.classList.contains('is-open')).toBe(false);
+      expect(antigravityDial.classList.contains('is-open')).toBe(true);
+
+      // 4) Moving out of rail onto expand button collapses immediately at 0ms
+      await fireEvent.mouseLeave(antigravityDial, { relatedTarget: expandButton });
+      expect(antigravityDial.classList.contains('is-open')).toBe(false);
+
+      // 5) Explicit click toggles immediately at 0ms without waiting for dwell
+      await fireEvent.click(codexDial);
+      expect(codexDial.classList.contains('is-open')).toBe(true);
+      await fireEvent.click(codexDial);
+      expect(codexDial.classList.contains('is-open')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
