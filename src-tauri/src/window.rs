@@ -37,7 +37,21 @@ struct PendingPanelHeight {
     height: u32,
 }
 
+#[derive(Clone, Copy)]
+struct PinnedPositionState {
+    position: Option<(i32, i32)>,
+    locked_edge: Option<PanelResizeEdge>,
+    generation: u64,
+}
+
+pub(crate) struct PinnedPositionResetToken {
+    previous_position: Option<(i32, i32)>,
+    previous_locked_edge: Option<PanelResizeEdge>,
+    generation: u64,
+}
+
 struct PendingPinnedPosition {
+    generation: u64,
     x: i32,
     y: i32,
     notify: Option<Box<dyn FnOnce() + Send>>,
@@ -50,8 +64,7 @@ pub struct PanelResizeSession {
     gesture_id: AtomicU64,
     gesture_origin: Mutex<Option<(bool, u32)>>,
     latest_height: Mutex<Option<u32>>,
-    locked_resize_edge: Mutex<Option<PanelResizeEdge>>,
-    pinned_position: Arc<Mutex<Option<(i32, i32)>>>,
+    pinned_state: Arc<Mutex<PinnedPositionState>>,
     suppress_move_count: AtomicUsize,
     height_sender: Sender<PendingPanelHeight>,
     position_sender: Sender<PendingPinnedPosition>,
@@ -91,27 +104,38 @@ impl PanelResizeSession {
                 }
             }
         });
-        let pinned_position = Arc::new(Mutex::new(storage.load_pinned_position().ok().flatten()));
+        let pinned_state = Arc::new(Mutex::new(PinnedPositionState {
+            position: storage.load_pinned_position().ok().flatten(),
+            locked_edge: None,
+            generation: 0,
+        }));
         let (position_sender, position_receiver) = mpsc::channel::<PendingPinnedPosition>();
         let pos_persistence = persistence.clone();
         let pos_storage = storage.clone();
-        let pos_state = pinned_position.clone();
+        let pos_state = pinned_state.clone();
         thread::spawn(move || {
-            while let Ok(mut pending) = position_receiver.recv() {
+            while let Ok(first) = position_receiver.recv() {
+                let mut callbacks: Vec<Box<dyn FnOnce() + Send>> = Vec::new();
+                if let Some(cb) = first.notify {
+                    callbacks.push(cb);
+                }
+                let mut pending = (first.generation, first.x, first.y);
                 while let Ok(next) = position_receiver.recv_timeout(PANEL_RESIZE_SAVE_DELAY) {
-                    let notify = next.notify.or(pending.notify);
-                    pending = PendingPinnedPosition { notify, ..next };
+                    if let Some(cb) = next.notify {
+                        callbacks.push(cb);
+                    }
+                    pending = (next.generation, next.x, next.y);
                 }
                 if let Ok(_guard) = pos_persistence.lock() {
-                    if pos_state
-                        .lock()
-                        .ok()
-                        .is_some_and(|current| current.is_some())
-                    {
-                        let _ = pos_storage.save_pinned_position(pending.x, pending.y);
+                    let should_write = pos_state.lock().ok().is_some_and(|state| {
+                        state.generation == pending.0
+                            && state.position == Some((pending.1, pending.2))
+                    });
+                    if should_write {
+                        let _ = pos_storage.save_pinned_position(pending.1, pending.2);
                     }
                 }
-                if let Some(notify) = pending.notify {
+                for notify in callbacks {
                     notify();
                 }
             }
@@ -123,8 +147,7 @@ impl PanelResizeSession {
             gesture_id: AtomicU64::new(0),
             gesture_origin: Mutex::new(None),
             latest_height: Mutex::new(None),
-            locked_resize_edge: Mutex::new(None),
-            pinned_position,
+            pinned_state,
             suppress_move_count: AtomicUsize::new(0),
             height_sender,
             position_sender,
@@ -311,16 +334,16 @@ impl PanelResizeSession {
     }
 
     pub fn pinned_position(&self) -> Option<(i32, i32)> {
-        self.pinned_position.lock().ok().and_then(|pos| *pos)
+        self.pinned_state.lock().ok().and_then(|s| s.position)
     }
 
     pub fn locked_resize_edge(&self) -> Option<PanelResizeEdge> {
-        self.locked_resize_edge.lock().ok().and_then(|edge| *edge)
+        self.pinned_state.lock().ok().and_then(|s| s.locked_edge)
     }
 
     pub fn set_locked_resize_edge(&self, edge: Option<PanelResizeEdge>) {
-        if let Ok(mut current) = self.locked_resize_edge.lock() {
-            *current = edge;
+        if let Ok(mut state) = self.pinned_state.lock() {
+            state.locked_edge = edge;
         }
     }
 
@@ -345,32 +368,36 @@ impl PanelResizeSession {
         if self.is_move_suppressed() || x <= -16_000 || y <= -16_000 {
             return;
         }
-        if let Ok(mut pos) = self.pinned_position.lock() {
-            *pos = Some((x, y));
+        if let Ok(mut state) = self.pinned_state.lock() {
+            state.generation = state.generation.wrapping_add(1);
+            state.position = Some((x, y));
+            if let Some(edge) = edge {
+                state.locked_edge = Some(edge);
+            }
+            let _ = self.position_sender.send(PendingPinnedPosition {
+                generation: state.generation,
+                x,
+                y,
+                notify,
+            });
         }
-        if let Some(edge) = edge {
-            self.set_locked_resize_edge(Some(edge));
-        }
-        let _ = self
-            .position_sender
-            .send(PendingPinnedPosition { x, y, notify });
     }
 
     fn update_pinned_position_if_set(&self, x: i32, y: i32) {
         if x <= -16_000 || y <= -16_000 {
             return;
         }
-        let mut updated = false;
-        if let Ok(mut pos) = self.pinned_position.lock() {
-            if pos.is_some() && *pos != Some((x, y)) {
-                *pos = Some((x, y));
-                updated = true;
+        if let Ok(mut state) = self.pinned_state.lock() {
+            if state.position.is_some() && state.position != Some((x, y)) {
+                state.generation = state.generation.wrapping_add(1);
+                state.position = Some((x, y));
+                let _ = self.position_sender.send(PendingPinnedPosition {
+                    generation: state.generation,
+                    x,
+                    y,
+                    notify: None,
+                });
             }
-        }
-        if updated {
-            let _ = self
-                .position_sender
-                .send(PendingPinnedPosition { x, y, notify: None });
         }
     }
 
@@ -378,46 +405,75 @@ impl PanelResizeSession {
         if x <= -16_000 || y <= -16_000 {
             return;
         }
-        if let Ok(mut pos) = self.pinned_position.lock() {
-            *pos = Some((x, y));
+        if let Ok(mut state) = self.pinned_state.lock() {
+            state.generation = state.generation.wrapping_add(1);
+            state.position = Some((x, y));
+            let _ = self.position_sender.send(PendingPinnedPosition {
+                generation: state.generation,
+                x,
+                y,
+                notify: None,
+            });
         }
-        let _ = self
-            .position_sender
-            .send(PendingPinnedPosition { x, y, notify: None });
     }
 
-    pub(crate) fn clear_pinned_position(&self) -> Result<Option<(i32, i32)>, String> {
+    pub(crate) fn clear_pinned_position(&self) -> Result<(), String> {
+        self.begin_pinned_position_reset().map(|_| ())
+    }
+
+    pub(crate) fn begin_pinned_position_reset(&self) -> Result<PinnedPositionResetToken, String> {
         let _guard = self
             .persistence
             .lock()
             .map_err(|_| "OpenQuota panel state is unavailable.".to_owned())?;
-        let previous = self
-            .pinned_position
+        let mut state = self
+            .pinned_state
             .lock()
-            .map_err(|_| "OpenQuota panel state is unavailable.".to_owned())?
-            .take();
-        self.set_locked_resize_edge(None);
+            .map_err(|_| "OpenQuota panel state is unavailable.".to_owned())?;
+        let previous_position = state.position;
+        let previous_locked_edge = state.locked_edge;
         self.storage
             .clear_pinned_position()
             .map_err(|_| "OpenQuota panel state could not be saved.".to_owned())?;
-        Ok(previous)
+        state.generation = state.generation.wrapping_add(1);
+        state.position = None;
+        state.locked_edge = None;
+        Ok(PinnedPositionResetToken {
+            previous_position,
+            previous_locked_edge,
+            generation: state.generation,
+        })
     }
 
-    pub(crate) fn restore_pinned_position(&self, previous: Option<(i32, i32)>) {
-        let Ok(_guard) = self.persistence.lock() else {
-            return;
-        };
-        if let Ok(mut pos) = self.pinned_position.lock() {
-            *pos = previous;
+    pub(crate) fn rollback_pinned_position_reset(
+        &self,
+        token: PinnedPositionResetToken,
+    ) -> Result<bool, String> {
+        let _guard = self
+            .persistence
+            .lock()
+            .map_err(|_| "OpenQuota panel state is unavailable.".to_owned())?;
+        let mut state = self
+            .pinned_state
+            .lock()
+            .map_err(|_| "OpenQuota panel state is unavailable.".to_owned())?;
+        if state.generation != token.generation {
+            return Ok(false);
         }
-        match previous {
-            Some((x, y)) => {
-                let _ = self.storage.save_pinned_position(x, y);
-            }
-            None => {
-                let _ = self.storage.clear_pinned_position();
-            }
+        match token.previous_position {
+            Some((x, y)) => self
+                .storage
+                .save_pinned_position(x, y)
+                .map_err(|_| "OpenQuota panel state could not be restored.".to_owned())?,
+            None => self
+                .storage
+                .clear_pinned_position()
+                .map_err(|_| "OpenQuota panel state could not be restored.".to_owned())?,
         }
+        state.position = token.previous_position;
+        state.locked_edge = token.previous_locked_edge;
+        state.generation = state.generation.wrapping_add(1);
+        Ok(true)
     }
 }
 
@@ -634,6 +690,23 @@ pub fn apply_window_mode(
     mode: WindowMode,
     center_floating: bool,
 ) -> Result<(), String> {
+    apply_window_mode_inner(window, mode, center_floating, true)
+}
+
+pub(crate) fn apply_window_mode_without_position_clear(
+    window: &WebviewWindow,
+    mode: WindowMode,
+    center_floating: bool,
+) -> Result<(), String> {
+    apply_window_mode_inner(window, mode, center_floating, false)
+}
+
+fn apply_window_mode_inner(
+    window: &WebviewWindow,
+    mode: WindowMode,
+    center_floating: bool,
+    clear_pinned_on_popup: bool,
+) -> Result<(), String> {
     let integration = window.app_handle().state::<DesktopIntegration>();
     let previous_floating = integration.is_floating();
     let standalone = !integration.tray_available();
@@ -656,6 +729,7 @@ pub fn apply_window_mode(
         .app_handle()
         .state::<PopupDismissGuard>()
         .cancel_pending();
+    let mut pending_pinned_save: Option<(i32, i32)> = None;
     let result = {
         crate::webview_memory::set_inactive(window, false);
         let _ = window.unminimize();
@@ -670,11 +744,7 @@ pub fn apply_window_mode(
         } else if floating {
             if !previous_floating && was_visible {
                 if let Ok(pos) = window.outer_position() {
-                    if let Some(session) =
-                        window.app_handle().try_state::<Arc<PanelResizeSession>>()
-                    {
-                        session.save_pinned_position_now(pos.x, pos.y);
-                    }
+                    pending_pinned_save = Some((pos.x, pos.y));
                 }
                 let _ = refresh_locked_resize_edge(window);
             } else {
@@ -690,15 +760,10 @@ pub fn apply_window_mode(
                     ensure_locked_resize_edge(window);
                 }
             }
+        } else if !was_visible {
+            position_popup(window);
         } else {
-            if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
-                let _ = session.clear_pinned_position();
-            }
-            if !was_visible {
-                position_popup(window);
-            } else {
-                let _ = refresh_locked_resize_edge(window);
-            }
+            let _ = refresh_locked_resize_edge(window);
         }
         let _ = restore_manual_panel_height(window);
         window
@@ -706,7 +771,17 @@ pub fn apply_window_mode(
             .and_then(|_| window.set_focus())
             .map_err(|_| "OpenQuota window could not be shown.".to_owned())
     };
-    if result.is_err() {
+    if result.is_ok() {
+        if let Some((x, y)) = pending_pinned_save {
+            if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
+                session.save_pinned_position_now(x, y);
+            }
+        } else if !standalone && !floating && clear_pinned_on_popup {
+            if let Some(session) = window.app_handle().try_state::<Arc<PanelResizeSession>>() {
+                let _ = session.clear_pinned_position();
+            }
+        }
+    } else {
         integration.set_floating(previous_floating);
         let _ = set_window_chrome(window, standalone);
     }
@@ -1762,11 +1837,62 @@ mod tests {
 
         let restarted = PanelResizeSession::new(storage.clone());
         assert_eq!(restarted.pinned_position(), Some((1820, 64)));
+        restarted.set_locked_resize_edge(Some(PanelResizeEdge::Top));
 
-        let cleared = restarted.clear_pinned_position().unwrap();
-        assert_eq!(cleared, Some((1820, 64)));
+        let token = restarted.begin_pinned_position_reset().unwrap();
         assert_eq!(restarted.pinned_position(), None);
         assert_eq!(restarted.locked_resize_edge(), None);
         assert_eq!(storage.load_pinned_position().unwrap(), None);
+
+        assert!(restarted.rollback_pinned_position_reset(token).unwrap());
+        assert_eq!(restarted.pinned_position(), Some((1820, 64)));
+        assert_eq!(restarted.locked_resize_edge(), Some(PanelResizeEdge::Top));
+        assert_eq!(storage.load_pinned_position().unwrap(), Some((1820, 64)));
+    }
+
+    #[test]
+    fn interleaved_pinned_position_reset_move_and_rollback_stay_consistent() {
+        let directory = tempdir().unwrap();
+        let db_path = directory.path().join("openquota.db");
+        let storage = Arc::new(Storage::open(&db_path).unwrap());
+        storage.save_pinned_position(1820, 64).unwrap();
+        let session = PanelResizeSession::new(storage.clone());
+
+        // Reset -> new user move B -> stale rollback must NOT overwrite B, and DB keeps B!
+        let token = session.begin_pinned_position_reset().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        session.record_user_move(
+            960,
+            120,
+            Some(PanelResizeEdge::Bottom),
+            Some(Box::new(move || {
+                let _ = tx.send(());
+            })),
+        );
+        assert!(!session.rollback_pinned_position_reset(token).unwrap());
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(session.pinned_position(), Some((960, 120)));
+        assert_eq!(storage.load_pinned_position().unwrap(), Some((960, 120)));
+    }
+
+    #[test]
+    fn failed_pinned_position_rollback_preserves_memory_and_reports_error() {
+        let directory = tempdir().unwrap();
+        let db_path = directory.path().join("openquota.db");
+        let storage = Arc::new(Storage::open(&db_path).unwrap());
+        storage.save_pinned_position(1820, 64).unwrap();
+        let session = PanelResizeSession::new(storage);
+
+        let token = session.begin_pinned_position_reset().unwrap();
+        assert_eq!(session.pinned_position(), None);
+
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute("DROP TABLE pinned_window_position", [])
+            .unwrap();
+        drop(raw);
+
+        let err = session.rollback_pinned_position_reset(token).unwrap_err();
+        assert!(err.contains("panel state could not be restored"));
+        assert_eq!(session.pinned_position(), None);
     }
 }

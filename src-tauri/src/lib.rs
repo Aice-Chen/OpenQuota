@@ -410,7 +410,15 @@ pub fn run() {
             provider_environment::initialize(storage.load_provider_environment()?);
             provider_environment::refresh_for_next_launch(storage.clone());
             app.manage(Arc::new(PanelResizeSession::new(storage.clone())));
-            app.manage(Arc::new(minihub::MiniHubSession::new(storage.clone())));
+            let minihub_session = Arc::new(minihub::MiniHubSession::new(storage.clone()));
+            minihub_session.set_state_change_listener(Arc::new(|app_handle| {
+                if let Some(settings_svc) = app_handle.try_state::<Arc<SettingsService>>() {
+                    let state =
+                        commands::settings::settings_view_state(app_handle, settings_svc.inner());
+                    let _ = app_handle.emit("settings-state", state);
+                }
+            }));
+            app.manage(minihub_session);
             app_debug!("cache", "application database opened");
             let pricing = Arc::new(PricingStore::new(app_data_dir.join("pricing"))?);
             let mut providers = claude::runtimes(storage.clone(), pricing.clone(), &app_data_dir)?;
@@ -524,8 +532,8 @@ pub fn run() {
                     }
                 }
             }
-            if settings.get().mini_hub_enabled {
-                minihub::sync_minihub_enabled(app.handle(), true, settings.get().theme);
+            if minihub::minihub_supported() && settings.get().mini_hub_enabled {
+                minihub::spawn_startup_minihub(app.handle().clone(), settings.get().theme);
             }
 
             #[cfg(target_os = "linux")]
@@ -586,6 +594,7 @@ pub fn run() {
             commands::window::begin_panel_resize,
             commands::window::lock_panel_resize_axis,
             commands::window::sync_minihub_layout,
+            commands::window::begin_minihub_drag,
             commands::window::toggle_main_window_visibility,
             commands::window::quit_app,
             updates::check_for_updates,

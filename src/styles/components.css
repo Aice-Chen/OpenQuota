@@ -9,6 +9,12 @@
     max-width: var(--panel-width, 320px);
   }
 
+  html.minihub-root,
+  html.minihub-root body,
+  html.minihub-root #app {
+    max-width: none;
+  }
+
   .screen {
     min-height: 0;
   }

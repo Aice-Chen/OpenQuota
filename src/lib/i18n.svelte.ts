@@ -104,6 +104,8 @@ const BACKEND_MESSAGES_ZH: Record<string, string> = {
   'OpenQuota settings could not be saved.': '无法保存 OpenQuota 设置。',
   'OpenQuota settings are temporarily unavailable.': 'OpenQuota 设置暂时不可用。',
   'OpenQuota window is unavailable.': 'OpenQuota 窗口当前不可用。',
+  'OpenQuota MiniHub window is currently unavailable.': 'OpenQuota MiniHub 悬浮条窗口当前不可用。',
+  'OpenQuota MiniHub window could not be hidden.': '无法隐藏 OpenQuota MiniHub 悬浮条窗口。',
   'Update source must be a valid HTTPS URL.': '更新源必须是有效的 HTTPS 地址。',
   'That provider does not support managing additional accounts.': '该服务暂不支持手动管理多账号。',
   'That account cannot be removed.': '该账号不可移除。',

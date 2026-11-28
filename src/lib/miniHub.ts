@@ -383,3 +383,47 @@ export function buildMiniHubItems(
     };
   });
 }
+
+export function computeRailScrollTarget(params: {
+  railClientLeft: number;
+  railClientWidth: number;
+  currentScrollLeft: number;
+  unitClientLeft: number;
+  finalUnitWidth: number;
+  renderedUnitWidth?: number;
+  pointerClientX?: number | null;
+}): number {
+  const {
+    railClientLeft,
+    railClientWidth,
+    currentScrollLeft,
+    unitClientLeft,
+    finalUnitWidth,
+    renderedUnitWidth,
+    pointerClientX,
+  } = params;
+  if (railClientWidth <= 0) {
+    return Math.max(0, Math.round(currentScrollLeft));
+  }
+  const unitStartInRail = unitClientLeft - railClientLeft + currentScrollLeft;
+  const unitEndInRail = unitStartInRail + finalUnitWidth;
+  let desired = currentScrollLeft;
+  if (unitStartInRail < currentScrollLeft) {
+    desired = unitStartInRail;
+  } else if (unitEndInRail > currentScrollLeft + railClientWidth) {
+    desired = Math.min(unitStartInRail, unitEndInRail - railClientWidth);
+  }
+
+  // Never auto-scroll far enough to push the currently rendered active unit out from under a stationary pointer.
+  if (pointerClientX != null && Number.isFinite(pointerClientX)) {
+    const pointerInRail = pointerClientX - railClientLeft;
+    if (pointerInRail >= 0 && pointerInRail <= railClientWidth) {
+      const liveWidth = Math.max(46, renderedUnitWidth ?? finalUnitWidth);
+      const minKeepUnderPointer = unitStartInRail - pointerInRail;
+      const maxKeepUnderPointer = unitStartInRail + liveWidth - pointerInRail;
+      desired = Math.min(Math.max(desired, minKeepUnderPointer), maxKeepUnderPointer);
+    }
+  }
+
+  return Math.max(0, Math.round(desired));
+}

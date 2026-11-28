@@ -20,6 +20,11 @@ export type PanelResizeEdge = 'top' | 'bottom';
 export type PanelHeightMode = 'automatic' | 'manual';
 export type MiniHubAnchorEdge = 'left' | 'right';
 
+export interface MiniHubLayoutState {
+  anchor: MiniHubAnchorEdge;
+  maxWorkWidth: number;
+}
+
 function onEvent<T>(name: string, handler: PayloadHandler<T>): Promise<StopListening> {
   return listen<T>(name, (event) => handler(event.payload));
 }
@@ -178,16 +183,20 @@ export function lockPanelResizeAxis() {
 
 export function syncMiniHubLayout(
   collapsedWidth: number,
-  maxExpandedWidth: number,
+  canvasWidth: number,
   height: number,
-  expanded: boolean,
+  openExtraWidth: number,
 ) {
-  return invoke<MiniHubAnchorEdge>('sync_minihub_layout', {
+  return invoke<MiniHubLayoutState | MiniHubAnchorEdge>('sync_minihub_layout', {
     collapsedWidth,
-    maxExpandedWidth,
+    canvasWidth,
     height,
-    expanded,
+    openExtraWidth,
   });
+}
+
+export function beginMiniHubDrag() {
+  return invoke<void>('begin_minihub_drag');
 }
 
 export function toggleMainWindowVisibility() {
@@ -240,6 +249,10 @@ export function onPanelHeightModeChanged(handler: PayloadHandler<PanelHeightMode
 
 export function onMiniHubAnchorChanged(handler: PayloadHandler<MiniHubAnchorEdge>) {
   return onEvent('minihub-anchor-changed', handler);
+}
+
+export function onMiniHubLayoutState(handler: PayloadHandler<MiniHubLayoutState>) {
+  return onEvent('minihub-layout-state', handler);
 }
 
 export function onMiniHubCursorLeft(handler: PayloadHandler<void>) {

@@ -1,16 +1,18 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
-  import { getCurrentWindow } from '@tauri-apps/api/window';
   import {
+    beginMiniHubDrag,
     getBootstrapState,
     onCatalogState,
     onMiniHubAnchorChanged,
     onMiniHubCursorLeft,
+    onMiniHubLayoutState,
     onSettingsState,
     onUsageState,
     syncMiniHubLayout,
     toggleMainWindowVisibility,
     type MiniHubAnchorEdge,
+    type MiniHubLayoutState,
   } from './backend';
   import Icon from './Icon.svelte';
   import { i18n, t } from './i18n.svelte';
@@ -18,16 +20,21 @@
   import { emptyProviderCatalog, ProviderCatalogIndex } from './metrics';
   import {
     buildMiniHubItems,
+    computeRailScrollTarget,
     MINIHUB_ARC_GAP_CAPACITY,
     MINIHUB_ARC_SWEEP_LENGTH,
     type MiniHubDialItem,
   } from './miniHub';
   import OpenQuotaMark from './OpenQuotaMark.svelte';
   import ProviderIcon from './ProviderIcon.svelte';
+  import { settingsStateDoesNotPrecede } from './settingsController.svelte';
   import type { SettingsViewState, UsageViewState } from './types';
 
   const emptyView: UsageViewState = { providers: {} };
-  const FALLBACK_DRAWER_WIDTH = 188;
+  const FALLBACK_DRAWER_WIDTH = 196;
+  const MIN_CANVAS_WIDTH = 520;
+  const VIEWPORT_PAD_X = 32; // 16px left + 16px right
+  const VIEWPORT_PAD_Y = 22;
 
   let viewState = $state<UsageViewState>(emptyView);
   let settingsState = $state<SettingsViewState | null>(null);
@@ -36,20 +43,76 @@
   let systemDark = $state(true);
   let systemReducedMotion = $state(false);
   let anchorEdge = $state<MiniHubAnchorEdge>('left');
+  let maxWorkWidth = $state(0);
   let activeId = $state<string | null>(null);
   let manualAccountIds = $state<Record<string, string>>({});
   let drawerWidths = $state<Record<string, number>>({});
   let pointerInsidePod = false;
-  let pointerDialId: string | null = null;
-  let interactionSeq = 0;
-  let windowExpanded = false;
   let lastSyncedSignature = '';
-  let expandPromise: Promise<void> | null = null;
-  let collapseTimer: ReturnType<typeof setTimeout> | undefined;
+  let syncInFlight = false;
+  let syncQueued = false;
+  let syncQueuedForce = false;
+  let syncRetryTimer: number | null = null;
+  let syncRetryAttempts = 0;
+  let railRevealTimer: number | null = null;
+  let activePointerClientX: number | null = null;
   let dragCleanup: (() => void) | null = null;
   let suppressClickUntil = 0;
+  let expandHandledByPointerDown = false;
   let podElement = $state<HTMLElement>();
+  let railElement = $state<HTMLElement>();
   let sizerElement = $state<HTMLElement>();
+
+  const maxPodWidth = $derived(
+    maxWorkWidth > 0 ? Math.max(132, Math.floor(maxWorkWidth - VIEWPORT_PAD_X)) : 0,
+  );
+
+  function clearRailRevealTimer() {
+    if (railRevealTimer !== null) {
+      window.clearTimeout(railRevealTimer);
+      railRevealTimer = null;
+    }
+  }
+
+  function applyLayoutStateResult(result: MiniHubLayoutState | MiniHubAnchorEdge) {
+    if (typeof result === 'string') {
+      anchorEdge = result;
+      return;
+    }
+    anchorEdge = result.anchor;
+    if (Number.isFinite(result.maxWorkWidth) && result.maxWorkWidth > 0) {
+      const nextMax = Math.floor(result.maxWorkWidth);
+      if (nextMax !== maxWorkWidth) {
+        maxWorkWidth = nextMax;
+        syncQueued = true;
+      }
+    }
+  }
+
+  function acceptSettingsSnapshot(next: SettingsViewState) {
+    if (settingsState && !settingsStateDoesNotPrecede(next, settingsState)) {
+      return;
+    }
+    settingsState = next;
+  }
+
+  function clearSyncRetry() {
+    if (syncRetryTimer !== null) {
+      window.clearTimeout(syncRetryTimer);
+      syncRetryTimer = null;
+    }
+  }
+
+  function scheduleSyncRetry() {
+    if (syncRetryTimer !== null || syncRetryAttempts >= 3) {
+      return;
+    }
+    syncRetryAttempts += 1;
+    syncRetryTimer = window.setTimeout(() => {
+      syncRetryTimer = null;
+      void syncBounds(true);
+    }, 220 * syncRetryAttempts);
+  }
 
   const resolvedDark = $derived.by(() => {
     const pref = settingsState?.settings.theme ?? 'system';
@@ -87,9 +150,11 @@
   $effect(() => {
     void items;
     void i18n.locale;
+    void activeId;
+    void maxPodWidth;
     void tick().then(() => {
       refreshDrawerWidths();
-      void syncBounds(windowExpanded);
+      void syncBounds();
     });
   });
 
@@ -103,7 +168,7 @@
       if (!id) continue;
       const rectWidth = el.getBoundingClientRect().width;
       const measured = Math.ceil(Math.max(el.offsetWidth, el.scrollWidth, rectWidth));
-      next[id] = measured > 0 ? measured + 2 : FALLBACK_DRAWER_WIDTH;
+      next[id] = measured > 0 ? measured + 4 : FALLBACK_DRAWER_WIDTH;
     }
     const prevKeys = Object.keys(drawerWidths);
     const nextKeys = Object.keys(next);
@@ -116,115 +181,145 @@
     return changed ? next : drawerWidths;
   }
 
-  function computeIntrinsicPodBounds(
+  function computeCanvasMetrics(
     pod: HTMLElement | undefined,
     itemList: MiniHubDialItem[],
     measuredDrawers: Record<string, number>,
-  ): { collapsedWidth: number; maxExpandedWidth: number; height: number } {
+    currentActiveId: string | null,
+    workWidthLimit: number,
+  ): { collapsedWidth: number; canvasWidth: number; height: number; openExtraWidth: number } {
     if (!pod) {
-      return { collapsedWidth: 240, maxExpandedWidth: 432, height: 68 };
+      return {
+        collapsedWidth: 240,
+        canvasWidth: MIN_CANVAS_WIDTH,
+        height: 72,
+        openExtraWidth: 0,
+      };
     }
-    const podPadX = 12; // 6px left + 6px right
+
+    const podBudget =
+      workWidthLimit > 0 ? Math.max(132, Math.floor(workWidthLimit - VIEWPORT_PAD_X)) : 0;
+    const podPadX = 12;
     const gripWidth = 12;
-    const dividerWidth = 5; // 1px width + 2px left/right margin
+    const dividerWidth = 5;
     const expandBtnWidth = 26;
-    const dialCollapsedWidth = 46; // 38px dial + 4px left/right unit padding
-    const childCount = pod.children.length;
-    const totalGaps = Math.max(0, childCount - 1) * 2;
+    const dialCollapsedWidth = 46;
+    const fixedGaps = itemList.length > 0 ? 6 : 4;
 
     let middleCollapsed: number;
     if (itemList.length > 0) {
-      middleCollapsed = itemList.length * dialCollapsedWidth;
+      middleCollapsed = itemList.length * dialCollapsedWidth + Math.max(0, itemList.length - 1) * 2;
     } else {
       const emptyEl = pod.querySelector<HTMLElement>('.mh-empty');
       middleCollapsed = emptyEl ? Math.ceil(emptyEl.scrollWidth) + 16 : 96;
     }
 
-    const basePodWidth =
-      podPadX + gripWidth + middleCollapsed + dividerWidth + expandBtnWidth + totalGaps;
+    const unconstrainedBasePodWidth =
+      podPadX + gripWidth + middleCollapsed + dividerWidth + expandBtnWidth + fixedGaps;
+
+    const livePodRect = pod.getBoundingClientRect();
+    const liveOpenDrawersWidth = Array.from(
+      pod.querySelectorAll<HTMLElement>('.unit-drawer'),
+    ).reduce((sum, el) => sum + el.getBoundingClientRect().width, 0);
+    const rawDomCollapsedPodWidth =
+      livePodRect.width > 0
+        ? Math.max(unconstrainedBasePodWidth, Math.ceil(livePodRect.width - liveOpenDrawersWidth))
+        : unconstrainedBasePodWidth;
+    const domCollapsedPodWidth =
+      podBudget > 0 ? Math.min(rawDomCollapsedPodWidth, podBudget) : rawDomCollapsedPodWidth;
 
     const maxDrawerExtra = itemList.reduce((max, item) => {
       const w = measuredDrawers[item.id] ?? FALLBACK_DRAWER_WIDTH;
       return Math.max(max, w);
     }, 0);
 
-    const shadowPadX = 32; // 16px left + 16px right viewport padding for shadow & ring
-    const expandedBufferX = maxDrawerExtra > 0 ? 12 : 0;
-    const shadowPadY = 22;
-    const podHeight = Math.max(46, Math.ceil(pod.getBoundingClientRect().height || 46));
-    const livePodBound = Math.ceil(pod.scrollWidth + shadowPadX + 8);
+    const rawActiveDrawer =
+      currentActiveId !== null ? (measuredDrawers[currentActiveId] ?? FALLBACK_DRAWER_WIDTH) : 0;
+    const expandedPodWidth =
+      podBudget > 0
+        ? Math.min(podBudget, unconstrainedBasePodWidth + rawActiveDrawer)
+        : domCollapsedPodWidth + rawActiveDrawer;
+    const openExtraWidth =
+      currentActiveId !== null
+        ? Math.max(0, Math.ceil(expandedPodWidth - domCollapsedPodWidth))
+        : 0;
+
+    const rawCollapsedWidth = Math.ceil(domCollapsedPodWidth + VIEWPORT_PAD_X);
+    const collapsedWidth =
+      workWidthLimit > 0
+        ? Math.min(rawCollapsedWidth, Math.floor(workWidthLimit))
+        : rawCollapsedWidth;
+    const desiredCanvasExtra = podBudget > 0 ? Math.min(maxDrawerExtra, podBudget) : maxDrawerExtra;
+    const canvasWidth = Math.max(
+      MIN_CANVAS_WIDTH,
+      Math.ceil(collapsedWidth + desiredCanvasExtra + 32),
+    );
+    const podHeight = Math.max(46, Math.ceil(livePodRect.height || 46));
+    const height = Math.max(68, Math.ceil(podHeight + VIEWPORT_PAD_Y));
 
     return {
-      collapsedWidth: Math.ceil(basePodWidth + shadowPadX),
-      maxExpandedWidth: Math.max(
-        Math.ceil(basePodWidth + maxDrawerExtra + shadowPadX + expandedBufferX),
-        livePodBound,
-      ),
-      height: Math.ceil(podHeight + shadowPadY),
+      collapsedWidth,
+      canvasWidth,
+      height,
+      openExtraWidth,
     };
   }
 
-  async function syncBounds(expanded: boolean, force = false): Promise<void> {
-    windowExpanded = expanded;
+  async function syncBounds(force = false): Promise<void> {
     if (!('__TAURI_INTERNALS__' in window)) return;
-    const widths = refreshDrawerWidths();
-    const { collapsedWidth, maxExpandedWidth, height } = computeIntrinsicPodBounds(
-      podElement,
-      items,
-      widths,
-    );
-    const signature = `${collapsedWidth}:${maxExpandedWidth}:${height}:${expanded}`;
-    if (!force && signature === lastSyncedSignature) {
+    if (syncInFlight) {
+      syncQueued = true;
+      syncQueuedForce = syncQueuedForce || force;
       return;
     }
-    lastSyncedSignature = signature;
+    syncInFlight = true;
+    let nextForce = force;
     try {
-      const edge = await syncMiniHubLayout(collapsedWidth, maxExpandedWidth, height, expanded);
-      anchorEdge = edge;
-    } catch {
-      lastSyncedSignature = '';
-    }
-  }
+      do {
+        syncQueued = false;
+        const runForce = nextForce || syncQueuedForce;
+        syncQueuedForce = false;
+        nextForce = false;
 
-  function ensureExpandedWindow(): Promise<void> {
-    if (collapseTimer) {
-      clearTimeout(collapseTimer);
-      collapseTimer = undefined;
-    }
-    if (windowExpanded && !expandPromise) {
-      return Promise.resolve();
-    }
-    if (!expandPromise) {
-      const pending = syncBounds(true, true).finally(() => {
-        if (expandPromise === pending) {
-          expandPromise = null;
+        const widths = refreshDrawerWidths();
+        const { collapsedWidth, canvasWidth, height, openExtraWidth } = computeCanvasMetrics(
+          podElement,
+          items,
+          widths,
+          activeId,
+          maxWorkWidth,
+        );
+        const dpr = (window.devicePixelRatio || 1).toFixed(2);
+        const signature = `${collapsedWidth}:${canvasWidth}:${height}:${openExtraWidth}:${maxWorkWidth}:${dpr}`;
+        if (!runForce && signature === lastSyncedSignature) {
+          continue;
         }
-      });
-      expandPromise = pending;
+        try {
+          const layoutResult = await syncMiniHubLayout(
+            collapsedWidth,
+            canvasWidth,
+            height,
+            openExtraWidth,
+          );
+          lastSyncedSignature = signature;
+          applyLayoutStateResult(layoutResult);
+          syncRetryAttempts = 0;
+          clearSyncRetry();
+        } catch {
+          lastSyncedSignature = '';
+          scheduleSyncRetry();
+        }
+      } while (syncQueued);
+    } finally {
+      syncInFlight = false;
     }
-    return expandPromise;
-  }
-
-  function scheduleWindowCollapse() {
-    if (collapseTimer) clearTimeout(collapseTimer);
-    const delay = reducedMotion ? 20 : 190;
-    collapseTimer = setTimeout(() => {
-      collapseTimer = undefined;
-      if (!pointerInsidePod && activeId === null) {
-        void syncBounds(false, true);
-      }
-    }, delay);
   }
 
   function resetPodExpansionState() {
-    interactionSeq += 1;
-    const hadActiveInteraction = pointerInsidePod || pointerDialId !== null || activeId !== null;
+    clearRailRevealTimer();
+    activePointerClientX = null;
     pointerInsidePod = false;
-    pointerDialId = null;
     activeId = null;
-    if (hadActiveInteraction || (windowExpanded && collapseTimer === undefined)) {
-      scheduleWindowCollapse();
-    }
   }
 
   function handleViewportMouseMove(event: MouseEvent) {
@@ -239,63 +334,93 @@
 
   function handlePodMouseEnter() {
     pointerInsidePod = true;
-    if (collapseTimer) {
-      clearTimeout(collapseTimer);
-      collapseTimer = undefined;
-    }
-    if (items.length > 0) {
-      void ensureExpandedWindow();
-    }
   }
 
   function handlePodMouseLeave() {
     resetPodExpansionState();
   }
 
-  function handleDialEnter(id: string) {
-    pointerInsidePod = true;
-    pointerDialId = id;
-    const seq = ++interactionSeq;
-    if (windowExpanded && !expandPromise) {
-      activeId = id;
-      return;
-    }
-    void ensureExpandedWindow().then(() => {
-      if (interactionSeq === seq && pointerInsidePod && pointerDialId === id) {
-        activeId = id;
-      }
+  function syncRailScrollForDial(id: string) {
+    if (!railElement || maxPodWidth <= 0 || activeId !== id) return;
+    const unit = railElement.querySelector<HTMLElement>(`[data-dial-id="${id}"]`);
+    if (!unit) return;
+    const railWidth = railElement.clientWidth;
+    if (railWidth <= 0) return;
+    const railRect = railElement.getBoundingClientRect();
+    const unitRect = unit.getBoundingClientRect();
+    const finalUnitWidth = 46 + (drawerWidths[id] ?? FALLBACK_DRAWER_WIDTH);
+    railElement.scrollLeft = computeRailScrollTarget({
+      railClientLeft: railRect.left,
+      railClientWidth: railWidth,
+      currentScrollLeft: railElement.scrollLeft,
+      unitClientLeft: unitRect.left,
+      finalUnitWidth,
+      renderedUnitWidth: unitRect.width > 0 ? unitRect.width : finalUnitWidth,
+      pointerClientX: activePointerClientX,
     });
+  }
+
+  function revealDialInRail(id: string) {
+    clearRailRevealTimer();
+    if (!railElement || maxPodWidth <= 0) return;
+    // When width animation is enabled, wait until the drawer finishes expanding before scrolling
+    // so the collapsed 46px dial is never shifted out from under the stationary hover pointer.
+    if (reducedMotion) {
+      void tick().then(() => {
+        syncRailScrollForDial(id);
+      });
+    } else {
+      railRevealTimer = window.setTimeout(() => {
+        railRevealTimer = null;
+        syncRailScrollForDial(id);
+      }, 185);
+    }
+  }
+
+  function handleDrawerTransitionEnd(event: TransitionEvent, id: string) {
+    if (event.propertyName === 'width' && activeId === id) {
+      clearRailRevealTimer();
+      syncRailScrollForDial(id);
+    }
+  }
+
+  function handleRailWheel(event: WheelEvent) {
+    if (!railElement || railElement.scrollWidth <= railElement.clientWidth) return;
+    if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+      event.preventDefault();
+      railElement.scrollLeft += event.deltaY;
+    }
+  }
+
+  function handleDialEnter(event: MouseEvent, id: string) {
+    pointerInsidePod = true;
+    activePointerClientX = event.clientX;
+    activeId = id;
+    revealDialInRail(id);
+  }
+
+  function handleDialMove(event: MouseEvent, id: string) {
+    if (activeId === id) {
+      activePointerClientX = event.clientX;
+    }
   }
 
   function handleDialLeave(id: string) {
-    interactionSeq += 1;
-    if (pointerDialId === id) {
-      pointerDialId = null;
-    }
     if (activeId === id) {
+      clearRailRevealTimer();
+      activePointerClientX = null;
       activeId = null;
     }
   }
 
-  function handleDialClick(id: string) {
+  function handleDialClick(event: MouseEvent, id: string) {
     if (Date.now() < suppressClickUntil) return;
-    if (activeId === id) {
-      interactionSeq += 1;
-      activeId = null;
-      return;
-    }
     pointerInsidePod = true;
-    pointerDialId = id;
-    const seq = ++interactionSeq;
-    if (windowExpanded && !expandPromise) {
-      activeId = id;
-      return;
+    activePointerClientX = event.clientX;
+    activeId = activeId === id ? null : id;
+    if (activeId === id) {
+      revealDialInRail(id);
     }
-    void ensureExpandedWindow().then(() => {
-      if (interactionSeq === seq && pointerInsidePod && pointerDialId === id) {
-        activeId = id;
-      }
-    });
   }
 
   function cycleAccount(event: MouseEvent, itemId: string) {
@@ -315,8 +440,21 @@
     });
   }
 
+  function handleExpandPointerDown(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (Date.now() < suppressClickUntil) return;
+    expandHandledByPointerDown = true;
+    void toggleMainWindowVisibility().catch(() => undefined);
+  }
+
   function handleOpenMainPanel(event: MouseEvent) {
     event.stopPropagation();
+    if (expandHandledByPointerDown) {
+      expandHandledByPointerDown = false;
+      return;
+    }
     if (Date.now() < suppressClickUntil) return;
     void toggleMainWindowVisibility().catch(() => undefined);
   }
@@ -329,17 +467,9 @@
   function startPodWindowDrag() {
     clearPendingDrag();
     suppressClickUntil = Date.now() + 300;
+    resetPodExpansionState();
     if (!('__TAURI_INTERNALS__' in window)) return;
-    void getCurrentWindow()
-      .startDragging()
-      .catch(() => undefined)
-      .finally(() => {
-        setTimeout(() => {
-          if (!podElement?.matches(':hover')) {
-            resetPodExpansionState();
-          }
-        }, 80);
-      });
+    void beginMiniHubDrag().catch(() => undefined);
   }
 
   function handleGripPointerDown(event: PointerEvent) {
@@ -351,7 +481,10 @@
 
   function handlePodPointerDown(event: PointerEvent) {
     if (event.button !== 0) return;
-    if (event.target instanceof Element && event.target.closest('.mh-drag-grip')) {
+    if (
+      event.target instanceof Element &&
+      event.target.closest('.mh-drag-grip, .mh-expand-btn, .mh-account-pill')
+    ) {
       return;
     }
     clearPendingDrag();
@@ -392,41 +525,49 @@
         resetPodExpansionState();
       }
     };
+    const handleViewportResize = () => {
+      refreshDrawerWidths();
+      void syncBounds(true);
+    };
     window.addEventListener('blur', handleBlur);
+    window.addEventListener('resize', handleViewportResize);
 
     const clock = window.setInterval(() => (now = Date.now()), 30_000);
     const listeners = createListenerRegistry(() => undefined);
     listeners.add(onUsageState((state) => (viewState = state)));
-    listeners.add(onSettingsState((state) => (settingsState = state)));
+    listeners.add(onSettingsState((state) => acceptSettingsSnapshot(state)));
     listeners.add(
       onCatalogState((nextCatalog) => {
         catalog = new ProviderCatalogIndex(nextCatalog);
       }),
     );
     listeners.add(onMiniHubAnchorChanged((edge) => (anchorEdge = edge)));
+    listeners.add(onMiniHubLayoutState((state) => applyLayoutStateResult(state)));
     listeners.add(onMiniHubCursorLeft(() => resetPodExpansionState()));
 
     void document.fonts?.ready?.then(() => {
       refreshDrawerWidths();
-      void syncBounds(windowExpanded);
+      void syncBounds(true);
     });
 
     void getBootstrapState()
       .then(async (bootstrap) => {
         catalog = new ProviderCatalogIndex(bootstrap.catalog);
-        settingsState = bootstrap.settings;
+        acceptSettingsSnapshot(bootstrap.settings);
         viewState = bootstrap.usage;
         await tick();
         refreshDrawerWidths();
-        await syncBounds(false, true);
+        await syncBounds(true);
       })
       .catch(() => undefined);
 
     return () => {
       clearPendingDrag();
-      if (collapseTimer) clearTimeout(collapseTimer);
+      clearSyncRetry();
+      clearRailRevealTimer();
       window.clearInterval(clock);
       window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('resize', handleViewportResize);
       darkQuery.removeEventListener('change', onDarkChange);
       motionQuery.removeEventListener('change', onMotionChange);
       listeners.dispose();
@@ -508,6 +649,7 @@
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div
     class="minihub-pod"
+    style:--mh-max-pod-width={maxPodWidth > 0 ? `${maxPodWidth}px` : undefined}
     bind:this={podElement}
     onmouseenter={handlePodMouseEnter}
     onmouseleave={handlePodMouseLeave}
@@ -532,62 +674,67 @@
         <span>{t('minihub.empty')}</span>
       </button>
     {:else}
-      {#each items as item (item.id)}
-        {@const isOpen = activeId === item.id}
-        {@const drawerWidth = drawerWidths[item.id] ?? FALLBACK_DRAWER_WIDTH}
-        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div
-          class="dial-unit"
-          class:is-open={isOpen}
-          aria-label={item.ariaName}
-          onmouseenter={() => handleDialEnter(item.id)}
-          onmouseleave={() => handleDialLeave(item.id)}
-          onclick={() => handleDialClick(item.id)}
-        >
-          <div class="dial-face">
-            <svg class="dial-svg" width="38" height="38" viewBox="0 0 38 38" aria-hidden="true">
-              <circle
-                cx="19"
-                cy="19"
-                r="15.2"
-                fill="none"
-                stroke="var(--mh-track)"
-                stroke-width="2.65"
-                stroke-dasharray="{MINIHUB_ARC_SWEEP_LENGTH} {MINIHUB_ARC_GAP_CAPACITY}"
-                stroke-linecap="round"
-              />
-              <circle
-                class="dial-arc"
-                class:dial-arc--critical={item.severity === 'critical'}
-                cx="19"
-                cy="19"
-                r="15.2"
-                fill="none"
-                stroke={item.ringColor}
-                stroke-width="2.65"
-                stroke-dasharray={item.arcFillDashArray}
-                stroke-linecap="round"
-              />
-            </svg>
-            <span class="dial-mark"><ProviderIcon providerId={item.id} size={13} /></span>
-            <span
-              class="dial-number"
-              class:dial-number--warning={item.severity === 'warning'}
-              class:dial-number--critical={item.severity === 'critical'}>{item.dialNumber}</span
-            >
-          </div>
-
+      <div class="mh-dial-rail" bind:this={railElement} onwheel={handleRailWheel}>
+        {#each items as item (item.id)}
+          {@const isOpen = activeId === item.id}
+          {@const drawerWidth = drawerWidths[item.id] ?? FALLBACK_DRAWER_WIDTH}
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
           <div
-            class="unit-drawer"
-            style:width={isOpen ? `${drawerWidth}px` : '0px'}
-            aria-hidden={!isOpen}
+            class="dial-unit"
+            class:is-open={isOpen}
+            data-dial-id={item.id}
+            aria-label={item.ariaName}
+            onmouseenter={(event) => handleDialEnter(event, item.id)}
+            onmousemove={(event) => handleDialMove(event, item.id)}
+            onmouseleave={() => handleDialLeave(item.id)}
+            onclick={(event) => handleDialClick(event, item.id)}
           >
-            <div class="drawer-inner">
-              {@render drawerContent(item, true)}
+            <div class="dial-face">
+              <svg class="dial-svg" width="38" height="38" viewBox="0 0 38 38" aria-hidden="true">
+                <circle
+                  cx="19"
+                  cy="19"
+                  r="15.2"
+                  fill="none"
+                  stroke="var(--mh-track)"
+                  stroke-width="2.65"
+                  stroke-dasharray="{MINIHUB_ARC_SWEEP_LENGTH} {MINIHUB_ARC_GAP_CAPACITY}"
+                  stroke-linecap="round"
+                />
+                <circle
+                  class="dial-arc"
+                  class:dial-arc--critical={item.severity === 'critical'}
+                  cx="19"
+                  cy="19"
+                  r="15.2"
+                  fill="none"
+                  stroke={item.ringColor}
+                  stroke-width="2.65"
+                  stroke-dasharray={item.arcFillDashArray}
+                  stroke-linecap="round"
+                />
+              </svg>
+              <span class="dial-mark"><ProviderIcon providerId={item.id} size={13} /></span>
+              <span
+                class="dial-number"
+                class:dial-number--warning={item.severity === 'warning'}
+                class:dial-number--critical={item.severity === 'critical'}>{item.dialNumber}</span
+              >
+            </div>
+
+            <div
+              class="unit-drawer"
+              style:width={isOpen ? `${drawerWidth}px` : '0px'}
+              aria-hidden={!isOpen}
+              ontransitionend={(event) => handleDrawerTransitionEnd(event, item.id)}
+            >
+              <div class="drawer-inner">
+                {@render drawerContent(item, true)}
+              </div>
             </div>
           </div>
-        </div>
-      {/each}
+        {/each}
+      </div>
     {/if}
 
     <span class="mh-divider" aria-hidden="true"></span>
@@ -596,6 +743,7 @@
       class="mh-expand-btn"
       title={t('minihub.openMainPanel')}
       aria-label={t('minihub.openMainPanel')}
+      onpointerdown={handleExpandPointerDown}
       onclick={handleOpenMainPanel}
     >
       <Icon name="expand-panel" size={12} strokeWidth={2} />
@@ -612,7 +760,6 @@
     justify-content: flex-start;
     padding: 9px 16px;
     background: transparent;
-    font-family: var(--font-sans);
     font-variant-numeric: tabular-nums;
     user-select: none;
     -webkit-user-select: none;
@@ -686,6 +833,7 @@
     display: inline-flex;
     flex: 0 0 auto;
     width: max-content;
+    max-width: var(--mh-max-pod-width, calc(100vw - 32px));
     align-items: center;
     gap: 2px;
     padding: 4px 6px;
@@ -693,6 +841,22 @@
     background: var(--mh-bg);
     color: var(--mh-text);
     box-shadow: var(--mh-shadow);
+  }
+
+  .mh-dial-rail {
+    position: relative;
+    display: inline-flex;
+    flex: 0 1 auto;
+    min-width: 0;
+    align-items: center;
+    gap: 2px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .mh-dial-rail::-webkit-scrollbar {
+    display: none;
   }
 
   .mh-drag-grip {

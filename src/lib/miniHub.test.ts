@@ -4,11 +4,13 @@ import { i18n } from './i18n.svelte';
 import { ProviderCatalogIndex } from './metrics';
 import {
   buildMiniHubItems,
+  computeRailScrollTarget,
   formatMiniHubCompactDuration,
   formatMiniHubResetToken,
   miniHubBrandColor,
   miniHubShortQuotaLabel,
 } from './miniHub';
+import componentCss from '../styles/components.css?raw';
 import MiniHubApp from './MiniHubApp.svelte';
 import { antigravityState, providerCatalog, settingsState } from '../test/appFixtures';
 import type { ProviderDefinition, QuotaWindow, SettingsViewState, UsageViewState } from './types';
@@ -47,6 +49,12 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
 
   afterEach(() => {
     cleanup();
+  });
+
+  it('removes the 320px main-panel max-width cap on html.minihub-root so >=520px canvas never clips', () => {
+    expect(componentCss).toMatch(
+      /html\.minihub-root,\s*html\.minihub-root body,\s*html\.minihub-root #app\s*\{\s*max-width:\s*none;\s*\}/s,
+    );
   });
 
   it('strips redundant self-provider prefixes while preserving multi-model pool labels', () => {
@@ -428,7 +436,7 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
     expect(invokeMock).toHaveBeenCalledWith('toggle_main_window_visibility');
   });
 
-  it('cancels stale in-flight expansion callbacks when pointer leaves dial before IPC resolves', async () => {
+  it('never expands unselected dials on outer pod hover and updates openExtraWidth without resizing canvasWidth', async () => {
     Object.defineProperty(window, '__TAURI_INTERNALS__', {
       value: {},
       configurable: true,
@@ -443,9 +451,149 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
       })),
     });
 
-    let resolveExpand!: (edge: 'left' | 'right') => void;
-    let layoutCalls = 0;
-    invokeMock.mockImplementation((command: string) => {
+    const layoutCalls: Array<{
+      collapsedWidth: number;
+      canvasWidth: number;
+      height: number;
+      openExtraWidth: number;
+    }> = [];
+
+    invokeMock.mockImplementation(
+      (
+        command: string,
+        payload?: {
+          collapsedWidth: number;
+          canvasWidth: number;
+          height: number;
+          openExtraWidth: number;
+        },
+      ) => {
+        if (command === 'get_bootstrap_state') {
+          return Promise.resolve({
+            catalog: providerCatalog,
+            usage: {
+              providers: {
+                codex: {
+                  ...antigravityState,
+                  snapshot: {
+                    ...antigravityState.snapshot!,
+                    providerId: 'codex',
+                    quotas: [
+                      {
+                        id: 'session',
+                        label: 'Session',
+                        usedPercent: 20,
+                        resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+                        periodSeconds: 18_000,
+                        format: 'percent',
+                        usedValue: null,
+                        limitValue: null,
+                        estimated: false,
+                      },
+                    ],
+                  },
+                },
+                antigravity: {
+                  ...antigravityState,
+                  snapshot: {
+                    ...antigravityState.snapshot!,
+                    providerId: 'antigravity',
+                    quotas: [
+                      {
+                        id: 'geminiPro',
+                        label: 'Gemini · 5h',
+                        usedPercent: 25,
+                        resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+                        periodSeconds: 18_000,
+                        format: 'percent',
+                        usedValue: null,
+                        limitValue: null,
+                        estimated: false,
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            settings: {
+              ...settingsState,
+              settings: {
+                ...settingsState.settings,
+                language: 'zhCn' as const,
+                providers: [
+                  ...settingsState.settings.providers,
+                  {
+                    id: 'antigravity',
+                    enabled: true,
+                    detected: true,
+                    expanded: false,
+                    metrics: [],
+                  },
+                ],
+              },
+            },
+          });
+        }
+        if (command === 'sync_minihub_layout' && payload) {
+          layoutCalls.push(payload);
+          return Promise.resolve('right');
+        }
+        return Promise.resolve(null);
+      },
+    );
+
+    const { container } = render(MiniHubApp);
+    const codexDial = await screen.findByLabelText('Codex');
+    const antigravityDial = await screen.findByLabelText('Antigravity');
+    const pod = container.querySelector('.minihub-pod') as HTMLElement;
+
+    // Entering outer pod shell NEVER auto-expands Antigravity or Codex
+    await fireEvent.mouseEnter(pod);
+    expect(codexDial.classList.contains('is-open')).toBe(false);
+    expect(antigravityDial.classList.contains('is-open')).toBe(false);
+
+    // Entering Codex ONLY opens Codex while keeping canvasWidth constant (>= 520px)
+    await fireEvent.mouseEnter(codexDial);
+    expect(codexDial.classList.contains('is-open')).toBe(true);
+    expect(antigravityDial.classList.contains('is-open')).toBe(false);
+
+    await waitFor(() => {
+      expect(layoutCalls.some((c) => c.openExtraWidth > 0)).toBe(true);
+    });
+    const widths = new Set(layoutCalls.map((c) => c.canvasWidth));
+    expect(widths.size).toBe(1);
+    expect(layoutCalls[0].canvasWidth).toBeGreaterThanOrEqual(520);
+
+    // Native cursor-left resets openExtraWidth back to 0 and closes Codex
+    eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
+    await waitFor(() => expect(codexDial.classList.contains('is-open')).toBe(false));
+    await waitFor(() => expect(layoutCalls.at(-1)?.openExtraWidth).toBe(0));
+
+    // Drag grip delegates to backend numbered drag session without mid-drag relayout timer
+    const grip = container.querySelector('.mh-drag-grip') as HTMLElement;
+    await fireEvent.pointerDown(grip, { button: 0 });
+    expect(invokeMock).toHaveBeenCalledWith('begin_minihub_drag');
+  });
+
+  it('flushes trailing openExtraWidth=0 collapse when pointer leaves while expand layout IPC is still in flight', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: {},
+      configurable: true,
+    });
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('dark'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+
+    let resolveInFlightExpand: ((edge: 'left' | 'right') => void) | null = null;
+    const extraHistory: number[] = [];
+
+    invokeMock.mockImplementation((command: string, payload?: { openExtraWidth: number }) => {
       if (command === 'get_bootstrap_state') {
         return Promise.resolve({
           catalog: providerCatalog,
@@ -479,128 +627,343 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
           },
         });
       }
-      if (command === 'sync_minihub_layout') {
-        layoutCalls += 1;
-        if (layoutCalls === 1) {
-          return Promise.resolve('left');
+      if (command === 'sync_minihub_layout' && payload) {
+        extraHistory.push(payload.openExtraWidth);
+        if (payload.openExtraWidth > 0 && !resolveInFlightExpand) {
+          return new Promise<'left' | 'right'>((resolve) => {
+            resolveInFlightExpand = resolve;
+          });
         }
-        return new Promise<'left' | 'right'>((resolve) => {
-          resolveExpand = resolve;
+        return Promise.resolve('right');
+      }
+      return Promise.resolve(null);
+    });
+
+    render(MiniHubApp);
+    const codexDial = await screen.findByLabelText('Codex');
+    await waitFor(() => expect(extraHistory).toContain(0));
+
+    // Hover Codex -> triggers openExtraWidth > 0 IPC that stays in flight
+    await fireEvent.mouseEnter(codexDial);
+    await waitFor(() => expect(resolveInFlightExpand).not.toBeNull());
+
+    // Leave Codex BEFORE expand IPC resolves -> must queue and flush openExtraWidth=0 once expand resolves
+    await fireEvent.mouseLeave(codexDial);
+    resolveInFlightExpand!('right');
+
+    await waitFor(() => {
+      expect(extraHistory.at(-1)).toBe(0);
+      expect(extraHistory.filter((v) => v > 0).length).toBeGreaterThanOrEqual(1);
+    });
+  });
+
+  it('rejects stale bootstrap settings when a newer settings-state event arrived earlier and retries transient layout failures', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: {},
+      configurable: true,
+    });
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('dark'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
+
+    let resolveBootstrap: ((value: unknown) => void) | null = null;
+    let layoutAttempts = 0;
+
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'get_bootstrap_state') {
+        return new Promise((resolve) => {
+          resolveBootstrap = resolve;
         });
+      }
+      if (command === 'sync_minihub_layout') {
+        layoutAttempts += 1;
+        if (layoutAttempts === 1) {
+          return Promise.reject(new Error('transient WebView2 bounds error'));
+        }
+        return Promise.resolve('right');
       }
       return Promise.resolve(null);
     });
 
     const { container } = render(MiniHubApp);
-    const codexDial = await screen.findByLabelText('Codex');
-    const pod = container.querySelector('.minihub-pod') as HTMLElement;
+    await waitFor(() => expect(resolveBootstrap).not.toBeNull());
 
-    // Click dial while sync_minihub_layout(true) is still in flight
-    await fireEvent.click(codexDial);
-    // Pointer leaves pod and re-enters outer pod shell before IPC finishes
-    await fireEvent.mouseLeave(codexDial);
-    await fireEvent.mouseLeave(pod);
-    await fireEvent.mouseEnter(pod);
+    // Newer settings-state (settingsRevision=5, theme='light') arrives BEFORE getBootstrapState resolves!
+    eventListeners.get('settings-state')?.({
+      payload: {
+        ...settingsState,
+        settingsRevision: 5,
+        accountRevision: 2,
+        settings: {
+          ...settingsState.settings,
+          theme: 'light' as const,
+          language: 'zhCn' as const,
+        },
+      },
+    });
 
-    resolveExpand('left');
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(codexDial.classList.contains('is-open')).toBe(false);
+    // Delayed bootstrap resolves with older settingsRevision=4 and theme='dark' -> must be ignored!
+    resolveBootstrap!({
+      catalog: providerCatalog,
+      usage: {
+        providers: {
+          codex: {
+            ...antigravityState,
+            snapshot: {
+              ...antigravityState.snapshot!,
+              providerId: 'codex',
+              quotas: [
+                {
+                  id: 'session',
+                  label: 'Session',
+                  usedPercent: 10,
+                  resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+                  periodSeconds: 18_000,
+                  format: 'percent',
+                  usedValue: null,
+                  limitValue: null,
+                  estimated: false,
+                },
+              ],
+            },
+          },
+        },
+      },
+      settings: {
+        ...settingsState,
+        settingsRevision: 4,
+        accountRevision: 2,
+        settings: {
+          ...settingsState.settings,
+          theme: 'dark' as const,
+          language: 'en' as const,
+        },
+      },
+    });
+
+    await screen.findByLabelText('Codex');
+    const viewport = container.querySelector('.minihub-viewport') as HTMLElement;
+    expect(viewport.dataset.surface).toBe('light');
+
+    // First sync_minihub_layout failed, automatic bounded retry recovers and updates data-anchor='right'
+    await waitFor(
+      () => {
+        expect(layoutAttempts).toBeGreaterThanOrEqual(2);
+        expect(viewport.dataset.anchor).toBe('right');
+      },
+      { timeout: 1500 },
+    );
   });
 
-  it('keeps collapse timer idempotent across repeated native leave ticks and handles sub-sample re-entry', async () => {
-    vi.useFakeTimers();
-    try {
-      Object.defineProperty(window, '__TAURI_INTERNALS__', {
-        value: {},
-        configurable: true,
-      });
-      Object.defineProperty(window, 'matchMedia', {
-        writable: true,
-        value: vi.fn().mockImplementation((query: string) => ({
-          matches: query.includes('dark'),
-          media: query,
-          addEventListener: vi.fn(),
-          removeEventListener: vi.fn(),
-        })),
-      });
+  it('constrains an 8-dial pod and open drawer within a narrow 384px logical work area while keeping grip and expand button pinned', async () => {
+    Object.defineProperty(window, '__TAURI_INTERNALS__', {
+      value: {},
+      configurable: true,
+    });
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes('dark'),
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+    });
 
-      const layoutArgs: boolean[] = [];
-      invokeMock.mockImplementation((command: string, payload?: { expanded?: boolean }) => {
+    const eightIds = [
+      'codex',
+      'claude',
+      'cursor',
+      'antigravity',
+      'copilot',
+      'devin',
+      'grok',
+      'openrouter',
+    ];
+    const eightCatalog = {
+      ...providerCatalog,
+      providers: eightIds.map((id) => ({
+        ...providerCatalog.providers[0],
+        id,
+        displayName: id === 'codex' ? 'Codex' : id.toUpperCase(),
+        shortName: id.slice(0, 2).toUpperCase(),
+        metrics: providerCatalog.providers[0].metrics.map((m) => ({
+          ...m,
+          id: m.id.replace(/^claude\./, `${id}.`),
+        })),
+      })),
+    };
+    const providersUsage: Record<string, typeof antigravityState> = {};
+    for (const id of eightIds) {
+      providersUsage[id] = {
+        ...antigravityState,
+        snapshot: {
+          ...antigravityState.snapshot!,
+          providerId: id,
+          quotas: [
+            {
+              id: 'session',
+              label: 'Session',
+              usedPercent: 20,
+              resetsAt: new Date(Date.now() + 3600_000).toISOString(),
+              periodSeconds: 18_000,
+              format: 'percent',
+              usedValue: null,
+              limitValue: null,
+              estimated: false,
+            },
+          ],
+        },
+      };
+    }
+
+    const layoutCalls: Array<{
+      collapsedWidth: number;
+      canvasWidth: number;
+      height: number;
+      openExtraWidth: number;
+    }> = [];
+
+    invokeMock.mockImplementation(
+      (
+        command: string,
+        payload?: {
+          collapsedWidth: number;
+          canvasWidth: number;
+          height: number;
+          openExtraWidth: number;
+        },
+      ) => {
         if (command === 'get_bootstrap_state') {
           return Promise.resolve({
-            catalog: providerCatalog,
-            usage: {
-              providers: {
-                codex: {
-                  ...antigravityState,
-                  snapshot: {
-                    ...antigravityState.snapshot!,
-                    providerId: 'codex',
-                    quotas: [
-                      {
-                        id: 'session',
-                        label: 'Session',
-                        usedPercent: 20,
-                        resetsAt: new Date(Date.now() + 3600_000).toISOString(),
-                        periodSeconds: 18_000,
-                        format: 'percent',
-                        usedValue: null,
-                        limitValue: null,
-                        estimated: false,
-                      },
-                    ],
-                  },
-                },
-              },
-            },
+            catalog: eightCatalog,
+            usage: { providers: providersUsage },
             settings: {
               ...settingsState,
-              settings: { ...settingsState.settings, language: 'zhCn' as const },
+              settings: {
+                ...settingsState.settings,
+                providers: eightIds.map((id) => ({
+                  id,
+                  enabled: true,
+                  detected: true,
+                  expanded: false,
+                  metrics: [],
+                })),
+              },
             },
           });
         }
-        if (command === 'sync_minihub_layout') {
-          layoutArgs.push(Boolean(payload?.expanded));
-          return Promise.resolve('left');
+        if (command === 'sync_minihub_layout' && payload) {
+          layoutCalls.push(payload);
+          return Promise.resolve({ anchor: 'right' as const, maxWorkWidth: 384 });
         }
         return Promise.resolve(null);
-      });
+      },
+    );
 
-      const { container } = render(MiniHubApp);
-      await vi.advanceTimersByTimeAsync(10);
-      const codexDial = screen.getByLabelText('Codex');
+    // Pure geometry check under right-anchored offset (rail left = 264, rail width = 291, open unit = 242):
+    expect(
+      computeRailScrollTarget({
+        railClientLeft: 264,
+        railClientWidth: 291,
+        currentScrollLeft: 0,
+        unitClientLeft: 264,
+        finalUnitWidth: 242,
+      }),
+    ).toBe(0);
+    expect(
+      computeRailScrollTarget({
+        railClientLeft: 264,
+        railClientWidth: 291,
+        currentScrollLeft: 0,
+        unitClientLeft: 264 + 3 * 48,
+        finalUnitWidth: 242,
+      }),
+    ).toBe(95);
+    expect(
+      computeRailScrollTarget({
+        railClientLeft: 264,
+        railClientWidth: 291,
+        currentScrollLeft: 0,
+        unitClientLeft: 264 + 7 * 48,
+        finalUnitWidth: 242,
+      }),
+    ).toBe(287);
+
+    const { container } = render(MiniHubApp);
+    await screen.findByLabelText('Codex');
+
+    await waitFor(() => {
       const pod = container.querySelector('.minihub-pod') as HTMLElement;
+      expect(pod.style.getPropertyValue('--mh-max-pod-width')).toBe('352px');
+      expect(layoutCalls.at(-1)!.collapsedWidth).toBeLessThanOrEqual(384);
+    });
 
-      await fireEvent.mouseEnter(pod);
-      await vi.advanceTimersByTimeAsync(5);
-      await fireEvent.mouseEnter(codexDial);
-      await vi.advanceTimersByTimeAsync(5);
-      expect(codexDial.classList.contains('is-open')).toBe(true);
+    // Simulate right-anchored 8-dial rail at canvas x=264 without mocking offsetLeft:
+    const rail = container.querySelector('.mh-dial-rail') as HTMLElement;
+    Object.defineProperty(rail, 'clientWidth', { value: 291, configurable: true });
+    rail.getBoundingClientRect = () =>
+      ({ left: 264, top: 9, right: 555, bottom: 55, width: 291, height: 46 }) as DOMRect;
 
-      // First native cursor-left starts 190ms collapse timer; repeated ticks at +60ms/+120ms must NOT reset it
-      eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
-      await vi.advanceTimersByTimeAsync(60);
-      eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
-      await vi.advanceTimersByTimeAsync(60);
-      eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
-      expect(layoutArgs.at(-1)).toBe(true);
-      await vi.advanceTimersByTimeAsync(75);
-      expect(layoutArgs.at(-1)).toBe(false);
+    const dials = Array.from(rail.querySelectorAll<HTMLElement>('.dial-unit'));
+    expect(dials.length).toBe(8);
+    dials.forEach((dial, idx) => {
+      dial.getBoundingClientRect = () => {
+        const isOpen = dial.classList.contains('is-open');
+        const width = isOpen ? 242 : 46;
+        const left = 264 + idx * 48 - rail.scrollLeft;
+        return { left, top: 13, right: left + width, bottom: 51, width, height: 38 } as DOMRect;
+      };
+    });
 
-      // Sub-60ms re-entry + exit before next native sample still collapses cleanly on next tick
-      await fireEvent.mouseEnter(pod);
-      await vi.advanceTimersByTimeAsync(1);
-      await fireEvent.mouseEnter(codexDial);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(codexDial.classList.contains('is-open')).toBe(true);
-      eventListeners.get('minihub-cursor-left')?.({ payload: undefined });
-      await vi.advanceTimersByTimeAsync(1);
-      expect(codexDial.classList.contains('is-open')).toBe(false);
-      await vi.advanceTimersByTimeAsync(195);
-      expect(layoutArgs.at(-1)).toBe(false);
-    } finally {
-      vi.useRealTimers();
-    }
+    // First dial under right-anchor offset (left=264) stays at scrollLeft=0 (never overscrolls!)
+    await fireEvent.mouseEnter(dials[0], { clientX: 280 });
+    expect(rail.scrollLeft).toBe(0);
+    await fireEvent.transitionEnd(dials[0].querySelector('.unit-drawer') as HTMLElement, {
+      propertyName: 'width',
+    });
+    expect(rail.scrollLeft).toBe(0);
+    await fireEvent.mouseLeave(dials[0]);
+
+    // Middle dial (#4, [408..454] before expand, pointer at clientX=424 / rail offset 160):
+    // MUST NOT scroll prematurely at t=0ms before width transition finishes, and after transitionend
+    // scrolls to 95 while keeping pointer clientX=424 inside dials[3] ([313..555])!
+    await fireEvent.mouseEnter(dials[3], { clientX: 424 });
+    expect(rail.scrollLeft).toBe(0);
+    await fireEvent.transitionEnd(dials[3].querySelector('.unit-drawer') as HTMLElement, {
+      propertyName: 'width',
+    });
+    expect(rail.scrollLeft).toBe(95);
+    const dial3After = dials[3].getBoundingClientRect();
+    expect(dial3After.left).toBeLessThanOrEqual(424);
+    expect(dial3After.right).toBeGreaterThanOrEqual(424);
+    await fireEvent.mouseLeave(dials[3]);
+
+    // Last dial (#8, [600..646] before expand, scrolled into view at rail.scrollLeft=355, pointer at clientX=520):
+    rail.scrollLeft = 355;
+    await fireEvent.mouseEnter(dials[7], { clientX: 520 });
+    expect(rail.scrollLeft).toBe(355);
+    await waitFor(() => {
+      const last = layoutCalls.at(-1)!;
+      expect(last.collapsedWidth + last.openExtraWidth).toBeLessThanOrEqual(384);
+      const drawer = dials[7].querySelector('.unit-drawer') as HTMLElement;
+      expect(Number.parseInt(drawer.style.width, 10)).toBeGreaterThanOrEqual(196);
+    });
+    await fireEvent.transitionEnd(dials[7].querySelector('.unit-drawer') as HTMLElement, {
+      propertyName: 'width',
+    });
+    const dial7After = dials[7].getBoundingClientRect();
+    expect(dial7After.left).toBeLessThanOrEqual(520);
+    expect(dial7After.right).toBeGreaterThanOrEqual(520);
+
+    expect(container.querySelector('.mh-drag-grip')).not.toBeNull();
+    expect(container.querySelector('.mh-expand-btn')).not.toBeNull();
+    expect(container.querySelector('.mh-dial-rail')).not.toBeNull();
   });
 });

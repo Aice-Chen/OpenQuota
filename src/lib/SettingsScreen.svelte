@@ -366,13 +366,15 @@
           onChange={(value) => patch({ windowMode: value as AppSettings['windowMode'] })}
         />
       </div>
-      <label class="setting-row"
-        ><span><b>{t('settings.miniHub')}</b></span><input
-          type="checkbox"
-          checked={Boolean(settings.miniHubEnabled)}
-          onchange={(event) => patch({ miniHubEnabled: event.currentTarget.checked })}
-        /></label
-      >
+      {#if platform === 'windows'}
+        <label class="setting-row"
+          ><span><b>{t('settings.miniHub')}</b></span><input
+            type="checkbox"
+            checked={Boolean(settings.miniHubEnabled)}
+            onchange={(event) => patch({ miniHubEnabled: event.currentTarget.checked })}
+          /></label
+        >
+      {/if}
     {/if}
     <div class="setting-row">
       <span><b>{t('settings.panelHeight')}</b></span><SelectMenu

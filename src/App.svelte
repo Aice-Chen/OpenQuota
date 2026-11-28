@@ -1176,17 +1176,19 @@
               </button>
             {/if}
             {#if settingsState.trayAvailable}
-              <button
-                class="window-mode-toggle"
-                class:window-mode-toggle--active={miniHubEnabled}
-                type="button"
-                aria-label={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
-                aria-pressed={miniHubEnabled}
-                data-tooltip={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
-                onclick={toggleMiniHub}
-              >
-                <Icon name="minihub" size={14} strokeWidth={1.9} />
-              </button>
+              {#if platform === 'windows'}
+                <button
+                  class="window-mode-toggle"
+                  class:window-mode-toggle--active={miniHubEnabled}
+                  type="button"
+                  aria-label={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
+                  aria-pressed={miniHubEnabled}
+                  data-tooltip={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
+                  onclick={toggleMiniHub}
+                >
+                  <Icon name="minihub" size={14} strokeWidth={1.9} />
+                </button>
+              {/if}
               <button
                 class="window-mode-toggle"
                 class:window-mode-toggle--active={floatingWindow}

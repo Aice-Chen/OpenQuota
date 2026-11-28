@@ -13,11 +13,18 @@ class CancelledSettingsMutation extends Error {
   }
 }
 
-function doesNotPrecede(candidate: SettingsViewState, current: SettingsViewState) {
+export function settingsStateDoesNotPrecede(
+  candidate: SettingsViewState,
+  current: SettingsViewState,
+) {
   return (
     candidate.settingsRevision >= current.settingsRevision &&
     candidate.accountRevision >= current.accountRevision
   );
+}
+
+function doesNotPrecede(candidate: SettingsViewState, current: SettingsViewState) {
+  return settingsStateDoesNotPrecede(candidate, current);
 }
 
 function strictlyFollows(candidate: SettingsViewState, current: SettingsViewState) {

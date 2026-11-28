@@ -2,7 +2,10 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{
     desktop_integration::DesktopIntegration,
-    minihub::{sync_minihub_layout as apply_minihub_layout, MiniHubAnchorEdge},
+    minihub::{
+        begin_minihub_drag as start_minihub_drag, sync_minihub_layout_async, MiniHubAnchorEdge,
+        MiniHubLayoutState,
+    },
     window::{
         finish_native_panel_resize, fit_panel_to_content as fit_native_panel_to_content,
         hide_main_window, lock_native_panel_resize_axis, panel_resize_edge,
@@ -92,28 +95,26 @@ pub fn quit_app(app: AppHandle) {
 pub async fn sync_minihub_layout(
     app: AppHandle,
     collapsed_width: f64,
-    max_expanded_width: f64,
+    canvas_width: f64,
     height: f64,
-    expanded: bool,
-) -> Result<MiniHubAnchorEdge, String> {
-    if !collapsed_width.is_finite() || !max_expanded_width.is_finite() || !height.is_finite() {
-        return Ok(MiniHubAnchorEdge::Left);
+    open_extra_width: f64,
+) -> Result<MiniHubLayoutState, String> {
+    if !collapsed_width.is_finite()
+        || !canvas_width.is_finite()
+        || !height.is_finite()
+        || !open_extra_width.is_finite()
+    {
+        return Ok(MiniHubLayoutState {
+            anchor: MiniHubAnchorEdge::Left,
+            max_work_width: 1920.0,
+        });
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let app_for_main = app.clone();
-    app.run_on_main_thread(move || {
-        let result = apply_minihub_layout(
-            &app_for_main,
-            collapsed_width,
-            max_expanded_width,
-            height,
-            expanded,
-        );
-        let _ = tx.send(result);
-    })
-    .map_err(|_| "OpenQuota MiniHub layout could not be scheduled.".to_owned())?;
-    rx.await
-        .map_err(|_| "OpenQuota MiniHub layout could not be completed.".to_owned())?
+    sync_minihub_layout_async(app, collapsed_width, canvas_width, height, open_extra_width).await
+}
+
+#[tauri::command]
+pub async fn begin_minihub_drag(app: AppHandle) -> Result<(), String> {
+    start_minihub_drag(app).await
 }
 
 #[tauri::command]
