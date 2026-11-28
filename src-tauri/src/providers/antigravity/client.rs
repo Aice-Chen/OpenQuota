@@ -1,11 +1,21 @@
+use base64::{
+    engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+    Engine,
+};
 use reqwest::{blocking::Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+use crate::hashing::sha256_hex;
 
 use super::{discovery::LanguageServer, rules::AntigravityRules, AntigravityError};
 
 const SERVICE: &str = "exa.language_server_pb.LanguageServerService";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const GOOGLE_USERINFO_URLS: [&str; 2] = [
+    "https://openidconnect.googleapis.com/v1/userinfo",
+    "https://www.googleapis.com/oauth2/v2/userinfo",
+];
 const GOOGLE_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 // Installed-app OAuth clients cannot keep this value confidential. Keep the public Antigravity
@@ -13,11 +23,119 @@ const GOOGLE_CLIENT_ID: &str =
 const GOOGLE_CLIENT_SECRET_PARTS: [&str; 2] = ["GOCSPX-", "K58FWR486LdLJ1mLB8sXC4z6qDAf"];
 const DEFAULT_TOKEN_LIFETIME_SECONDS: f64 = 3_600.0;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AntigravityUserProfile {
+    pub sub_hash: Option<String>,
+    pub email_hash: Option<String>,
+    pub short_email: Option<String>,
+}
+
+impl AntigravityUserProfile {
+    pub fn is_identified(&self) -> bool {
+        self.sub_hash.is_some() || self.email_hash.is_some()
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        if let (Some(left), Some(right)) = (&self.sub_hash, &other.sub_hash) {
+            return left == right;
+        }
+        if let (Some(left), Some(right)) = (&self.email_hash, &other.email_hash) {
+            return left == right;
+        }
+        false
+    }
+
+    pub fn merge_from(&mut self, incoming: &Self) -> bool {
+        if let (Some(existing_sub), Some(incoming_sub)) = (&self.sub_hash, &incoming.sub_hash) {
+            if existing_sub != incoming_sub {
+                return false;
+            }
+        }
+        if let (Some(existing_email), Some(incoming_email)) =
+            (&self.email_hash, &incoming.email_hash)
+        {
+            if existing_email != incoming_email {
+                return false;
+            }
+        }
+        let mut changed = false;
+        if self.sub_hash.is_none() && incoming.sub_hash.is_some() {
+            self.sub_hash.clone_from(&incoming.sub_hash);
+            changed = true;
+        }
+        if self.email_hash.is_none() && incoming.email_hash.is_some() {
+            self.email_hash.clone_from(&incoming.email_hash);
+            changed = true;
+        }
+        if incoming.short_email.is_some() && self.short_email != incoming.short_email {
+            self.short_email.clone_from(&incoming.short_email);
+            changed = true;
+        }
+        changed
+    }
+}
+
+pub fn profile_from_claims(
+    sub: Option<&str>,
+    email: Option<&str>,
+) -> Option<AntigravityUserProfile> {
+    let sub_hash = sub
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| sha256_hex(value.as_bytes()));
+    let normalized_email = email
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase());
+    let email_hash = normalized_email
+        .as_deref()
+        .map(|value| sha256_hex(value.as_bytes()));
+    let short_email = email
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.split('@').next())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if sub_hash.is_none() && email_hash.is_none() && short_email.is_none() {
+        return None;
+    }
+    Some(AntigravityUserProfile {
+        sub_hash,
+        email_hash,
+        short_email,
+    })
+}
+
+pub fn profile_from_id_token(id_token: &str) -> Option<AntigravityUserProfile> {
+    let payload_segment = id_token.trim().split('.').nth(1)?;
+    let decoded = URL_SAFE_NO_PAD
+        .decode(payload_segment)
+        .or_else(|_| URL_SAFE.decode(payload_segment))
+        .ok()?;
+    let value = serde_json::from_slice::<Value>(&decoded).ok()?;
+    profile_from_claims(
+        value.get("sub").and_then(Value::as_str),
+        value.get("email").and_then(Value::as_str),
+    )
+}
+
+fn profile_from_userinfo_value(value: &Value) -> Option<AntigravityUserProfile> {
+    profile_from_claims(
+        value
+            .get("sub")
+            .or_else(|| value.get("id"))
+            .and_then(Value::as_str),
+        value.get("email").and_then(Value::as_str),
+    )
+}
+
 pub struct AntigravityClient {
     local: Client,
     remote: Client,
     cloud_bases: Vec<String>,
     google_token_url: String,
+    userinfo_urls: Vec<String>,
     hub_user_agent: String,
 }
 
@@ -37,6 +155,7 @@ pub enum RefreshOutcome {
     Refreshed {
         access_token: String,
         expires_in_seconds: f64,
+        profile: Option<AntigravityUserProfile>,
     },
     AuthFailed,
     Unavailable,
@@ -46,6 +165,7 @@ pub enum RefreshOutcome {
 struct GoogleTokenResponse {
     access_token: Option<String>,
     expires_in: Option<f64>,
+    id_token: Option<String>,
 }
 
 impl AntigravityClient {
@@ -53,6 +173,10 @@ impl AntigravityClient {
         Self::with_endpoints(
             rules.cloud_bases.clone(),
             GOOGLE_TOKEN_URL.to_owned(),
+            GOOGLE_USERINFO_URLS
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             rules.hub_user_agent(),
             std::time::Duration::from_secs(15),
         )
@@ -61,6 +185,7 @@ impl AntigravityClient {
     fn with_endpoints(
         cloud_bases: Vec<String>,
         google_token_url: String,
+        userinfo_urls: Vec<String>,
         hub_user_agent: String,
         remote_timeout: std::time::Duration,
     ) -> Result<Self, AntigravityError> {
@@ -76,6 +201,7 @@ impl AntigravityClient {
                 .map_err(|_| AntigravityError::Unavailable)?,
             cloud_bases,
             google_token_url,
+            userinfo_urls,
             hub_user_agent,
         })
     }
@@ -210,9 +336,11 @@ impl AntigravityClient {
                         .expires_in
                         .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
                         .unwrap_or(DEFAULT_TOKEN_LIFETIME_SECONDS);
+                    let profile = body.id_token.as_deref().and_then(profile_from_id_token);
                     Some(RefreshOutcome::Refreshed {
                         access_token,
                         expires_in_seconds,
+                        profile,
                     })
                 })
                 .unwrap_or(RefreshOutcome::Unavailable);
@@ -228,16 +356,47 @@ impl AntigravityClient {
             RefreshOutcome::Unavailable
         }
     }
+
+    pub fn fetch_user_profile(&self, token: &str) -> Option<AntigravityUserProfile> {
+        for url in &self.userinfo_urls {
+            let Ok(response) = self
+                .remote
+                .get(url)
+                .bearer_auth(token)
+                .header("Accept", "application/json")
+                .header("User-Agent", "agy")
+                .send()
+            else {
+                continue;
+            };
+            if matches!(
+                response.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ) {
+                return None;
+            }
+            if response.status().is_success() {
+                if let Ok(value) = response.json::<Value>() {
+                    if let Some(profile) = profile_from_userinfo_value(&value) {
+                        return Some(profile);
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use serde_json::json;
 
     use super::{
-        AntigravityClient, AntigravityRules, CloudOutcome, CloudUserAgent, RefreshOutcome,
+        profile_from_id_token, AntigravityClient, AntigravityRules, CloudOutcome, CloudUserAgent,
+        RefreshOutcome,
     };
     use crate::providers::test_http;
 
@@ -245,6 +404,7 @@ mod tests {
         AntigravityClient::with_endpoints(
             vec![base.to_owned()],
             format!("{base}/token"),
+            vec![format!("{base}/userinfo")],
             AntigravityRules::bundled().hub_user_agent(),
             Duration::from_secs(1),
         )
@@ -303,7 +463,7 @@ mod tests {
         );
         assert!(matches!(
             client(&success).refresh_google_token("secret-refresh"),
-            RefreshOutcome::Refreshed { access_token, expires_in_seconds }
+            RefreshOutcome::Refreshed { access_token, expires_in_seconds, .. }
                 if access_token == "fresh-token" && expires_in_seconds == 1800.0
         ));
 
@@ -329,6 +489,7 @@ mod tests {
         let timeout_client = AntigravityClient::with_endpoints(
             vec![timeout.clone()],
             format!("{timeout}/token"),
+            vec![format!("{timeout}/userinfo")],
             AntigravityRules::bundled().hub_user_agent(),
             test_http::TIMEOUT_TEST_CLIENT_LIMIT,
         )
@@ -337,5 +498,26 @@ mod tests {
             timeout_client.refresh_google_token("secret-refresh"),
             RefreshOutcome::Unavailable
         ));
+    }
+
+    #[test]
+    fn extracts_stable_profile_from_id_token_and_userinfo() {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+        let payload =
+            URL_SAFE_NO_PAD.encode(r#"{"sub":"google-sub-123","email":"Personal.User@Gmail.com"}"#);
+        let jwt = format!("{header}.{payload}.sig");
+        let parsed = profile_from_id_token(&jwt).unwrap();
+        assert_eq!(parsed.short_email.as_deref(), Some("Personal.User"));
+        assert!(parsed.sub_hash.is_some());
+        assert!(parsed.email_hash.is_some());
+
+        let userinfo = test_http::serve_once(
+            200,
+            &[],
+            r#"{"sub":"google-sub-123","email":"personal.user@gmail.com"}"#,
+        );
+        let fetched = client(&userinfo).fetch_user_profile("access").unwrap();
+        assert!(parsed.matches(&fetched));
+        assert_eq!(parsed.email_hash, fetched.email_hash);
     }
 }

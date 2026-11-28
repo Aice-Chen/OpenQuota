@@ -450,5 +450,86 @@ describe('M3 multi-account catalog capabilities and UI', () => {
     expect(activeIdentity?.querySelector('.accounts-roster-name')?.textContent).toBe('家庭');
     expect(activeIdentity?.querySelector('.accounts-active-dot')).not.toBeNull();
     expect(rows[1]?.querySelector('.accounts-active-dot')).toBeNull();
+    // Both initial account and added account expose remove buttons in multi-account roster
+    expect(rows[0]?.querySelector('.danger-trigger.compact')).not.toBeNull();
+    expect(rows[1]?.querySelector('.danger-trigger.compact')).not.toBeNull();
+  });
+
+  it('shows a single recognized initial account in the roster with a remove entry and hides when unrecognized', async () => {
+    const singleCatalog: ProviderCatalog = {
+      providers: [sampleCatalog().providers[0]],
+      apiKeyProviderIds: [],
+      multiAccountProviderIds: ['antigravity'],
+      removableProviderIds: [],
+    };
+    const index = new ProviderCatalogIndex(singleCatalog);
+
+    // Unrecognized initial placeholder: roster stays hidden
+    const unrecognizedSettings = {
+      ...settingsState.settings,
+      providers: [
+        {
+          id: 'antigravity',
+          enabled: false,
+          detected: false,
+          expanded: false,
+          metrics: [],
+        },
+      ],
+    };
+    const emptyRender = render(ProviderAccountsSection, {
+      providerId: 'antigravity',
+      providerName: 'Antigravity',
+      canAddAccount: true,
+      canRemoveAccount: false,
+      settings: unrecognizedSettings,
+      viewState: { providers: {} },
+      catalog: index,
+    });
+    expect(emptyRender.container.querySelectorAll('.accounts-roster-row').length).toBe(0);
+    cleanup();
+
+    // Recognized initial account: roster shows row + delete button
+    const recognizedSettings = {
+      ...settingsState.settings,
+      accountNames: { antigravity: '家庭' },
+      providers: [
+        {
+          id: 'antigravity',
+          enabled: true,
+          detected: true,
+          expanded: false,
+          metrics: [],
+        },
+      ],
+    };
+    const fakeBootstrap = {
+      catalog: singleCatalog,
+      usage: { providers: {} },
+      settings: {} as BootstrapState['settings'],
+    } as BootstrapState;
+    backendMocks.removeProviderAccount.mockResolvedValue(fakeBootstrap);
+    const onAccountRemoved = vi.fn();
+
+    const { container, getByRole } = render(ProviderAccountsSection, {
+      providerId: 'antigravity',
+      providerName: 'Antigravity',
+      canAddAccount: true,
+      canRemoveAccount: false,
+      settings: recognizedSettings,
+      viewState: { providers: {} },
+      catalog: index,
+      onAccountRemoved,
+    });
+
+    const rows = container.querySelectorAll('.accounts-roster-row');
+    expect(rows.length).toBe(1);
+    await fireEvent.click(getByRole('button', { name: 'Remove 家庭?' }));
+    await fireEvent.click(getByRole('button', { name: 'Remove Account' }));
+
+    await waitFor(() => {
+      expect(backendMocks.removeProviderAccount).toHaveBeenCalledWith('antigravity');
+      expect(onAccountRemoved).toHaveBeenCalledWith(fakeBootstrap, 'antigravity');
+    });
   });
 });

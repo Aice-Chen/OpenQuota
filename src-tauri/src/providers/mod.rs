@@ -112,14 +112,6 @@ pub enum OwnedCacheIdentity {
 }
 
 impl OwnedCacheIdentity {
-    pub fn from_borrowed(identity: CacheIdentity<'_>) -> Self {
-        match identity {
-            CacheIdentity::Unscoped => Self::Unscoped,
-            CacheIdentity::Resolved(value) => Self::Resolved(value.to_owned()),
-            CacheIdentity::Unresolved => Self::Unresolved,
-        }
-    }
-
     pub fn as_borrowed(&self) -> CacheIdentity<'_> {
         match self {
             Self::Unscoped => CacheIdentity::Unscoped,
@@ -146,15 +138,6 @@ pub struct ProviderRefresh {
     pub snapshot: ProviderSnapshot,
     pub cache_identity: Option<String>,
     pub account: Option<AccountRefresh>,
-}
-
-impl<'a> CacheIdentity<'a> {
-    pub fn resolved_value(self) -> Option<&'a str> {
-        match self {
-            Self::Resolved(value) => Some(value),
-            Self::Unscoped | Self::Unresolved => None,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -185,12 +168,19 @@ pub struct AddedAccountRuntime {
     pub provider_id: String,
     pub custom_name: Option<String>,
     pub runtime: std::sync::Arc<dyn UsageProvider>,
+    pub pending_record: Option<(String, String, String, String)>,
 }
 
 pub trait UsageProvider: Send + Sync {
     fn definition(&self) -> ProviderDefinition;
     fn has_local_credentials(&self) -> bool;
     fn refresh(&self) -> Result<ProviderSnapshot, ProviderError>;
+
+    fn slot_epoch(&self) -> u64 {
+        1
+    }
+
+    fn invalidate_slot(&self) {}
 
     fn refresh_for_service(&self) -> Result<ProviderRefresh, ProviderError> {
         let snapshot = self.refresh()?;
@@ -201,8 +191,8 @@ pub trait UsageProvider: Send + Sync {
         })
     }
 
-    fn cache_identity(&self) -> CacheIdentity<'_> {
-        CacheIdentity::Unscoped
+    fn cache_identity(&self) -> OwnedCacheIdentity {
+        OwnedCacheIdentity::Unscoped
     }
 
     fn supports_account_names(&self) -> bool {
@@ -221,11 +211,19 @@ pub trait UsageProvider: Send + Sync {
         false
     }
 
+    fn has_removable_primary_account(
+        &self,
+        _storage: &crate::storage::Storage,
+        _app_data_dir: &std::path::Path,
+    ) -> bool {
+        false
+    }
+
     fn supports_api_key_configuration(&self) -> bool {
         false
     }
 
-    fn account_identity(&self) -> Option<&str> {
+    fn account_identity(&self) -> Option<String> {
         None
     }
 
@@ -290,6 +288,26 @@ pub trait UsageProvider: Send + Sync {
 
     fn companion_account_ids_on_remove(&self, _storage: &crate::storage::Storage) -> Vec<String> {
         Vec::new()
+    }
+
+    fn promote_account_from(
+        &self,
+        _source_provider_id: &str,
+        _source_identity: Option<&str>,
+        _source_label: Option<&str>,
+        _source_active: bool,
+        _storage: &crate::storage::Storage,
+        _app_data_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        Err("That account cannot be removed.".to_owned())
+    }
+
+    fn clear_primary_account(
+        &self,
+        _storage: &crate::storage::Storage,
+        _app_data_dir: &std::path::Path,
+    ) -> Result<(), String> {
+        Err("That account cannot be removed.".to_owned())
     }
 
     fn remove_account(

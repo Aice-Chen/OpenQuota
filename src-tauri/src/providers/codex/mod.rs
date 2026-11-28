@@ -8,7 +8,10 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use chrono::Utc;
@@ -25,9 +28,9 @@ use crate::{
     pricing::PricingStore,
     providers::{
         allocate_family_account_id, is_account_provider_id, log_usage::scan_or_cached_usage,
-        AddedAccountRuntime, CacheIdentity, UsageProvider,
+        AddedAccountRuntime, CacheIdentity, OwnedCacheIdentity, UsageProvider,
     },
-    storage::Storage,
+    storage::{Storage, PRIMARY_CLEARED_IDENTITY},
 };
 
 use self::{
@@ -172,7 +175,7 @@ impl From<crate::storage::StorageError> for CodexError {
 enum CodexAccountMode {
     Default {
         app_data_dir: Option<PathBuf>,
-        pinned_identity: OnceLock<String>,
+        pinned_identity: Mutex<Option<String>>,
     },
     SavedAccount {
         provider_id: String,
@@ -184,6 +187,9 @@ enum CodexAccountMode {
 
 pub struct CodexProvider {
     mode: CodexAccountMode,
+    slot_lock: Mutex<()>,
+    primary_cleared: AtomicBool,
+    slot_epoch: AtomicU64,
     cached_label: Mutex<Option<String>>,
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
@@ -201,7 +207,7 @@ impl CodexProvider {
             .unwrap_or_default();
         let other_ids = records
             .iter()
-            .filter(|(_, provider_id, _)| provider_id != FAMILY)
+            .filter(|(id, provider_id, _)| provider_id != FAMILY && id != PRIMARY_CLEARED_IDENTITY)
             .map(|(id, _, _)| id.as_str())
             .collect::<HashSet<_>>();
         let existing_primary = records
@@ -211,24 +217,29 @@ impl CodexProvider {
 
         let candidates = CodexAuthState::load_candidates().ok();
         let primary_path = primary_auth_path(&app_data_dir);
-        let pinned_identity = OnceLock::new();
+        let mut initial_pinned = None;
+        let mut initial_cleared = false;
         let mut initial_label = None;
 
         if let Some(primary_id) = existing_primary {
-            if let Some(live) = candidates.as_ref().and_then(|list| {
-                list.iter().find(|s| {
-                    s.account_identity()
-                        .map(|id| account_identity_key(&id))
-                        .as_deref()
-                        == Some(primary_id.as_str())
-                })
-            }) {
-                let _ = CodexAuthState::save_saved_file(&primary_path, &live.document);
-                initial_label = live.short_email_label();
-            } else if let Ok(saved) = CodexAuthState::load_saved_file(&primary_path) {
-                initial_label = saved.short_email_label();
+            if primary_id == PRIMARY_CLEARED_IDENTITY {
+                initial_cleared = true;
+            } else {
+                if let Some(live) = candidates.as_ref().and_then(|list| {
+                    list.iter().find(|s| {
+                        s.account_identity()
+                            .map(|id| account_identity_key(&id))
+                            .as_deref()
+                            == Some(primary_id.as_str())
+                    })
+                }) {
+                    let _ = CodexAuthState::save_saved_file(&primary_path, &live.document);
+                    initial_label = live.short_email_label();
+                } else if let Ok(saved) = CodexAuthState::load_saved_file(&primary_path) {
+                    initial_label = saved.short_email_label();
+                }
+                initial_pinned = Some(primary_id);
             }
-            let _ = pinned_identity.set(primary_id);
         } else if let Some(first_valid) = candidates.as_ref().and_then(|list| {
             list.iter().find(|s| {
                 s.account_identity()
@@ -243,15 +254,18 @@ impl CodexProvider {
                 let _ = crate::providers::remember_default_account(&storage, FAMILY, &identity);
                 let _ = CodexAuthState::save_saved_file(&primary_path, &first_valid.document);
                 initial_label = first_valid.short_email_label();
-                let _ = pinned_identity.set(identity);
+                initial_pinned = Some(identity);
             }
         }
 
         Ok(Self {
             mode: CodexAccountMode::Default {
                 app_data_dir: Some(app_data_dir),
-                pinned_identity,
+                pinned_identity: Mutex::new(initial_pinned),
             },
+            slot_lock: Mutex::new(()),
+            primary_cleared: AtomicBool::new(initial_cleared),
+            slot_epoch: AtomicU64::new(1),
             cached_label: Mutex::new(initial_label),
             storage,
             pricing,
@@ -278,6 +292,9 @@ impl CodexProvider {
                 identity,
                 auth_path,
             },
+            slot_lock: Mutex::new(()),
+            primary_cleared: AtomicBool::new(false),
+            slot_epoch: AtomicU64::new(1),
             cached_label: Mutex::new(initial_label),
             storage,
             pricing,
@@ -301,12 +318,22 @@ impl CodexProvider {
             .load_provider_account_records(FAMILY)
             .unwrap_or_default()
             .into_iter()
-            .filter(|(_, provider_id, _)| provider_id != FAMILY)
+            .filter(|(id, provider_id, _)| provider_id != FAMILY && id != PRIMARY_CLEARED_IDENTITY)
             .map(|(identity, provider_id, _)| (identity, provider_id))
             .collect()
     }
 
+    fn ensure_epoch(&self, expected_epoch: u64) -> Result<(), CodexError> {
+        (self.slot_epoch.load(Ordering::SeqCst) == expected_epoch)
+            .then_some(())
+            .ok_or(CodexError::AccountChanged)
+    }
+
     fn refresh_with_identity(&self) -> Result<(ProviderSnapshot, Option<String>), CodexError> {
+        let start_epoch = self.slot_epoch.load(Ordering::SeqCst);
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return Err(CodexError::NotLoggedIn);
+        }
         let now = Utc::now();
         match &self.mode {
             CodexAccountMode::Default {
@@ -325,15 +352,18 @@ impl CodexProvider {
                     candidates.len()
                 );
 
-                if let Some(expected_id) = pinned_identity.get() {
+                let current_pinned = pinned_identity.lock().ok().and_then(|g| g.clone());
+                if let Some(expected_id) = current_pinned.as_deref() {
                     if let Some(mut live_match) = candidates.into_iter().find(|s| {
                         s.account_identity()
                             .map(|id| account_identity_key(&id))
                             .as_deref()
-                            == Some(expected_id.as_str())
+                            == Some(expected_id)
                     }) {
                         let snapshot =
                             self.refresh_candidate(&mut live_match, now, Some(expected_id), true)?;
+                        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        self.ensure_epoch(start_epoch)?;
                         if let Some(dir) = app_data_dir {
                             let _ = CodexAuthState::save_saved_file(
                                 &primary_auth_path(dir),
@@ -343,21 +373,32 @@ impl CodexProvider {
                         if let Ok(mut label) = self.cached_label.lock() {
                             *label = live_match.short_email_label();
                         }
-                        return Ok((snapshot, Some(expected_id.clone())));
+                        return Ok((snapshot, Some(expected_id.to_owned())));
                     }
 
                     if let Some(dir) = app_data_dir {
                         let primary_path = primary_auth_path(dir);
                         if primary_path.is_file() {
                             let mut saved_auth = CodexAuthState::load_saved_file(&primary_path)?;
-                            let snapshot =
-                                self.refresh_candidate(&mut saved_auth, now, None, true)?;
+                            let candidate_expected = saved_auth
+                                .account_identity()
+                                .is_some()
+                                .then_some(expected_id);
+                            let snapshot = self.refresh_candidate(
+                                &mut saved_auth,
+                                now,
+                                candidate_expected,
+                                true,
+                            )?;
+                            let _slot_guard =
+                                self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            self.ensure_epoch(start_epoch)?;
                             if let Ok(mut label) = self.cached_label.lock() {
                                 if let Some(email_label) = saved_auth.short_email_label() {
                                     *label = Some(email_label);
                                 }
                             }
-                            return Ok((snapshot, Some(expected_id.clone())));
+                            return Ok((snapshot, Some(expected_id.to_owned())));
                         }
                     }
 
@@ -373,7 +414,9 @@ impl CodexProvider {
                                 .flatten()
                         })
                     {
-                        return Ok((cached, Some(expected_id.clone())));
+                        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        self.ensure_epoch(start_epoch)?;
+                        return Ok((cached, Some(expected_id.to_owned())));
                     }
                     return Err(CodexError::NotLoggedIn);
                 }
@@ -390,13 +433,18 @@ impl CodexProvider {
                     }
                     match self.refresh_candidate(&mut auth, now, identity.as_deref(), true) {
                         Ok(snapshot) => {
+                            let _slot_guard =
+                                self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            self.ensure_epoch(start_epoch)?;
                             if let Some(id) = &identity {
                                 let _ = crate::providers::remember_default_account(
                                     &self.storage,
                                     FAMILY,
                                     id,
                                 );
-                                let _ = pinned_identity.set(id.clone());
+                                if let Ok(mut guard) = pinned_identity.lock() {
+                                    *guard = Some(id.clone());
+                                }
                             }
                             if let Some(dir) = app_data_dir {
                                 let _ = CodexAuthState::save_saved_file(
@@ -444,9 +492,11 @@ impl CodexProvider {
                             == Some(identity.as_str())
                     })
                 {
-                    let _ = CodexAuthState::save_saved_file(auth_path, &live_match.document);
                     let snapshot =
                         self.refresh_candidate(&mut live_match, now, Some(identity), false)?;
+                    let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    self.ensure_epoch(start_epoch)?;
+                    let _ = CodexAuthState::save_saved_file(auth_path, &live_match.document);
                     if let Ok(mut label) = self.cached_label.lock() {
                         if let Some(email_label) = live_match.short_email_label() {
                             *label = Some(email_label);
@@ -455,7 +505,13 @@ impl CodexProvider {
                     return Ok((snapshot, Some(identity.clone())));
                 }
                 let mut auth = CodexAuthState::load_saved_file(auth_path)?;
-                let snapshot = self.refresh_candidate(&mut auth, now, None, false)?;
+                let candidate_expected = auth
+                    .account_identity()
+                    .is_some()
+                    .then_some(identity.as_str());
+                let snapshot = self.refresh_candidate(&mut auth, now, candidate_expected, false)?;
+                let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.ensure_epoch(start_epoch)?;
                 if let Ok(mut label) = self.cached_label.lock() {
                     if let Some(email_label) = auth.short_email_label() {
                         *label = Some(email_label);
@@ -729,7 +785,8 @@ fn create_account(
         .load_provider_account_records(FAMILY)
         .map_err(|_| "Account metadata could not be saved.".to_owned())?;
     if records.iter().any(|(known_identity, provider_id, _)| {
-        known_identity == &identity
+        known_identity != PRIMARY_CLEARED_IDENTITY
+            && known_identity == &identity
             && (is_account_provider_id(provider_id)
                 || (provider_id == FAMILY && primary_auth_path(app_data_dir).is_file()))
     }) {
@@ -786,6 +843,7 @@ fn create_account(
         provider_id,
         custom_name,
         runtime: Arc::new(runtime),
+        pending_record: None,
     })
 }
 
@@ -852,7 +910,19 @@ impl UsageProvider for CodexProvider {
         }
     }
 
+    fn slot_epoch(&self) -> u64 {
+        self.slot_epoch.load(Ordering::SeqCst)
+    }
+
+    fn invalidate_slot(&self) {
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn has_local_credentials(&self) -> bool {
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return false;
+        }
         match &self.mode {
             CodexAccountMode::Default { app_data_dir, .. } => {
                 CodexAuthState::has_local_credentials()
@@ -866,16 +936,21 @@ impl UsageProvider for CodexProvider {
         }
     }
 
-    fn cache_identity(&self) -> CacheIdentity<'_> {
+    fn cache_identity(&self) -> OwnedCacheIdentity {
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return OwnedCacheIdentity::Unresolved;
+        }
         match &self.mode {
             CodexAccountMode::Default {
                 pinned_identity, ..
             } => pinned_identity
-                .get()
-                .map(|id| CacheIdentity::Resolved(id.as_str()))
-                .unwrap_or(CacheIdentity::Unresolved),
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+                .map(OwnedCacheIdentity::Resolved)
+                .unwrap_or(OwnedCacheIdentity::Unresolved),
             CodexAccountMode::SavedAccount { identity, .. } => {
-                CacheIdentity::Resolved(identity.as_str())
+                OwnedCacheIdentity::Resolved(identity.clone())
             }
         }
     }
@@ -892,12 +967,33 @@ impl UsageProvider for CodexProvider {
         matches!(self.mode, CodexAccountMode::SavedAccount { .. })
     }
 
-    fn account_identity(&self) -> Option<&str> {
+    fn has_removable_primary_account(&self, storage: &Storage, app_data_dir: &Path) -> bool {
+        if !matches!(self.mode, CodexAccountMode::Default { .. })
+            || self.primary_cleared.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        self.account_identity().is_some()
+            || primary_auth_path(app_data_dir).is_file()
+            || storage
+                .load_provider_account_records(FAMILY)
+                .ok()
+                .is_some_and(|records| {
+                    records
+                        .iter()
+                        .any(|(id, pid, _)| pid == FAMILY && id != PRIMARY_CLEARED_IDENTITY)
+                })
+    }
+
+    fn account_identity(&self) -> Option<String> {
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return None;
+        }
         match &self.mode {
             CodexAccountMode::Default {
                 pinned_identity, ..
-            } => pinned_identity.get().map(String::as_str),
-            CodexAccountMode::SavedAccount { identity, .. } => Some(identity.as_str()),
+            } => pinned_identity.lock().ok().and_then(|guard| guard.clone()),
+            CodexAccountMode::SavedAccount { identity, .. } => Some(identity.clone()),
         }
     }
 
@@ -906,14 +1002,18 @@ impl UsageProvider for CodexProvider {
     }
 
     fn is_active_account(&self) -> bool {
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return false;
+        }
         if let Some(live_id) = live_codex_identity() {
             return match &self.mode {
                 CodexAccountMode::SavedAccount { identity, .. } => live_id == *identity,
                 CodexAccountMode::Default {
                     pinned_identity, ..
                 } => {
-                    if let Some(pinned_id) = pinned_identity.get() {
-                        live_id == *pinned_id
+                    let current_pinned = pinned_identity.lock().ok().and_then(|g| g.clone());
+                    if let Some(pinned_id) = current_pinned {
+                        live_id == pinned_id
                     } else {
                         !self
                             .other_saved_records()
@@ -923,7 +1023,7 @@ impl UsageProvider for CodexProvider {
                 }
             };
         }
-        matches!(self.mode, CodexAccountMode::Default { .. })
+        matches!(self.mode, CodexAccountMode::Default { .. }) && self.has_local_credentials()
     }
 
     fn add_account(
@@ -947,10 +1047,87 @@ impl UsageProvider for CodexProvider {
         )
     }
 
+    fn promote_account_from(
+        &self,
+        source_provider_id: &str,
+        _source_identity: Option<&str>,
+        source_label: Option<&str>,
+        _source_active: bool,
+        storage: &Storage,
+        app_data_dir: &Path,
+    ) -> Result<(), String> {
+        let CodexAccountMode::Default {
+            pinned_identity, ..
+        } = &self.mode
+        else {
+            return Err("That account cannot be removed.".to_owned());
+        };
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let source_path = saved_auth_path(app_data_dir, source_provider_id);
+        let saved = CodexAuthState::load_saved_file(&source_path)
+            .map_err(|_| "Account credentials could not be read.".to_owned())?;
+        let primary_path = primary_auth_path(app_data_dir);
+        let old_primary_doc = CodexAuthState::load_saved_file(&primary_path)
+            .ok()
+            .map(|state| state.document);
+        CodexAuthState::save_saved_file(&primary_path, &saved.document)
+            .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+        let (source_identity, _) =
+            match storage.promote_provider_account_record(FAMILY, source_provider_id, FAMILY) {
+                Ok(promoted) => promoted,
+                Err(_) => {
+                    if let Some(old_doc) = old_primary_doc {
+                        let _ = CodexAuthState::save_saved_file(&primary_path, &old_doc);
+                    } else {
+                        let _ = fs::remove_file(&primary_path);
+                    }
+                    return Err("Account metadata could not be saved.".to_owned());
+                }
+            };
+        let _ = fs::remove_file(&source_path);
+
+        self.primary_cleared.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = pinned_identity.lock() {
+            *guard = Some(source_identity);
+        }
+        if let Ok(mut guard) = self.cached_label.lock() {
+            *guard = source_label
+                .map(str::to_owned)
+                .or_else(|| saved.short_email_label());
+        }
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn clear_primary_account(&self, storage: &Storage, app_data_dir: &Path) -> Result<(), String> {
+        let CodexAccountMode::Default {
+            pinned_identity, ..
+        } = &self.mode
+        else {
+            return Err("That account cannot be removed.".to_owned());
+        };
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        storage
+            .mark_primary_account_cleared(FAMILY, FAMILY, &[])
+            .map_err(|_| "Account metadata could not be removed.".to_owned())?;
+        let _ = fs::remove_file(primary_auth_path(app_data_dir));
+        self.primary_cleared.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = pinned_identity.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.cached_label.lock() {
+            *guard = None;
+        }
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn remove_account(&self, storage: &Storage, app_data_dir: &Path) -> Result<(), String> {
         let CodexAccountMode::SavedAccount { provider_id, .. } = &self.mode else {
             return Err("That account cannot be removed.".to_owned());
         };
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
         remove_saved_account(storage, app_data_dir, provider_id)
     }
 
@@ -981,7 +1158,7 @@ mod account_tests {
     };
     use crate::{
         pricing::PricingStore,
-        providers::{CacheIdentity, UsageProvider},
+        providers::{OwnedCacheIdentity, UsageProvider},
         storage::Storage,
     };
 
@@ -1008,13 +1185,14 @@ mod account_tests {
         let directory = tempdir().unwrap();
         let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
         let pricing = Arc::new(PricingStore::new(directory.path().join("pricing")).unwrap());
-        let pinned = std::sync::OnceLock::new();
-        let _ = pinned.set("account-a".into());
         let provider = CodexProvider {
             mode: CodexAccountMode::Default {
                 app_data_dir: None,
-                pinned_identity: pinned,
+                pinned_identity: Mutex::new(Some("account-a".into())),
             },
+            slot_lock: Mutex::new(()),
+            primary_cleared: std::sync::atomic::AtomicBool::new(false),
+            slot_epoch: std::sync::atomic::AtomicU64::new(1),
             cached_label: Mutex::new(None),
             storage: storage.clone(),
             pricing: pricing.clone(),
@@ -1023,8 +1201,11 @@ mod account_tests {
         let unresolved = CodexProvider {
             mode: CodexAccountMode::Default {
                 app_data_dir: None,
-                pinned_identity: std::sync::OnceLock::new(),
+                pinned_identity: Mutex::new(None),
             },
+            slot_lock: Mutex::new(()),
+            primary_cleared: std::sync::atomic::AtomicBool::new(false),
+            slot_epoch: std::sync::atomic::AtomicU64::new(1),
             cached_label: Mutex::new(None),
             storage,
             pricing,
@@ -1033,11 +1214,123 @@ mod account_tests {
 
         assert_eq!(
             UsageProvider::cache_identity(&provider),
-            CacheIdentity::Resolved("account-a")
+            OwnedCacheIdentity::Resolved("account-a".into())
         );
         assert_eq!(
             UsageProvider::cache_identity(&unresolved),
-            CacheIdentity::Unresolved
+            OwnedCacheIdentity::Unresolved
+        );
+    }
+
+    #[test]
+    fn clear_primary_persists_sentinel_across_restart_and_promote_restores_primary_slot() {
+        let directory = tempdir().unwrap();
+        let app_data_dir = directory.path().join("app-data");
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let pricing = Arc::new(PricingStore::new(directory.path().join("pricing")).unwrap());
+
+        let primary =
+            CodexProvider::new(app_data_dir.clone(), storage.clone(), pricing.clone()).unwrap();
+        let initial_epoch = primary.slot_epoch();
+        primary
+            .clear_primary_account(&storage, &app_data_dir)
+            .unwrap();
+        assert!(!primary.has_local_credentials());
+        assert_eq!(primary.account_identity(), None);
+        assert_eq!(
+            UsageProvider::cache_identity(&primary),
+            OwnedCacheIdentity::Unresolved
+        );
+        assert!(primary.slot_epoch() > initial_epoch);
+
+        let restarted =
+            CodexProvider::new(app_data_dir.clone(), storage.clone(), pricing.clone()).unwrap();
+        assert!(!restarted.has_local_credentials());
+        assert_eq!(restarted.account_identity(), None);
+        assert!(!restarted.has_removable_primary_account(&storage, &app_data_dir));
+
+        let added = super::create_account(
+            storage.clone(),
+            pricing,
+            &app_data_dir,
+            &std::collections::HashSet::new(),
+            Some("Backup"),
+            Some(
+                r#"{"tokens":{"access_token":"tok-backup","refresh_token":"ref-backup","account_id":"acct-backup-unique-test"}}"#,
+            ),
+        )
+        .unwrap();
+        let expected_identity = added.runtime.account_identity().unwrap();
+        let before_promote_epoch = restarted.slot_epoch();
+        restarted
+            .promote_account_from(
+                &added.provider_id,
+                Some(&expected_identity),
+                Some("Backup"),
+                false,
+                &storage,
+                &app_data_dir,
+            )
+            .unwrap();
+
+        assert!(restarted.has_local_credentials());
+        assert_eq!(
+            restarted.account_identity().as_deref(),
+            Some(expected_identity.as_str())
+        );
+        assert!(super::primary_auth_path(&app_data_dir).is_file());
+        assert!(!super::saved_auth_path(&app_data_dir, &added.provider_id).is_file());
+        assert!(restarted.has_removable_primary_account(&storage, &app_data_dir));
+        assert!(restarted.slot_epoch() > before_promote_epoch);
+
+        // Conditional payload update from a stale secondary runtime cannot steal ownership back.
+        assert!(!storage
+            .update_provider_account_payload(
+                "codex",
+                &expected_identity,
+                &added.provider_id,
+                r#"{"stale":true}"#,
+            )
+            .unwrap());
+        assert!(storage
+            .update_provider_account_payload(
+                "codex",
+                &expected_identity,
+                "codex",
+                r#"{"fresh":true}"#,
+            )
+            .unwrap());
+
+        // If DB record is missing when promote_account_from runs, primary_auth_path is rolled back
+        // to the previous primary credentials instead of leaving mismatched credentials on disk.
+        let orphan_id = "codex@deadbeef";
+        let orphan_path = super::saved_auth_path(&app_data_dir, orphan_id);
+        super::auth::CodexAuthState::save_saved_file(
+            &orphan_path,
+            &serde_json::json!({
+                "tokens": {
+                    "access_token": "tok-orphan",
+                    "refresh_token": "ref-orphan",
+                    "account_id": "acct-orphan"
+                }
+            }),
+        )
+        .unwrap();
+        let failed = restarted.promote_account_from(
+            orphan_id,
+            Some("orphan-id"),
+            Some("Orphan"),
+            false,
+            &storage,
+            &app_data_dir,
+        );
+        assert!(failed.is_err());
+        let restored =
+            super::auth::CodexAuthState::load_saved_file(&super::primary_auth_path(&app_data_dir))
+                .unwrap();
+        assert_eq!(
+            restored.account_id.as_deref(),
+            Some("acct-backup-unique-test")
         );
     }
 }

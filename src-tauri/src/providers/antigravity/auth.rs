@@ -125,6 +125,15 @@ impl AccessTokenCache {
             }
         }
     }
+
+    pub fn move_from(&self, source: &Self) {
+        if let Ok(Some(bytes)) = read_bounded(&source.path) {
+            if !bytes.is_empty() {
+                let _ = write_private_atomic(&self.path, &bytes);
+            }
+        }
+        source.discard();
+    }
 }
 
 pub fn load_token() -> Result<Option<AntigravityToken>, AntigravityError> {
@@ -141,10 +150,13 @@ pub fn read_default_raw_credential() -> Result<Option<Vec<u8>>, AntigravityError
         .map_err(|_| AntigravityError::CredentialStoreUnreadable)
 }
 
+pub fn read_account_raw_credential(provider_id: &str) -> Result<Option<Vec<u8>>, AntigravityError> {
+    read_owned_password(OWNED_ACCOUNT_SERVICE, provider_id)
+        .map_err(|_| AntigravityError::CredentialStoreUnreadable)
+}
+
 pub fn load_account_token(provider_id: &str) -> Result<Option<AntigravityToken>, AntigravityError> {
-    let Some(raw) = read_owned_password(OWNED_ACCOUNT_SERVICE, provider_id)
-        .map_err(|_| AntigravityError::CredentialStoreUnreadable)?
-    else {
+    let Some(raw) = read_account_raw_credential(provider_id)? else {
         return Ok(None);
     };
     extract_token(&raw)

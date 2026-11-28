@@ -112,19 +112,39 @@ pub(super) fn discover(storage: &Storage) -> Result<ClaudeAccountDiscovery, Stor
 
 pub(super) fn identity_for_scope(scope: &ClaudeCredentialScope) -> Option<String> {
     let home = home_directory();
-    let identity = match scope {
+    match scope {
         ClaudeCredentialScope::Standard => {
             match observe_default(&home, env_text("CLAUDE_CONFIG_DIR").as_deref()) {
-                DefaultAccount::Resolved { identity, .. } => Some(identity),
+                DefaultAccount::Resolved { identity, .. } => Some(identity_stamp(&identity)),
                 DefaultAccount::Unresolved | DefaultAccount::Absent => None,
             }
         }
-        ClaudeCredentialScope::ConfigDir { path, .. } => fs::read(path.join(".claude.json"))
-            .ok()
-            .and_then(|bytes| parse_identity(&bytes))
-            .map(|(identity, _)| identity),
-    };
-    identity.map(|identity| identity_stamp(&identity))
+        ClaudeCredentialScope::ConfigDir { path, .. } => {
+            if let Some((identity, _)) = fs::read(path.join(".claude.json"))
+                .ok()
+                .and_then(|bytes| parse_identity(&bytes))
+            {
+                return Some(identity_stamp(&identity));
+            }
+            if let Some(saved_id) = fs::read(path.join(".openquota-account.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|val| {
+                    val.get("accountIdentity")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+            {
+                return Some(saved_id);
+            }
+            fs::read(path.join(".credentials.json"))
+                .ok()
+                .filter(|bytes| !bytes.is_empty())
+                .map(|bytes| sha256_hex(&bytes))
+        }
+    }
 }
 
 fn reconcile_accounts(

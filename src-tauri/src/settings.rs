@@ -724,6 +724,176 @@ impl SettingsService {
         Ok(next)
     }
 
+    pub fn bind_primary_account_provider(
+        &self,
+        provider_id: &str,
+        custom_name: Option<&str>,
+    ) -> Result<AppSettings, String> {
+        let mut current = self
+            .settings
+            .write()
+            .map_err(|_| "OpenQuota settings are temporarily unavailable.".to_owned())?;
+        let mut next = current.clone();
+        let mut detected_set = detected_provider_set(&next);
+        detected_set.insert(provider_id.to_owned());
+        let persisted_accounts = persisted_account_provider_ids(&self.storage)
+            .map_err(|_| "OpenQuota account settings could not be loaded.".to_owned())?;
+        normalize_with_persisted_accounts(
+            &self.registry,
+            &mut next,
+            &detected_set,
+            &persisted_accounts,
+        );
+        if let Some(provider) = next
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == provider_id)
+        {
+            provider.enabled = true;
+            provider.detected = true;
+        }
+        if let Some(name) = custom_name
+            .map(|value| value.trim().chars().take(48).collect::<String>())
+            .filter(|value| !value.is_empty())
+        {
+            next.account_names.insert(provider_id.to_owned(), name);
+        } else {
+            next.account_names.remove(provider_id);
+        }
+        self.storage
+            .save_settings(&next)
+            .map_err(|_| "OpenQuota settings could not be saved.".to_owned())?;
+        current.clone_from(&next);
+        self.enablement_revision.fetch_add(1, Ordering::SeqCst);
+        self.credential_revision.fetch_add(1, Ordering::SeqCst);
+        self.settings_revision.fetch_add(1, Ordering::SeqCst);
+        self.account_revision.fetch_add(1, Ordering::SeqCst);
+        Ok(next)
+    }
+
+    pub fn promote_account_provider(
+        &self,
+        from_provider_id: &str,
+        to_provider_id: &str,
+    ) -> Result<AppSettings, String> {
+        let mut current = self
+            .settings
+            .write()
+            .map_err(|_| "OpenQuota settings are temporarily unavailable.".to_owned())?;
+        let mut next = current.clone();
+        let promoted_name = next
+            .account_names
+            .remove(from_provider_id)
+            .or_else(|| next.provider_names.remove(from_provider_id));
+        next.provider_names.remove(from_provider_id);
+        if let Some(name) = promoted_name
+            .map(|value| value.trim().chars().take(48).collect::<String>())
+            .filter(|value| !value.is_empty())
+        {
+            next.account_names.insert(to_provider_id.to_owned(), name);
+        } else {
+            next.account_names.remove(to_provider_id);
+        }
+
+        let from_flags = next
+            .providers
+            .iter()
+            .find(|provider| provider.id == from_provider_id)
+            .map(|provider| (provider.enabled, provider.detected));
+        if let Some((from_enabled, from_detected)) = from_flags {
+            if let Some(to_provider) = next
+                .providers
+                .iter_mut()
+                .find(|provider| provider.id == to_provider_id)
+            {
+                to_provider.enabled = from_enabled;
+                to_provider.detected = from_detected;
+            }
+            if let (Some(to_idx), Some(from_idx)) = (
+                next.providers
+                    .iter()
+                    .position(|provider| provider.id == to_provider_id),
+                next.providers
+                    .iter()
+                    .position(|provider| provider.id == from_provider_id),
+            ) {
+                if to_idx != from_idx {
+                    let mut to_item = next.providers[to_idx].clone();
+                    to_item.enabled = from_enabled;
+                    to_item.detected = from_detected;
+                    next.providers[from_idx] = to_item;
+                    next.providers.remove(to_idx);
+                }
+            }
+        }
+        next.providers
+            .retain(|provider| provider.id != from_provider_id);
+        next.known_provider_ids.retain(|id| id != from_provider_id);
+
+        let mut detected_set = detected_provider_set(&next);
+        detected_set.remove(from_provider_id);
+        let persisted_accounts = persisted_account_provider_ids(&self.storage)
+            .map_err(|_| "OpenQuota account settings could not be loaded.".to_owned())?;
+        normalize_with_persisted_accounts(
+            &self.registry,
+            &mut next,
+            &detected_set,
+            &persisted_accounts,
+        );
+        self.storage
+            .save_settings(&next)
+            .map_err(|_| "OpenQuota settings could not be saved.".to_owned())?;
+        current.clone_from(&next);
+        if let Ok(mut active) = self.active_account_identities.write() {
+            active.remove(from_provider_id);
+            active.remove(to_provider_id);
+        }
+        self.enablement_revision.fetch_add(1, Ordering::SeqCst);
+        self.credential_revision.fetch_add(1, Ordering::SeqCst);
+        self.settings_revision.fetch_add(1, Ordering::SeqCst);
+        self.account_revision.fetch_add(1, Ordering::SeqCst);
+        Ok(next)
+    }
+
+    pub fn clear_primary_account_provider(&self, provider_id: &str) -> Result<AppSettings, String> {
+        let mut current = self
+            .settings
+            .write()
+            .map_err(|_| "OpenQuota settings are temporarily unavailable.".to_owned())?;
+        let mut next = current.clone();
+        next.account_names.remove(provider_id);
+        if let Some(provider) = next
+            .providers
+            .iter_mut()
+            .find(|provider| provider.id == provider_id)
+        {
+            provider.detected = false;
+            provider.enabled = false;
+        }
+        let mut detected_set = detected_provider_set(&next);
+        detected_set.remove(provider_id);
+        let persisted_accounts = persisted_account_provider_ids(&self.storage)
+            .map_err(|_| "OpenQuota account settings could not be loaded.".to_owned())?;
+        normalize_with_persisted_accounts(
+            &self.registry,
+            &mut next,
+            &detected_set,
+            &persisted_accounts,
+        );
+        self.storage
+            .save_settings(&next)
+            .map_err(|_| "OpenQuota settings could not be saved.".to_owned())?;
+        current.clone_from(&next);
+        if let Ok(mut active) = self.active_account_identities.write() {
+            active.remove(provider_id);
+        }
+        self.enablement_revision.fetch_add(1, Ordering::SeqCst);
+        self.credential_revision.fetch_add(1, Ordering::SeqCst);
+        self.settings_revision.fetch_add(1, Ordering::SeqCst);
+        self.account_revision.fetch_add(1, Ordering::SeqCst);
+        Ok(next)
+    }
+
     pub fn default_settings(&self, detected: &HashSet<String>) -> AppSettings {
         default_settings(&self.registry, detected)
     }
@@ -1139,7 +1309,7 @@ mod tests {
         fn supports_account_names(&self) -> bool {
             matches!(
                 crate::providers::provider_family(&self.0.id),
-                "claude" | "codex"
+                "claude" | "codex" | "antigravity"
             )
         }
 
@@ -2471,8 +2641,8 @@ mod tests {
             true
         }
 
-        fn account_identity(&self) -> Option<&str> {
-            Some("identity-work")
+        fn account_identity(&self) -> Option<String> {
+            Some("identity-work".into())
         }
 
         fn refresh(
@@ -2527,5 +2697,96 @@ mod tests {
             .iter()
             .any(|provider| provider.id == account_id));
         assert!(!removed.provider_names.contains_key(account_id));
+    }
+
+    #[test]
+    fn settings_promotes_clears_and_rebinds_primary_account_slot_without_name_bleed() {
+        let directory = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let registry = catalog();
+        let service = SettingsService::new_for_test(
+            storage,
+            registry.clone(),
+            &HashSet::from(["antigravity".to_owned()]),
+        )
+        .unwrap();
+
+        let mut initial = service.get();
+        initial
+            .provider_names
+            .insert("antigravity".into(), "Google AGY".into());
+        initial
+            .account_names
+            .insert("antigravity".into(), "家庭".into());
+        let (settings_rev, account_rev) = {
+            let (_, s_rev, a_rev) = service.get_with_revisions();
+            (s_rev, a_rev)
+        };
+        service
+            .update_from_view(initial, settings_rev, account_rev)
+            .unwrap();
+
+        let second_id = "antigravity@1234abcd";
+        registry
+            .register(Arc::new(DynamicSettingsAccountProvider {
+                id: second_id.into(),
+            }))
+            .unwrap();
+        service
+            .register_account_provider(second_id, Some("个人"), true)
+            .unwrap();
+
+        // Removing primary ("家庭") promotes secondary ("个人") into "antigravity"
+        // while keeping the agent card's custom title ("Google AGY") untouched.
+        registry.unregister(second_id).unwrap();
+        let promoted = service
+            .promote_account_provider(second_id, "antigravity")
+            .unwrap();
+        assert!(!promoted.providers.iter().any(|p| p.id == second_id));
+        assert_eq!(
+            promoted
+                .account_names
+                .get("antigravity")
+                .map(String::as_str),
+            Some("个人")
+        );
+        assert_eq!(
+            promoted
+                .provider_names
+                .get("antigravity")
+                .map(String::as_str),
+            Some("Google AGY")
+        );
+        assert!(!promoted.account_names.contains_key(second_id));
+        assert!(!promoted.provider_names.contains_key(second_id));
+
+        // Clearing the sole remaining primary account resets its account name and disables it,
+        // then re-binding populates "antigravity" cleanly.
+        let cleared = service
+            .clear_primary_account_provider("antigravity")
+            .unwrap();
+        let ag = cleared
+            .providers
+            .iter()
+            .find(|p| p.id == "antigravity")
+            .unwrap();
+        assert!(!ag.enabled);
+        assert!(!ag.detected);
+        assert!(!cleared.account_names.contains_key("antigravity"));
+
+        let rebound = service
+            .bind_primary_account_provider("antigravity", Some("新账号"))
+            .unwrap();
+        let ag_rebound = rebound
+            .providers
+            .iter()
+            .find(|p| p.id == "antigravity")
+            .unwrap();
+        assert!(ag_rebound.enabled);
+        assert!(ag_rebound.detected);
+        assert_eq!(
+            rebound.account_names.get("antigravity").map(String::as_str),
+            Some("新账号")
+        );
     }
 }

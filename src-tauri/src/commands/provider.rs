@@ -317,6 +317,20 @@ pub async fn add_provider_account(
     let command_guard = settings.lock_command_mutation().await;
     settings.record_provider_credential_mutation();
 
+    let current_settings = settings.get();
+    let family = crate::providers::provider_family(&provider_id).to_owned();
+    let has_siblings = current_settings
+        .providers
+        .iter()
+        .any(|p| p.id != provider_id && crate::providers::provider_family(&p.id) == family);
+    let primary_slot_empty = !has_siblings
+        && !current_settings
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .is_some_and(|p| p.detected)
+        && !runtime.has_removable_primary_account(&storage, &app_data_dir.0);
+
     let existing_ids = registry
         .catalog()
         .providers
@@ -325,8 +339,9 @@ pub async fn add_provider_account(
         .collect::<HashSet<_>>();
     let storage_for_add = storage.inner().clone();
     let data_dir_for_add = app_data_dir.0.clone();
-    let added_list = tauri::async_runtime::spawn_blocking(move || {
-        runtime.add_accounts(
+    let runtime_for_add = runtime.clone();
+    let mut added_list = tauri::async_runtime::spawn_blocking(move || {
+        runtime_for_add.add_accounts(
             &storage_for_add,
             &data_dir_for_add,
             &existing_ids,
@@ -337,10 +352,46 @@ pub async fn add_provider_account(
     .await
     .map_err(|_| "Account metadata could not be saved.".to_owned())??;
 
-    let mut registered_ids = Vec::<String>::with_capacity(added_list.len());
+    let mut registered_ids = Vec::<String>::with_capacity(added_list.len() + 1);
     let mut registered_runtimes = Vec::<Arc<dyn UsageProvider>>::with_capacity(added_list.len());
     let mut catalog = registry.catalog();
     let mut updated_settings = settings.get();
+
+    if primary_slot_empty && !added_list.is_empty() {
+        let first = added_list.remove(0);
+        first.runtime.invalidate_slot();
+        let first_id = first.provider_id.clone();
+        let first_identity = first.runtime.account_identity();
+        let first_label = first.runtime.account_label();
+        let first_active = first.runtime.is_active_account();
+        let first_custom_name = first.custom_name.clone();
+        let storage_for_promote = storage.inner().clone();
+        let data_dir_for_promote = app_data_dir.0.clone();
+        let runtime_for_promote = runtime.clone();
+        if let Err(err) = tauri::async_runtime::spawn_blocking(move || {
+            runtime_for_promote.promote_account_from(
+                &first_id,
+                first_identity.as_deref(),
+                first_label.as_deref(),
+                first_active,
+                &storage_for_promote,
+                &data_dir_for_promote,
+            )
+        })
+        .await
+        .map_err(|_| "Account metadata could not be saved.".to_owned())
+        .and_then(|res| res)
+        {
+            let _ = first.runtime.remove_account(&storage, &app_data_dir.0);
+            for rest in added_list {
+                let _ = rest.runtime.remove_account(&storage, &app_data_dir.0);
+            }
+            return Err(err);
+        }
+        updated_settings =
+            settings.bind_primary_account_provider(&provider_id, first_custom_name.as_deref())?;
+        registered_ids.push(provider_id.clone());
+    }
 
     for added in added_list {
         let added_provider_id = added.provider_id.clone();
@@ -432,13 +483,118 @@ pub async fn remove_provider_account(
     let runtime = registry
         .runtime(&provider_id)
         .ok_or_else(|| "That account cannot be removed.".to_owned())?;
-    if !runtime.is_removable_account() {
+    let is_secondary = runtime.is_removable_account();
+    let is_primary_manager = !is_secondary && runtime.supports_multi_account_management();
+    if !is_secondary && !is_primary_manager {
         return Err("That account cannot be removed.".to_owned());
     }
 
     let credential_guard = settings.lock_credential_mutation().await;
     let command_guard = settings.lock_command_mutation().await;
     settings.record_provider_credential_mutation();
+
+    if is_primary_manager {
+        let companion_ids = runtime.companion_account_ids_on_remove(&storage);
+        let companion_set = companion_ids.iter().cloned().collect::<HashSet<_>>();
+        let current_settings = settings.get();
+        let next_sibling_id = current_settings
+            .providers
+            .iter()
+            .filter(|item| {
+                item.id != provider_id
+                    && crate::providers::provider_family(&item.id) == provider_id
+                    && !companion_set.contains(&item.id)
+            })
+            .map(|item| item.id.clone())
+            .find(|candidate_id| {
+                registry
+                    .runtime(candidate_id)
+                    .is_some_and(|rt| rt.is_removable_account())
+            });
+
+        let mut catalog = registry.catalog();
+        let mut updated_settings = if let Some(source_id) = next_sibling_id {
+            let source_runtime = registry
+                .runtime(&source_id)
+                .ok_or_else(|| "That account cannot be removed.".to_owned())?;
+            let source_identity = source_runtime.account_identity();
+            let source_label = source_runtime.account_label();
+            let source_active = source_runtime.is_active_account();
+            source_runtime.invalidate_slot();
+            let storage_for_promote = storage.inner().clone();
+            let data_dir_for_promote = app_data_dir.0.clone();
+            let primary_for_promote = runtime.clone();
+            let source_id_for_promote = source_id.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                primary_for_promote.promote_account_from(
+                    &source_id_for_promote,
+                    source_identity.as_deref(),
+                    source_label.as_deref(),
+                    source_active,
+                    &storage_for_promote,
+                    &data_dir_for_promote,
+                )
+            })
+            .await
+            .map_err(|_| "Account metadata could not be removed.".to_owned())??;
+
+            service.promote_provider_state(&source_id, &provider_id);
+            catalog = registry
+                .unregister(&source_id)
+                .map_err(|error| error.to_string())?;
+            let promoted_settings = settings.promote_account_provider(&source_id, &provider_id)?;
+            crate::app_info!(
+                "config",
+                "removed primary account on {provider_id} by promoting {source_id}"
+            );
+            promoted_settings
+        } else {
+            let storage_for_clear = storage.inner().clone();
+            let data_dir_for_clear = app_data_dir.0.clone();
+            let primary_for_clear = runtime.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                primary_for_clear.clear_primary_account(&storage_for_clear, &data_dir_for_clear)
+            })
+            .await
+            .map_err(|_| "Account metadata could not be removed.".to_owned())??;
+
+            service.clear_provider_state(&provider_id);
+            let cleared_settings = settings.clear_primary_account_provider(&provider_id)?;
+            crate::app_info!("config", "cleared primary account on {provider_id}");
+            cleared_settings
+        };
+
+        for companion_id in companion_ids {
+            if let Some(companion_runtime) = registry.runtime(&companion_id) {
+                if companion_runtime.is_removable_account() {
+                    let _ = companion_runtime.remove_account(&storage, &app_data_dir.0);
+                    if let Ok(next_catalog) = registry.unregister(&companion_id) {
+                        catalog = next_catalog;
+                    }
+                    service.unregister_provider(&companion_id);
+                    if let Ok(next_settings) = settings.unregister_account_provider(&companion_id) {
+                        updated_settings = next_settings;
+                    }
+                }
+            }
+        }
+        notifications.prune(&updated_settings);
+
+        let usage = service.state();
+        let settings_view = settings_view_state(&app, &settings);
+        tray_presentation::update(&app, &usage, &updated_settings, settings.registry());
+        let _ = app.emit("catalog-state", &catalog);
+        let _ = app.emit("settings-state", &settings_view);
+        let _ = app.emit("usage-state", &usage);
+        drop(command_guard);
+        drop(credential_guard);
+
+        return Ok(BootstrapState {
+            usage,
+            settings: settings_view,
+            catalog,
+        });
+    }
 
     let companion_ids = runtime.companion_account_ids_on_remove(&storage);
     let storage_for_remove = storage.inner().clone();
@@ -510,6 +666,9 @@ pub async fn sync_dynamic_provider_accounts(app: &AppHandle) {
         return;
     }
 
+    let _credential_guard = settings.lock_credential_mutation().await;
+    let _command_guard = settings.lock_command_mutation().await;
+
     let mut existing_ids = registry
         .catalog()
         .providers
@@ -540,7 +699,7 @@ pub async fn sync_dynamic_provider_accounts(app: &AppHandle) {
             for item in batch {
                 existing_ids.insert(item.provider_id.clone());
                 if let Some(id_key) = item.runtime.account_identity() {
-                    existing_identities.insert(id_key.to_owned());
+                    existing_identities.insert(id_key);
                 }
                 discovered.push(item);
             }
@@ -551,14 +710,20 @@ pub async fn sync_dynamic_provider_accounts(app: &AppHandle) {
         return;
     }
 
-    let _credential_guard = settings.lock_credential_mutation().await;
-    let _command_guard = settings.lock_command_mutation().await;
     let mut any_registered = false;
     let mut latest_catalog = None;
     let mut latest_settings = None;
 
     for added in discovered {
         let added_id = added.provider_id.clone();
+        if let Some((fam, id_key, pid, payload)) = &added.pending_record {
+            if storage
+                .save_provider_account_record(fam, id_key, pid, payload)
+                .is_err()
+            {
+                continue;
+            }
+        }
         if let Ok(next_catalog) = registry.register(added.runtime) {
             service.register_provider(&added_id);
             if let Ok(updated) =
@@ -571,7 +736,12 @@ pub async fn sync_dynamic_provider_accounts(app: &AppHandle) {
             } else {
                 let _ = registry.unregister(&added_id);
                 service.unregister_provider(&added_id);
+                if let Some((fam, _, pid, _)) = &added.pending_record {
+                    let _ = storage.delete_provider_account_record(fam, pid);
+                }
             }
+        } else if let Some((fam, _, pid, _)) = &added.pending_record {
+            let _ = storage.delete_provider_account_record(fam, pid);
         }
     }
 

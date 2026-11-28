@@ -25,6 +25,8 @@ pub enum StorageError {
     Poisoned,
 }
 
+pub const PRIMARY_CLEARED_IDENTITY: &str = "__cleared__";
+
 pub struct Storage {
     connection: Mutex<Connection>,
 }
@@ -411,10 +413,11 @@ impl Storage {
         let mut statement = connection.prepare(
             "SELECT DISTINCT provider_id
              FROM provider_account_records
+             WHERE identity_key != ?1
              ORDER BY provider_id",
         )?;
         let provider_ids = statement
-            .query_map([], |row| row.get(0))?
+            .query_map([PRIMARY_CLEARED_IDENTITY], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(StorageError::from)?;
         Ok(provider_ids)
@@ -439,6 +442,22 @@ impl Storage {
         Ok(())
     }
 
+    pub fn update_provider_account_payload(
+        &self,
+        provider_family: &str,
+        identity_key: &str,
+        provider_id: &str,
+        payload: &str,
+    ) -> Result<bool, StorageError> {
+        let updated = self.connection()?.execute(
+            "UPDATE provider_account_records
+             SET payload = ?4
+             WHERE provider_family = ?1 AND identity_key = ?2 AND provider_id = ?3",
+            params![provider_family, identity_key, provider_id, payload],
+        )?;
+        Ok(updated > 0)
+    }
+
     pub fn delete_provider_account_record(
         &self,
         provider_family: &str,
@@ -449,6 +468,111 @@ impl Storage {
              WHERE provider_family = ?1 AND provider_id = ?2",
             params![provider_family, provider_id],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_provider_account_identity(
+        &self,
+        provider_family: &str,
+        identity_key: &str,
+    ) -> Result<(), StorageError> {
+        self.connection()?.execute(
+            "DELETE FROM provider_account_records
+             WHERE provider_family = ?1 AND identity_key = ?2",
+            params![provider_family, identity_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn promote_provider_account_record(
+        &self,
+        provider_family: &str,
+        source_provider_id: &str,
+        target_provider_id: &str,
+    ) -> Result<(String, String), StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let (source_identity, source_payload): (String, String) = transaction.query_row(
+            "SELECT identity_key, payload
+             FROM provider_account_records
+             WHERE provider_family = ?1 AND provider_id = ?2",
+            params![provider_family, source_provider_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        transaction.execute(
+            "DELETE FROM provider_account_records
+             WHERE provider_family = ?1 AND provider_id = ?2",
+            params![provider_family, target_provider_id],
+        )?;
+        transaction.execute(
+            "UPDATE provider_account_records
+             SET provider_id = ?3
+             WHERE provider_family = ?1 AND provider_id = ?2",
+            params![provider_family, source_provider_id, target_provider_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM provider_snapshots WHERE provider_id = ?1",
+            [source_provider_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM daily_usage WHERE provider_id = ?1",
+            [source_provider_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM log_file_cache WHERE provider_id = ?1",
+            [source_provider_id],
+        )?;
+        transaction.commit()?;
+        Ok((source_identity, source_payload))
+    }
+
+    pub fn mark_primary_account_cleared(
+        &self,
+        provider_family: &str,
+        primary_provider_id: &str,
+        extra_delete_identities: &[(&str, &str)],
+    ) -> Result<(), StorageError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "DELETE FROM provider_account_records
+             WHERE provider_family = ?1 AND provider_id = ?2",
+            params![provider_family, primary_provider_id],
+        )?;
+        for (extra_family, extra_identity) in extra_delete_identities {
+            transaction.execute(
+                "DELETE FROM provider_account_records
+                 WHERE provider_family = ?1 AND identity_key = ?2",
+                params![extra_family, extra_identity],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO provider_account_records(
+               provider_family, identity_key, provider_id, payload
+             ) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider_family, identity_key) DO UPDATE SET
+               provider_id = excluded.provider_id,
+               payload = excluded.payload",
+            params![
+                provider_family,
+                PRIMARY_CLEARED_IDENTITY,
+                primary_provider_id,
+                r#"{"cleared":true}"#,
+            ],
+        )?;
+        transaction.execute(
+            "DELETE FROM provider_snapshots WHERE provider_id = ?1",
+            [primary_provider_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM daily_usage WHERE provider_id = ?1",
+            [primary_provider_id],
+        )?;
+        transaction.execute(
+            "DELETE FROM log_file_cache WHERE provider_id = ?1",
+            [primary_provider_id],
+        )?;
+        transaction.commit()?;
         Ok(())
     }
 

@@ -182,7 +182,7 @@ impl ProviderRegistry {
         let Some(runtime) = self.runtime(id) else {
             return OwnedCacheIdentity::Unscoped;
         };
-        OwnedCacheIdentity::from_borrowed(runtime.cache_identity())
+        runtime.cache_identity()
     }
 
     pub fn supports_account_names(&self, id: &str) -> bool {
@@ -220,7 +220,7 @@ impl ProviderRegistry {
         state
             .runtimes
             .values()
-            .filter_map(|runtime| runtime.account_identity().map(str::to_owned))
+            .filter_map(|runtime| runtime.account_identity())
             .collect()
     }
 

@@ -60,8 +60,17 @@
     const familyLayout = settings.providers.find((item) => item.id === providerId);
     if (!familyLayout) return [];
     const accounts = familyAccountLayouts(settings, catalog, providerId);
-    if (accounts.length <= 1) return [];
+    if (accounts.length === 0) return [];
     const emptyUsage: UsageViewState = viewState ?? { providers: {} };
+    if (accounts.length === 1) {
+      const primary = accounts[0];
+      const primaryView = emptyUsage.providers[primary.id];
+      const hasRecognizedAccount =
+        primary.detected ||
+        Boolean(primaryView?.snapshot) ||
+        Boolean(settings.accountNames?.[primary.id]?.trim());
+      if (!hasRecognizedAccount) return [];
+    }
     return buildFamilyAccountCapsules(
       accounts,
       familyLayout,
@@ -71,6 +80,15 @@
       catalog,
     );
   });
+
+  function isRosterAccountRemovable(accountId: string): boolean {
+    if (catalog?.isRemovable(accountId)) return true;
+    if (accountId !== providerId) return false;
+    if (familyAccounts.some((item) => item.id !== providerId && catalog?.isRemovable(item.id))) {
+      return true;
+    }
+    return familyAccounts.length === 1;
+  }
 
   function errorMessage(cause: unknown, fallback: string) {
     if (typeof cause === 'string') return translateBackendText(cause);
@@ -246,7 +264,7 @@
                   {:else}
                     <span class="accounts-action-spacer" aria-hidden="true"></span>
                   {/if}
-                  {#if catalog?.isRemovable(account.id)}
+                  {#if isRosterAccountRemovable(account.id)}
                     <button
                       class="danger-trigger compact"
                       type="button"

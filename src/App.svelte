@@ -300,7 +300,8 @@
   }
   function handleAccountRemoved(bootstrap: BootstrapState, removedId: string) {
     applyAccountBootstrap(bootstrap);
-    if (screen === `provider:${removedId}`) navigate('customize');
+    const stillExists = bootstrap.catalog.providers.some((item) => item.id === removedId);
+    if (screen === `provider:${removedId}` && !stillExists) navigate('customize');
     showConfirmation(t('accounts.removedToast'));
   }
   function saveCustomization(next: AppSettings) {

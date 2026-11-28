@@ -30,6 +30,7 @@ pub struct UsageViewState {
 pub struct ProviderService {
     registry: Arc<ProviderRegistry>,
     storage: Arc<Storage>,
+    slot_commit_lock: Mutex<()>,
     states: RwLock<BTreeMap<String, ProviderViewState>>,
     refresh_flights: Mutex<HashMap<String, Arc<RefreshFlight>>>,
     last_live_refresh: Mutex<HashMap<String, Instant>>,
@@ -84,6 +85,7 @@ impl ProviderService {
         Self {
             registry,
             storage,
+            slot_commit_lock: Mutex::new(()),
             states: RwLock::new(states),
             refresh_flights: Mutex::new(refresh_flights),
             last_live_refresh: Mutex::new(HashMap::new()),
@@ -107,6 +109,10 @@ impl ProviderService {
     }
 
     pub fn unregister_provider(&self, provider_id: &str) {
+        let _commit_guard = self
+            .slot_commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Ok(mut states) = self.states.write() {
             states.remove(provider_id);
         }
@@ -118,6 +124,76 @@ impl ProviderService {
         }
         if let Ok(mut failures) = self.last_failed_refresh.lock() {
             failures.remove(provider_id);
+        }
+    }
+
+    pub fn clear_provider_state(&self, provider_id: &str) {
+        let _commit_guard = self
+            .slot_commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut states) = self.states.write() {
+            states.insert(provider_id.to_owned(), ProviderViewState::default());
+        }
+        if let Ok(mut last) = self.last_live_refresh.lock() {
+            last.remove(provider_id);
+        }
+        if let Ok(mut failures) = self.last_failed_refresh.lock() {
+            failures.remove(provider_id);
+        }
+    }
+
+    pub fn promote_provider_state(&self, from_provider_id: &str, to_provider_id: &str) {
+        let _commit_guard = self
+            .slot_commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut promoted_snapshot = None;
+        if let Ok(mut states) = self.states.write() {
+            let previous_usage = states
+                .get(to_provider_id)
+                .and_then(|s| s.snapshot.as_ref())
+                .map(|snap| snap.usage.clone());
+            let mut next_state = states.remove(from_provider_id).unwrap_or_default();
+            if let Some(snap) = next_state.snapshot.as_mut() {
+                snap.provider_id = to_provider_id.to_owned();
+                let usage_empty = snap.usage.today.is_none()
+                    && snap.usage.yesterday.is_none()
+                    && snap.usage.last_30_days.is_none()
+                    && snap.usage.daily.is_empty();
+                if usage_empty {
+                    if let Some(prev_usage) = previous_usage {
+                        snap.usage = prev_usage;
+                    }
+                }
+                promoted_snapshot = Some(snap.clone());
+            }
+            states.insert(to_provider_id.to_owned(), next_state);
+        }
+        if let Some(snap) = promoted_snapshot {
+            let cache_id = self.registry.cache_identity(to_provider_id);
+            let _ = self
+                .storage
+                .save_snapshot_for_identity(&snap, cache_id.resolved_value());
+        } else {
+            let _ = self.storage.delete_snapshot(to_provider_id);
+        }
+        if let Ok(mut flights) = self.refresh_flights.lock() {
+            flights.remove(from_provider_id);
+        }
+        if let Ok(mut last) = self.last_live_refresh.lock() {
+            if let Some(ts) = last.remove(from_provider_id) {
+                last.insert(to_provider_id.to_owned(), ts);
+            } else {
+                last.remove(to_provider_id);
+            }
+        }
+        if let Ok(mut failures) = self.last_failed_refresh.lock() {
+            if let Some(ts) = failures.remove(from_provider_id) {
+                failures.insert(to_provider_id.to_owned(), ts);
+            } else {
+                failures.remove(to_provider_id);
+            }
         }
     }
 
@@ -271,6 +347,7 @@ impl ProviderService {
                 state.error_kind = None;
                 state.last_attempt_at = Some(Utc::now());
             });
+            let start_epoch = provider.slot_epoch();
             let worker_provider = provider.clone();
             let mut worker =
                 tauri::async_runtime::spawn_blocking(move || worker_provider.refresh_for_service());
@@ -313,30 +390,95 @@ impl ProviderService {
                     error.kind()
                 ),
             }
-            if self.registry.runtime(&provider_id).is_none() {
-                crate::app_debug!(
-                    &tag,
-                    "provider was removed during refresh; discarding result"
-                );
-                if let Ok(mut flight_state) = flight.state.lock() {
-                    flight_state.completed_generation =
-                        flight_state.requested_generation.max(generation);
-                    flight_state.attempt_generation = None;
-                    flight_state.runner_active = false;
-                }
-                flight.completed_tx.send_replace(generation);
-                return;
+            enum CommitOutcome {
+                Removed,
+                Stale(u64),
+                Committed,
             }
-            let state = self.apply_refresh_result(&provider_id, refresh_result);
-            if state.error.is_none() {
-                if let Ok(mut last) = self.last_live_refresh.lock() {
-                    last.insert(provider_id.clone(), Instant::now());
+            let outcome = {
+                let _commit_guard = self
+                    .slot_commit_lock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(current_runtime) = self.registry.runtime(&provider_id) {
+                    let current_epoch = current_runtime.slot_epoch();
+                    if current_epoch != start_epoch {
+                        CommitOutcome::Stale(current_epoch)
+                    } else {
+                        let state = self.apply_refresh_result(&provider_id, refresh_result);
+                        if state.error.is_none() {
+                            if let Ok(mut last) = self.last_live_refresh.lock() {
+                                last.insert(provider_id.clone(), Instant::now());
+                            }
+                            if let Ok(mut failures) = self.last_failed_refresh.lock() {
+                                failures.remove(&provider_id);
+                            }
+                        } else if let Ok(mut failures) = self.last_failed_refresh.lock() {
+                            failures.insert(provider_id.clone(), Instant::now());
+                        }
+                        CommitOutcome::Committed
+                    }
+                } else {
+                    CommitOutcome::Removed
                 }
-                if let Ok(mut failures) = self.last_failed_refresh.lock() {
-                    failures.remove(&provider_id);
+            };
+            match outcome {
+                CommitOutcome::Removed => {
+                    crate::app_debug!(
+                        &tag,
+                        "provider was removed during refresh; discarding result"
+                    );
+                    if let Ok(mut flight_state) = flight.state.lock() {
+                        flight_state.completed_generation =
+                            flight_state.requested_generation.max(generation);
+                        flight_state.attempt_generation = None;
+                        flight_state.runner_active = false;
+                    }
+                    flight.completed_tx.send_replace(generation);
+                    return;
                 }
-            } else if let Ok(mut failures) = self.last_failed_refresh.lock() {
-                failures.insert(provider_id.clone(), Instant::now());
+                CommitOutcome::Stale(current_epoch) => {
+                    crate::app_info!(
+                        &tag,
+                        "account slot changed during refresh (epoch {} -> {}); discarding stale result",
+                        start_epoch,
+                        current_epoch
+                    );
+                    if let Some(worker) = late_worker {
+                        let completed_generation = if let Ok(mut flight_state) = flight.state.lock()
+                        {
+                            let completed = flight_state.requested_generation.max(generation);
+                            flight_state.completed_generation = completed;
+                            flight_state.attempt_generation = None;
+                            completed
+                        } else {
+                            generation.saturating_add(1)
+                        };
+                        self.update_state(&provider_id, |state| state.refreshing = false);
+                        flight.completed_tx.send_replace(completed_generation);
+                        let _ = worker.await;
+                        if let Ok(mut flight_state) = flight.state.lock() {
+                            flight_state.runner_active = false;
+                            flight_state.requested_generation = flight_state.completed_generation;
+                        }
+                        return;
+                    }
+                    let run_follow_up = if let Ok(mut flight_state) = flight.state.lock() {
+                        settle_completed_generation(&mut flight_state, generation)
+                    } else {
+                        false
+                    };
+                    if !run_follow_up {
+                        self.update_state(&provider_id, |state| state.refreshing = false);
+                    }
+                    flight.completed_tx.send_replace(generation);
+                    if !run_follow_up {
+                        return;
+                    }
+                    force = true;
+                    continue;
+                }
+                CommitOutcome::Committed => {}
             }
 
             let run_follow_up = if let Some(worker) = late_worker {
@@ -1795,5 +1937,130 @@ mod tests {
             .state()
             .providers
             .contains_key("antigravity@1234abcd"));
+    }
+
+    struct EpochGatedProvider {
+        id: &'static str,
+        epoch: Arc<std::sync::atomic::AtomicU64>,
+        entered_tx: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+        release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl UsageProvider for EpochGatedProvider {
+        fn definition(&self) -> ProviderDefinition {
+            test_definition(self.id)
+        }
+
+        fn slot_epoch(&self) -> u64 {
+            self.epoch.load(Ordering::SeqCst)
+        }
+
+        fn has_local_credentials(&self) -> bool {
+            true
+        }
+
+        fn cache_identity(&self) -> crate::providers::OwnedCacheIdentity {
+            if self.epoch.load(Ordering::SeqCst) == 1 {
+                crate::providers::OwnedCacheIdentity::Resolved("old-id".into())
+            } else {
+                crate::providers::OwnedCacheIdentity::Resolved("new-id".into())
+            }
+        }
+
+        fn refresh(&self) -> Result<ProviderSnapshot, ProviderError> {
+            if let Some(tx) = self.entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            let mut snap = test_snapshot(self.id);
+            snap.plan = Some("stale-old-account".into());
+            Ok(snap)
+        }
+    }
+
+    #[test]
+    fn stale_inflight_refresh_after_slot_epoch_promotion_does_not_overwrite_promoted_state() {
+        let directory = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+
+        let mut old_primary_snap = test_snapshot("codex");
+        old_primary_snap.plan = Some("old-primary".into());
+        old_primary_snap.usage.today = Some(crate::models::UsagePeriod {
+            tokens: 42_000,
+            estimated_cost_usd: None,
+            cost_estimated: true,
+            estimate_complete: true,
+            model_breakdown: None,
+            unknown_models: Vec::new(),
+        });
+        storage
+            .save_snapshot_for_identity(&old_primary_snap, Some("old-id"))
+            .unwrap();
+
+        let mut secondary_snap = test_snapshot("codex@1234abcd");
+        secondary_snap.plan = Some("promoted-secondary".into());
+        storage
+            .save_snapshot_for_identity(&secondary_snap, None)
+            .unwrap();
+
+        let primary = Arc::new(EpochGatedProvider {
+            id: "codex",
+            epoch: epoch.clone(),
+            entered_tx: std::sync::Mutex::new(Some(entered_tx)),
+            release_rx: std::sync::Mutex::new(Some(release_rx)),
+        }) as Arc<dyn UsageProvider>;
+        let secondary = Arc::new(DynamicAccountProvider {
+            id: "codex@1234abcd".into(),
+        }) as Arc<dyn UsageProvider>;
+
+        let registry = Arc::new(ProviderRegistry::new(vec![primary, secondary]).unwrap());
+        let service = Arc::new(ProviderService::new(registry.clone(), storage.clone()));
+
+        let service_bg = service.clone();
+        let handle = std::thread::spawn(move || {
+            tauri::async_runtime::block_on(service_bg.refresh("codex", true))
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+
+        epoch.store(2, Ordering::SeqCst);
+        registry.unregister("codex@1234abcd").unwrap();
+        service.promote_provider_state("codex@1234abcd", "codex");
+
+        release_tx.send(()).unwrap();
+        let finished_state = handle.join().unwrap();
+
+        assert_eq!(
+            finished_state
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.plan.as_deref()),
+            Some("promoted-secondary")
+        );
+        assert_eq!(
+            finished_state
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.usage.today.as_ref().map(|t| t.tokens)),
+            Some(42_000)
+        );
+        assert_eq!(
+            storage
+                .load_snapshot_for_identity(
+                    "codex",
+                    crate::providers::CacheIdentity::Resolved("new-id"),
+                )
+                .unwrap()
+                .and_then(|s| s.plan)
+                .as_deref(),
+            Some("promoted-secondary")
+        );
     }
 }

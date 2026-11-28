@@ -10,8 +10,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
     },
 };
 
@@ -164,20 +164,28 @@ pub enum ClaudeError {
 }
 
 const MANAGED_FAMILY: &str = "claude-managed";
+const IGNORED_FAMILY: &str = "claude-ignored";
 
-pub struct ClaudeProvider {
-    definition: ProviderDefinition,
+struct ClaudeSlotState {
     credential_scope: ClaudeCredentialScope,
     cage_target: Option<cage::CageAccountTarget>,
-    cage_backed: AtomicBool,
     removable_dir: Option<PathBuf>,
     removable_record: bool,
-    active_flag: AtomicBool,
-    cached_label: Mutex<Option<String>>,
     account_identity: Option<String>,
     log_roots: Vec<PathBuf>,
     include_standard_logs: bool,
     include_pi: bool,
+}
+
+pub struct ClaudeProvider {
+    definition: ProviderDefinition,
+    slot_lock: Mutex<()>,
+    slot: RwLock<ClaudeSlotState>,
+    primary_cleared: AtomicBool,
+    slot_epoch: AtomicU64,
+    cage_backed: AtomicBool,
+    active_flag: AtomicBool,
+    cached_label: Mutex<Option<String>>,
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
     client: ClaudeClient,
@@ -192,6 +200,7 @@ struct ClaudeRuntimeConfig {
     cage_target: Option<cage::CageAccountTarget>,
     removable_dir: Option<PathBuf>,
     removable_record: bool,
+    primary_cleared: bool,
     active_account: bool,
     account_label: Option<String>,
     account_identity: Option<String>,
@@ -243,12 +252,109 @@ fn looks_like_filesystem_path(input: &str) -> bool {
         || trimmed.starts_with(".\\")
 }
 
+fn write_saved_cli_identity_marker(auth_dir: &Path, identity: &str) -> Result<(), String> {
+    let marker = serde_json::json!({ "accountIdentity": identity });
+    fs::write(auth_dir.join(".openquota-account.json"), marker.to_string())
+        .map_err(|_| "Account credentials could not be saved.".to_owned())
+}
+
+fn copy_saved_cli_directory(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
+    let cred_bytes = fs::read(src_dir.join(".credentials.json"))
+        .map_err(|_| "Account credentials could not be read.".to_owned())?;
+    let marker_bytes = fs::read(src_dir.join(".openquota-account.json")).ok();
+    fs::create_dir_all(dst_dir)
+        .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+    fs::write(dst_dir.join(".credentials.json"), &cred_bytes)
+        .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+    if let Some(marker) = marker_bytes {
+        fs::write(dst_dir.join(".openquota-account.json"), &marker)
+            .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn runtimes(
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
     app_data_dir: &Path,
 ) -> Result<Vec<Arc<dyn crate::providers::UsageProvider>>, ClaudeError> {
-    let discovery = accounts::discover(&storage)?;
+    let mut discovery = accounts::discover(&storage)?;
+    let ignored_identities = storage
+        .load_provider_account_records(IGNORED_FAMILY)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect::<HashSet<_>>();
+    if discovery
+        .default_account
+        .as_ref()
+        .is_some_and(|acc| ignored_identities.contains(&acc.identity))
+    {
+        discovery.default_account = None;
+    }
+    discovery
+        .accounts
+        .retain(|acc| !ignored_identities.contains(&acc.identity));
+
+    let all_cage_dirs = collect_known_cage_dirs(&storage);
+    let cage_targets = cage::targets_from_dirs_detailed(&all_cage_dirs);
+    let mut managed_records = storage
+        .load_provider_account_records(MANAGED_FAMILY)
+        .unwrap_or_default();
+
+    let primary_managed = managed_records
+        .iter()
+        .find(|(_, pid, _)| pid == "claude")
+        .cloned();
+    let explicit_primary_claimed = primary_managed
+        .as_ref()
+        .is_some_and(|(id, _, payload_str)| {
+            if id == crate::storage::PRIMARY_CLEARED_IDENTITY {
+                return true;
+            }
+            let kind = serde_json::from_str::<serde_json::Value>(payload_str)
+                .ok()
+                .and_then(|v| {
+                    v.get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                });
+            match kind.as_deref() {
+                Some("saved_cli") => saved_cli_dir(app_data_dir, "claude")
+                    .join(".credentials.json")
+                    .is_file(),
+                Some("cage" | "cage_member") => cage_targets.iter().any(|t| &t.identity == id),
+                _ => false,
+            }
+        });
+
+    if explicit_primary_claimed {
+        let mut occupied_for_demote = HashSet::from(["claude".to_owned()]);
+        for (_, pid, _) in &managed_records {
+            occupied_for_demote.insert(pid.clone());
+        }
+        for acc in &mut discovery.accounts {
+            if acc.id == "claude" {
+                acc.id = crate::providers::allocate_family_account_id(
+                    "claude",
+                    &managed_records,
+                    &occupied_for_demote,
+                    &acc.identity,
+                );
+            }
+            occupied_for_demote.insert(acc.id.clone());
+        }
+        if let Some(mut default_acc) = discovery.default_account.take() {
+            default_acc.id = crate::providers::allocate_family_account_id(
+                "claude",
+                &managed_records,
+                &occupied_for_demote,
+                &default_acc.identity,
+            );
+            discovery.accounts.insert(0, default_acc);
+        }
+    }
+
     let client = ClaudeClient::new()?;
     let mut configs = runtime_configs(discovery);
 
@@ -261,22 +367,87 @@ pub(crate) fn runtimes(
         .filter_map(|c| c.account_identity.clone())
         .collect::<HashSet<_>>();
 
-    let all_cage_dirs = collect_known_cage_dirs(&storage);
-    let cage_targets = cage::targets_from_dirs_detailed(&all_cage_dirs);
-    let mut managed_records = storage
-        .load_provider_account_records(MANAGED_FAMILY)
-        .unwrap_or_default();
-
-    let standard_cli_present = auth::has_local_credentials(&ClaudeCredentialScope::Standard);
-    let mut cage_iter = cage_targets.into_iter().peekable();
-
-    if !standard_cli_present {
+    if let Some((managed_id, _, payload_str)) = primary_managed {
         if let Some(primary_slot) = configs
             .iter_mut()
             .find(|c| c.definition.id == "claude" && c.account_identity.is_none())
         {
+            if managed_id == crate::storage::PRIMARY_CLEARED_IDENTITY {
+                primary_slot.primary_cleared = true;
+                primary_slot.active_account = false;
+            } else {
+                let payload_val = serde_json::from_str::<serde_json::Value>(&payload_str).ok();
+                let kind = payload_val
+                    .as_ref()
+                    .and_then(|v| v.get("kind").and_then(serde_json::Value::as_str));
+                let primary_cli_dir = saved_cli_dir(app_data_dir, "claude");
+                if kind == Some("saved_cli") && primary_cli_dir.join(".credentials.json").is_file()
+                {
+                    occupied_identities.insert(managed_id.clone());
+                    let label = payload_val.and_then(|v| {
+                        v.get("customName")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    });
+                    primary_slot.credential_scope = ClaudeCredentialScope::ConfigDir {
+                        path: primary_cli_dir.clone(),
+                        keychain_literal: primary_cli_dir.to_string_lossy().into_owned(),
+                    };
+                    primary_slot.removable_dir = Some(primary_cli_dir);
+                    primary_slot.removable_record = true;
+                    primary_slot.active_account = false;
+                    primary_slot.account_label = label;
+                    primary_slot.account_identity = Some(managed_id);
+                    primary_slot.include_standard_logs = true;
+                    primary_slot.include_pi = true;
+                } else if matches!(kind, Some("cage" | "cage_member")) {
+                    if let Some(matched_cage) = cage_targets
+                        .iter()
+                        .find(|t| t.identity == managed_id)
+                        .cloned()
+                    {
+                        occupied_identities.insert(matched_cage.identity.clone());
+                        primary_slot.account_label = Some(matched_cage.label.clone());
+                        primary_slot.active_account = matched_cage.is_active_profile;
+                        primary_slot.account_identity = Some(matched_cage.identity.clone());
+                        primary_slot.cage_target = Some(matched_cage);
+                        primary_slot.removable_record = true;
+                        primary_slot.include_standard_logs = false;
+                        primary_slot.include_pi = false;
+                    }
+                }
+            }
+        }
+    }
+
+    let standard_cli_present = auth::has_local_credentials(&ClaudeCredentialScope::Standard)
+        && configs
+            .iter()
+            .any(|c| c.definition.id == "claude" && c.account_identity.is_some());
+    let mut cage_iter = cage_targets.into_iter().peekable();
+
+    if !standard_cli_present {
+        if let Some(primary_slot) = configs.iter_mut().find(|c| {
+            c.definition.id == "claude" && c.account_identity.is_none() && !c.primary_cleared
+        }) {
             if let Some(first_cage) = cage_iter.next() {
                 occupied_identities.insert(first_cage.identity.clone());
+                if let Some(pos) = managed_records
+                    .iter()
+                    .position(|(id_key, _, _)| id_key == &first_cage.identity)
+                {
+                    let (id_key, prev_pid, payload) = managed_records[pos].clone();
+                    if prev_pid != "claude" {
+                        let _ = storage.delete_provider_account_record(MANAGED_FAMILY, "claude");
+                        let _ = storage.save_provider_account_record(
+                            MANAGED_FAMILY,
+                            &id_key,
+                            "claude",
+                            &payload,
+                        );
+                        managed_records[pos].1 = "claude".to_owned();
+                    }
+                }
                 primary_slot.account_label = Some(first_cage.label.clone());
                 primary_slot.active_account = first_cage.is_active_profile;
                 primary_slot.account_identity = Some(first_cage.identity.clone());
@@ -287,7 +458,14 @@ pub(crate) fn runtimes(
         }
     }
 
+    let primary_is_cleared = configs
+        .iter()
+        .any(|c| c.definition.id == "claude" && c.primary_cleared);
+
     for target in cage_iter {
+        if primary_is_cleared {
+            break;
+        }
         if occupied_identities.contains(&target.identity) {
             continue;
         }
@@ -347,6 +525,7 @@ pub(crate) fn runtimes(
             cage_target: Some(target),
             removable_dir: None,
             removable_record: is_removable,
+            primary_cleared: false,
             log_roots: Vec::new(),
             include_standard_logs: false,
             include_pi: false,
@@ -354,7 +533,10 @@ pub(crate) fn runtimes(
     }
 
     for (identity, provider_id, payload_str) in managed_records {
-        if occupied_ids.contains(&provider_id) || occupied_identities.contains(&identity) {
+        if identity == crate::storage::PRIMARY_CLEARED_IDENTITY
+            || occupied_ids.contains(&provider_id)
+            || occupied_identities.contains(&identity)
+        {
             continue;
         }
         let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_str) else {
@@ -382,6 +564,7 @@ pub(crate) fn runtimes(
             cage_target: None,
             removable_dir: Some(auth_dir),
             removable_record: true,
+            primary_cleared: false,
             active_account: false,
             account_label: label,
             account_identity: Some(identity),
@@ -419,6 +602,7 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
             cage_target: None,
             removable_dir: None,
             removable_record: false,
+            primary_cleared: false,
             active_account: true,
             account_label: account.label,
             account_identity: Some(account.identity),
@@ -433,6 +617,7 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
             cage_target: None,
             removable_dir: None,
             removable_record: false,
+            primary_cleared: false,
             active_account: true,
             account_label: None,
             account_identity: None,
@@ -448,6 +633,7 @@ fn runtime_configs(discovery: accounts::ClaudeAccountDiscovery) -> Vec<ClaudeRun
             cage_target: None,
             removable_dir: None,
             removable_record: false,
+            primary_cleared: false,
             active_account: false,
             account_label: account.label,
             account_identity: Some(account.identity),
@@ -476,6 +662,7 @@ impl ClaudeProvider {
                 cage_target: None,
                 removable_dir: None,
                 removable_record: false,
+                primary_cleared: false,
                 active_account: true,
                 account_label: None,
                 account_identity: None,
@@ -501,17 +688,22 @@ impl ClaudeProvider {
         }
         Self {
             definition: config.definition,
-            credential_scope: config.credential_scope,
-            cage_target: config.cage_target,
+            slot_lock: Mutex::new(()),
+            slot: RwLock::new(ClaudeSlotState {
+                credential_scope: config.credential_scope,
+                cage_target: config.cage_target,
+                removable_dir: config.removable_dir,
+                removable_record: config.removable_record,
+                account_identity: config.account_identity,
+                log_roots: config.log_roots,
+                include_standard_logs: config.include_standard_logs,
+                include_pi: config.include_pi,
+            }),
+            primary_cleared: AtomicBool::new(config.primary_cleared),
+            slot_epoch: AtomicU64::new(1),
             cage_backed: AtomicBool::new(is_cage),
-            removable_dir: config.removable_dir,
-            removable_record: config.removable_record,
             active_flag: AtomicBool::new(config.active_account),
             cached_label: Mutex::new(config.account_label),
-            account_identity: config.account_identity,
-            log_roots: config.log_roots,
-            include_standard_logs: config.include_standard_logs,
-            include_pi: config.include_pi,
             storage,
             pricing,
             client,
@@ -525,8 +717,40 @@ impl ClaudeProvider {
         &self.definition.id
     }
 
+    fn current_account_identity(&self) -> Option<String> {
+        self.slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.account_identity.clone())
+    }
+
+    fn current_cage_target(&self) -> Option<cage::CageAccountTarget> {
+        self.slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.cage_target.clone())
+    }
+
+    fn current_credential_scope(&self) -> ClaudeCredentialScope {
+        self.slot
+            .read()
+            .ok()
+            .map(|slot| slot.credential_scope.clone())
+            .unwrap_or(ClaudeCredentialScope::Standard)
+    }
+
+    fn ensure_epoch(&self, expected_epoch: u64) -> Result<(), ClaudeError> {
+        (self.slot_epoch.load(Ordering::SeqCst) == expected_epoch)
+            .then_some(())
+            .ok_or(ClaudeError::AccountChanged)
+    }
+
     fn refresh_inner(&self) -> Result<ProviderSnapshot, ClaudeError> {
-        if let Some(target) = &self.cage_target {
+        let start_epoch = self.slot_epoch.load(Ordering::SeqCst);
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return Err(ClaudeError::NotLoggedIn);
+        }
+        if let Some(target) = self.current_cage_target() {
             let known_dirs = collect_known_cage_dirs(&self.storage)
                 .into_iter()
                 .map(|(dir, _, _)| dir)
@@ -534,12 +758,13 @@ impl ClaudeProvider {
             let pricing = self.pricing.current();
             let (snapshot, dynamic_label, active) = cage::refresh_cage_target_in_context(
                 self.provider_id(),
-                target,
+                &target,
                 &known_dirs,
                 &pricing,
                 Utc::now(),
             )
             .map_err(|_| ClaudeError::NotLoggedIn)?;
+            self.ensure_epoch(start_epoch)?;
             self.active_flag.store(active, Ordering::Relaxed);
             if let Ok(mut guard) = self.cached_label.lock() {
                 *guard = Some(dynamic_label);
@@ -547,7 +772,9 @@ impl ClaudeProvider {
             return Ok(snapshot);
         }
         let config = oauth_config()?;
-        self.refresh_inner_with_config(&config)
+        let snapshot = self.refresh_inner_with_config(&config)?;
+        self.ensure_epoch(start_epoch)?;
+        Ok(snapshot)
     }
 
     fn refresh_inner_with_config(
@@ -578,9 +805,10 @@ impl ClaudeProvider {
         config: &auth::ClaudeOAuthConfig,
     ) -> Result<ProviderSnapshot, ClaudeError> {
         self.ensure_account_identity_current()?;
-        let candidates = load_candidates(&self.credential_scope);
+        let credential_scope = self.current_credential_scope();
+        let candidates = load_candidates(&credential_scope);
         if candidates.is_empty() {
-            if matches!(self.credential_scope, ClaudeCredentialScope::Standard)
+            if matches!(credential_scope, ClaudeCredentialScope::Standard)
                 && self.provider_id() == "claude"
             {
                 let all_cage_dirs = collect_known_cage_dirs(&self.storage);
@@ -614,7 +842,7 @@ impl ClaudeProvider {
             }
             crate::app_info!("auth:claude", "no reusable CLI credentials found");
             return Err(
-                if matches!(self.credential_scope, ClaudeCredentialScope::Standard)
+                if matches!(credential_scope, ClaudeCredentialScope::Standard)
                     && auth::has_desktop_app_data()
                 {
                     ClaudeError::DesktopAppOnly
@@ -651,10 +879,11 @@ impl ClaudeProvider {
     }
 
     fn ensure_account_identity_current(&self) -> Result<(), ClaudeError> {
-        let Some(expected) = self.account_identity.as_deref() else {
+        let Some(expected) = self.current_account_identity() else {
             return Ok(());
         };
-        (accounts::identity_for_scope(&self.credential_scope).as_deref() == Some(expected))
+        let scope = self.current_credential_scope();
+        (accounts::identity_for_scope(&scope).as_deref() == Some(expected.as_str()))
             .then_some(())
             .ok_or(ClaudeError::AccountChanged)
     }
@@ -668,10 +897,23 @@ impl ClaudeProvider {
         credential_generation: &mut ClaudeCredentialGeneration,
     ) -> Result<ProviderSnapshot, ClaudeError> {
         let mut warnings = Vec::new();
+        let cache_id = crate::providers::UsageProvider::cache_identity(self);
+        let (log_roots, include_standard_logs, include_pi) = self
+            .slot
+            .read()
+            .ok()
+            .map(|slot| {
+                (
+                    slot.log_roots.clone(),
+                    slot.include_standard_logs,
+                    slot.include_pi,
+                )
+            })
+            .unwrap_or_else(|| (Vec::new(), true, true));
         let usage = scan_or_cached_usage(
             &self.storage,
             self.provider_id(),
-            crate::providers::UsageProvider::cache_identity(self),
+            cache_id.as_borrowed(),
             "Claude",
             || {
                 scan_local_usage(
@@ -679,9 +921,9 @@ impl ClaudeProvider {
                     now,
                     pricing,
                     self.provider_id(),
-                    &self.log_roots,
-                    self.include_standard_logs,
-                    self.include_pi,
+                    &log_roots,
+                    include_standard_logs,
+                    include_pi,
                 )
             },
             &mut warnings,
@@ -717,6 +959,7 @@ impl ClaudeProvider {
                 refreshed_at: now,
             });
         }
+        let credential_scope = self.current_credential_scope();
         self.activate_live_usage_cache(credential.fingerprint());
         if credential.needs_refresh(now.timestamp_millis()) {
             let previous_fingerprint = credential.fingerprint();
@@ -727,7 +970,7 @@ impl ClaudeProvider {
                 now,
                 &mut warnings,
                 credential_generation,
-                &self.credential_scope,
+                &credential_scope,
             )?;
             self.replace_live_usage_fingerprint(previous_fingerprint, credential.fingerprint());
         }
@@ -777,13 +1020,13 @@ impl ClaudeProvider {
                 now,
                 &mut warnings,
                 credential_generation,
-                &self.credential_scope,
+                &credential_scope,
             )?;
             self.replace_live_usage_fingerprint(previous_fingerprint, credential.fingerprint());
             let token = credential.access_token().ok_or(ClaudeError::TokenExpired)?;
             (status, body, retry_after) = self.client.fetch_usage(token, config)?;
         }
-        if auth::credential_generation(&self.credential_scope) != *credential_generation {
+        if auth::credential_generation(&credential_scope) != *credential_generation {
             return Err(ClaudeError::CredentialsChanged);
         }
         if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1053,11 +1296,12 @@ impl ClaudeProvider {
                     combined_dirs.push((config_dir.clone(), false, true));
                 }
                 let all_targets = cage::targets_from_dirs_detailed(&combined_dirs);
+                let current_id = self.current_account_identity();
                 let new_targets = all_targets
                     .into_iter()
                     .filter(|t| {
                         cage::normalized_cage_dir_key(&t.config_dir) == target_dir_key
-                            && self.account_identity.as_deref() != Some(t.identity.as_str())
+                            && current_id.as_deref() != Some(t.identity.as_str())
                             && !records
                                 .iter()
                                 .any(|(k, pid, _)| k == &t.identity && occupied_ids.contains(pid))
@@ -1112,6 +1356,7 @@ impl ClaudeProvider {
                             cage_target: Some(target),
                             removable_dir: None,
                             removable_record: true,
+                            primary_cleared: false,
                             log_roots: Vec::new(),
                             include_standard_logs: false,
                             include_pi: false,
@@ -1124,6 +1369,7 @@ impl ClaudeProvider {
                         provider_id,
                         custom_name: effective_name,
                         runtime: Arc::new(runtime),
+                        pending_record: None,
                     });
                 }
                 return Ok(added_runtimes);
@@ -1137,9 +1383,13 @@ impl ClaudeProvider {
                 "The pasted credential is invalid. Paste a Cage profile folder path or Claude .credentials.json.".to_owned()
             })?;
             let identity = crate::hashing::sha256_hex(cred_json.as_bytes());
-            if records.iter().any(|(k, _, _)| k == &identity) {
+            if records
+                .iter()
+                .any(|(k, _, _)| k != crate::storage::PRIMARY_CLEARED_IDENTITY && k == &identity)
+            {
                 return Err("That account is already added.".to_owned());
             }
+            let _ = storage.delete_provider_account_identity(IGNORED_FAMILY, &identity);
             let provider_id = crate::providers::allocate_family_account_id(
                 "claude",
                 &records,
@@ -1151,6 +1401,10 @@ impl ClaudeProvider {
                 .map_err(|_| "Account credentials could not be saved.".to_owned())?;
             fs::write(auth_dir.join(".credentials.json"), cred_json.as_bytes())
                 .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+            if let Err(err) = write_saved_cli_identity_marker(&auth_dir, &identity) {
+                let _ = fs::remove_dir_all(&auth_dir);
+                return Err(err);
+            }
             let payload = serde_json::json!({
                 "kind": "saved_cli",
                 "customName": custom_name,
@@ -1178,6 +1432,7 @@ impl ClaudeProvider {
                     cage_target: None,
                     removable_dir: Some(auth_dir),
                     removable_record: true,
+                    primary_cleared: false,
                     active_account: false,
                     account_label: custom_name.clone(),
                     account_identity: Some(identity),
@@ -1193,13 +1448,15 @@ impl ClaudeProvider {
                 provider_id,
                 custom_name,
                 runtime: Arc::new(runtime),
+                pending_record: None,
             }]);
         }
 
+        let current_id = self.current_account_identity();
         let known_dirs = collect_known_cage_dirs(storage);
         for target in cage::targets_from_dirs_detailed(&known_dirs) {
             let candidate_id = format!("claude@{}", &target.identity[..8]);
-            if self.account_identity.as_deref() == Some(target.identity.as_str())
+            if current_id.as_deref() == Some(target.identity.as_str())
                 || occupied_ids.contains(&candidate_id)
                 || records
                     .iter()
@@ -1246,6 +1503,7 @@ impl ClaudeProvider {
                     cage_target: Some(target),
                     removable_dir: None,
                     removable_record: true,
+                    primary_cleared: false,
                     log_roots: Vec::new(),
                     include_standard_logs: false,
                     include_pi: false,
@@ -1258,6 +1516,7 @@ impl ClaudeProvider {
                 provider_id,
                 custom_name: effective_name,
                 runtime: Arc::new(runtime),
+                pending_record: None,
             }]);
         }
 
@@ -1270,10 +1529,17 @@ impl ClaudeProvider {
         {
             let bytes = fs::read(&cred_path)
                 .map_err(|_| "Claude CLI credentials could not be read.".to_owned())?;
-            let identity = crate::hashing::sha256_hex(&bytes);
-            if records.iter().any(|(k, _, _)| k == &identity) {
+            let standard_identity = accounts::identity_for_scope(&ClaudeCredentialScope::Standard);
+            let identity = standard_identity
+                .clone()
+                .unwrap_or_else(|| crate::hashing::sha256_hex(&bytes));
+            if records
+                .iter()
+                .any(|(k, _, _)| k != crate::storage::PRIMARY_CLEARED_IDENTITY && k == &identity)
+            {
                 return Err("That account is already added.".to_owned());
             }
+            let _ = storage.delete_provider_account_identity(IGNORED_FAMILY, &identity);
             let provider_id = crate::providers::allocate_family_account_id(
                 "claude",
                 &records,
@@ -1285,6 +1551,10 @@ impl ClaudeProvider {
                 .map_err(|_| "Account credentials could not be saved.".to_owned())?;
             fs::write(auth_dir.join(".credentials.json"), &bytes)
                 .map_err(|_| "Account credentials could not be saved.".to_owned())?;
+            if let Err(err) = write_saved_cli_identity_marker(&auth_dir, &identity) {
+                let _ = fs::remove_dir_all(&auth_dir);
+                return Err(err);
+            }
             let payload = serde_json::json!({
                 "kind": "saved_cli",
                 "customName": custom_name,
@@ -1308,6 +1578,7 @@ impl ClaudeProvider {
                     cage_target: None,
                     removable_dir: Some(auth_dir),
                     removable_record: true,
+                    primary_cleared: false,
                     active_account: false,
                     account_label: custom_name.clone(),
                     account_identity: Some(identity),
@@ -1323,6 +1594,7 @@ impl ClaudeProvider {
                 provider_id,
                 custom_name,
                 runtime: Arc::new(runtime),
+                pending_record: None,
             }]);
         }
 
@@ -1336,27 +1608,44 @@ impl ClaudeProvider {
 impl crate::providers::UsageProvider for ClaudeProvider {
     fn definition(&self) -> ProviderDefinition {
         let mut def = self.definition.clone();
-        if self.cage_target.is_some() || self.cage_backed.load(Ordering::Relaxed) {
+        if self.current_cage_target().is_some() || self.cage_backed.load(Ordering::Relaxed) {
             apply_cage_isolation(&mut def);
+        } else if self.provider_id() == "claude" {
+            def = definition();
         }
         def
     }
 
+    fn slot_epoch(&self) -> u64 {
+        self.slot_epoch.load(Ordering::SeqCst)
+    }
+
+    fn invalidate_slot(&self) {
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
     fn has_local_credentials(&self) -> bool {
-        if let Some(target) = &self.cage_target {
-            return cage::has_cage_data(target);
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return false;
         }
-        auth::has_local_credentials(&self.credential_scope)
-            || (matches!(self.credential_scope, ClaudeCredentialScope::Standard)
+        if let Some(target) = self.current_cage_target() {
+            return cage::has_cage_data(&target);
+        }
+        let scope = self.current_credential_scope();
+        auth::has_local_credentials(&scope)
+            || (matches!(scope, ClaudeCredentialScope::Standard)
                 && self.provider_id() == "claude"
                 && !cage::discover_cage_targets().is_empty())
     }
 
-    fn cache_identity(&self) -> crate::providers::CacheIdentity<'_> {
-        self.account_identity
-            .as_deref()
-            .map(crate::providers::CacheIdentity::Resolved)
-            .unwrap_or(crate::providers::CacheIdentity::Unresolved)
+    fn cache_identity(&self) -> crate::providers::OwnedCacheIdentity {
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return crate::providers::OwnedCacheIdentity::Unresolved;
+        }
+        self.current_account_identity()
+            .map(crate::providers::OwnedCacheIdentity::Resolved)
+            .unwrap_or(crate::providers::OwnedCacheIdentity::Unresolved)
     }
 
     fn supports_account_names(&self) -> bool {
@@ -1372,11 +1661,36 @@ impl crate::providers::UsageProvider for ClaudeProvider {
     }
 
     fn is_removable_account(&self) -> bool {
-        self.removable_record && crate::providers::is_account_provider_id(self.provider_id())
+        self.slot
+            .read()
+            .ok()
+            .is_some_and(|slot| slot.removable_record)
+            && crate::providers::is_account_provider_id(self.provider_id())
     }
 
-    fn account_identity(&self) -> Option<&str> {
-        self.account_identity.as_deref()
+    fn has_removable_primary_account(&self, storage: &Storage, app_data_dir: &Path) -> bool {
+        if self.provider_id() != "claude" || self.primary_cleared.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.current_account_identity().is_some()
+            || saved_cli_dir(app_data_dir, "claude")
+                .join(".credentials.json")
+                .is_file()
+            || storage
+                .load_provider_account_records(MANAGED_FAMILY)
+                .ok()
+                .is_some_and(|records| {
+                    records.iter().any(|(id, pid, _)| {
+                        pid == "claude" && id != crate::storage::PRIMARY_CLEARED_IDENTITY
+                    })
+                })
+    }
+
+    fn account_identity(&self) -> Option<String> {
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.current_account_identity()
     }
 
     fn account_label(&self) -> Option<String> {
@@ -1384,7 +1698,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
     }
 
     fn is_active_account(&self) -> bool {
-        self.active_flag.load(Ordering::Relaxed)
+        !self.primary_cleared.load(Ordering::SeqCst) && self.active_flag.load(Ordering::Relaxed)
     }
 
     fn add_account(
@@ -1422,7 +1736,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         existing_ids: &HashSet<String>,
         existing_identities: &HashSet<String>,
     ) -> Vec<crate::providers::AddedAccountRuntime> {
-        if self.provider_id() != "claude" {
+        if self.provider_id() != "claude" || self.primary_cleared.load(Ordering::SeqCst) {
             return Vec::new();
         }
         let Ok(client) = ClaudeClient::new() else {
@@ -1436,7 +1750,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         let mut occupied_ids = existing_ids.clone();
         let mut occupied_identities = existing_identities.clone();
 
-        let primary_claims_first = self.account_identity.is_none()
+        let primary_claims_first = self.current_account_identity().is_none()
             && !auth::has_local_credentials(&ClaudeCredentialScope::Standard);
         let mut added = Vec::new();
 
@@ -1466,19 +1780,18 @@ impl crate::providers::UsageProvider for ClaudeProvider {
                 "accountId": target.account_id,
             })
             .to_string();
-            let _ = storage.save_provider_account_record(
-                MANAGED_FAMILY,
-                &target.identity,
-                &provider_id,
-                &payload,
-            );
-            records.push((target.identity.clone(), provider_id.clone(), payload));
+            records.push((
+                target.identity.clone(),
+                provider_id.clone(),
+                payload.clone(),
+            ));
             occupied_ids.insert(provider_id.clone());
             occupied_identities.insert(target.identity.clone());
             let is_official_dir = cage::discover_cage_config_dirs().iter().any(|(d, _)| {
                 cage::normalized_cage_dir_key(d)
                     == cage::normalized_cage_dir_key(&target.config_dir)
             });
+            let target_identity = target.identity.clone();
             let runtime = Self::new_scoped(
                 ClaudeRuntimeConfig {
                     definition: definition_for(&provider_id, "Claude", false),
@@ -1489,6 +1802,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
                     cage_target: Some(target),
                     removable_dir: None,
                     removable_record: !is_official_dir,
+                    primary_cleared: false,
                     log_roots: Vec::new(),
                     include_standard_logs: false,
                     include_pi: false,
@@ -1498,16 +1812,22 @@ impl crate::providers::UsageProvider for ClaudeProvider {
                 client.clone(),
             );
             added.push(crate::providers::AddedAccountRuntime {
-                provider_id,
+                provider_id: provider_id.clone(),
                 custom_name: None,
                 runtime: Arc::new(runtime),
+                pending_record: Some((
+                    MANAGED_FAMILY.to_owned(),
+                    target_identity,
+                    provider_id,
+                    payload,
+                )),
             });
         }
         added
     }
 
     fn companion_account_ids_on_remove(&self, storage: &Storage) -> Vec<String> {
-        let Some(target) = &self.cage_target else {
+        let Some(target) = self.current_cage_target() else {
             return Vec::new();
         };
         if !target.is_primary_in_profile {
@@ -1539,11 +1859,246 @@ impl crate::providers::UsageProvider for ClaudeProvider {
             .collect()
     }
 
+    fn promote_account_from(
+        &self,
+        source_provider_id: &str,
+        source_identity: Option<&str>,
+        source_label: Option<&str>,
+        source_active: bool,
+        storage: &Storage,
+        app_data_dir: &Path,
+    ) -> Result<(), String> {
+        if self.provider_id() != "claude" {
+            return Err("That account cannot be removed.".to_owned());
+        }
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let records = storage
+            .load_provider_account_records(MANAGED_FAMILY)
+            .map_err(|_| "Account metadata could not be removed.".to_owned())?;
+        let Some((src_identity_check, _, src_payload_preview)) = records
+            .iter()
+            .find(|(_, pid, _)| pid == source_provider_id)
+            .cloned()
+        else {
+            return Err("That account cannot be removed.".to_owned());
+        };
+        let src_payload = serde_json::from_str::<serde_json::Value>(&src_payload_preview)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        let kind = src_payload
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+
+        let (old_removable_dir, old_identity) = self
+            .slot
+            .read()
+            .ok()
+            .map(|slot| (slot.removable_dir.clone(), slot.account_identity.clone()))
+            .unwrap_or((None, None));
+        let old_was_managed = old_identity.as_ref().is_some_and(|old_id| {
+            records
+                .iter()
+                .any(|(rec_id, _, _)| rec_id == old_id && rec_id != &src_identity_check)
+        });
+
+        if kind == "saved_cli" {
+            let src_dir = saved_cli_dir(app_data_dir, source_provider_id);
+            let dst_dir = saved_cli_dir(app_data_dir, "claude");
+            let backup_dir = saved_cli_dir(app_data_dir, "claude.__backup__");
+            let _ = fs::remove_dir_all(&backup_dir);
+            let had_existing_dst = dst_dir.join(".credentials.json").is_file();
+            if had_existing_dst {
+                copy_saved_cli_directory(&dst_dir, &backup_dir)?;
+            }
+            if let Err(err) = copy_saved_cli_directory(&src_dir, &dst_dir) {
+                if had_existing_dst {
+                    let _ = fs::remove_dir_all(&dst_dir);
+                    let _ = copy_saved_cli_directory(&backup_dir, &dst_dir);
+                    let _ = fs::remove_dir_all(&backup_dir);
+                }
+                return Err(err);
+            }
+            let (src_identity, _) = match storage.promote_provider_account_record(
+                MANAGED_FAMILY,
+                source_provider_id,
+                "claude",
+            ) {
+                Ok(promoted) => promoted,
+                Err(_) => {
+                    let _ = fs::remove_dir_all(&dst_dir);
+                    if had_existing_dst {
+                        let _ = copy_saved_cli_directory(&backup_dir, &dst_dir);
+                    }
+                    let _ = fs::remove_dir_all(&backup_dir);
+                    return Err("Account metadata could not be saved.".to_owned());
+                }
+            };
+            let _ = fs::remove_dir_all(&backup_dir);
+            if src_dir != dst_dir {
+                let _ = fs::remove_dir_all(&src_dir);
+            }
+            if let Some(old_dir) = old_removable_dir.filter(|d| d != &dst_dir) {
+                let _ = fs::remove_dir_all(old_dir);
+            }
+            if let Some(old_id) = &old_identity {
+                if old_id != &src_identity {
+                    let _ = storage.delete_provider_account_identity("claude", old_id);
+                    if old_was_managed {
+                        let _ = storage.delete_provider_account_identity(MANAGED_FAMILY, old_id);
+                    } else {
+                        let _ = storage.save_provider_account_record(
+                            IGNORED_FAMILY,
+                            old_id,
+                            old_id,
+                            "{}",
+                        );
+                    }
+                }
+            }
+            if let Ok(mut slot) = self.slot.write() {
+                slot.credential_scope = ClaudeCredentialScope::ConfigDir {
+                    path: dst_dir.clone(),
+                    keychain_literal: dst_dir.to_string_lossy().into_owned(),
+                };
+                slot.cage_target = None;
+                slot.removable_dir = Some(dst_dir);
+                slot.removable_record = true;
+                slot.account_identity = Some(src_identity);
+                slot.log_roots.clear();
+                slot.include_standard_logs = true;
+                slot.include_pi = true;
+            }
+            self.primary_cleared.store(false, Ordering::SeqCst);
+            self.cage_backed.store(false, Ordering::Relaxed);
+            self.active_flag.store(source_active, Ordering::Relaxed);
+            if let Ok(mut label) = self.cached_label.lock() {
+                *label = source_label.map(str::to_owned);
+            }
+            self.slot_epoch.fetch_add(1, Ordering::SeqCst);
+            return Ok(());
+        }
+
+        let (src_identity, _) = storage
+            .promote_provider_account_record(MANAGED_FAMILY, source_provider_id, "claude")
+            .map_err(|_| "Account metadata could not be saved.".to_owned())?;
+        if let Some(old_dir) = old_removable_dir {
+            let _ = fs::remove_dir_all(old_dir);
+        }
+        if let Some(old_id) = &old_identity {
+            if old_id != &src_identity {
+                let _ = storage.delete_provider_account_identity("claude", old_id);
+                if old_was_managed {
+                    let _ = storage.delete_provider_account_identity(MANAGED_FAMILY, old_id);
+                } else {
+                    let _ =
+                        storage.save_provider_account_record(IGNORED_FAMILY, old_id, old_id, "{}");
+                }
+            }
+        }
+
+        let all_cage_dirs = collect_known_cage_dirs(storage);
+        let target = cage::targets_from_dirs_detailed(&all_cage_dirs)
+            .into_iter()
+            .find(|t| {
+                t.identity == src_identity
+                    || source_identity.is_some_and(|sid| sid == t.identity.as_str())
+            });
+        let resolved_label = source_label
+            .map(str::to_owned)
+            .or_else(|| target.as_ref().map(|t| t.label.clone()));
+        let resolved_active = target
+            .as_ref()
+            .map_or(source_active, |t| t.is_active_profile);
+        if let Ok(mut slot) = self.slot.write() {
+            slot.credential_scope = ClaudeCredentialScope::Standard;
+            slot.cage_target = target;
+            slot.removable_dir = None;
+            slot.removable_record = true;
+            slot.account_identity = Some(src_identity);
+            slot.log_roots.clear();
+            slot.include_standard_logs = false;
+            slot.include_pi = false;
+        }
+        self.primary_cleared.store(false, Ordering::SeqCst);
+        self.cage_backed.store(true, Ordering::Relaxed);
+        self.active_flag.store(resolved_active, Ordering::Relaxed);
+        if let Ok(mut label) = self.cached_label.lock() {
+            *label = resolved_label;
+        }
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn clear_primary_account(&self, storage: &Storage, _app_data_dir: &Path) -> Result<(), String> {
+        if self.provider_id() != "claude" {
+            return Err("That account cannot be removed.".to_owned());
+        }
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (old_removable_dir, old_identity) = self
+            .slot
+            .read()
+            .ok()
+            .map(|slot| (slot.removable_dir.clone(), slot.account_identity.clone()))
+            .unwrap_or((None, None));
+        let managed_records = storage
+            .load_provider_account_records(MANAGED_FAMILY)
+            .unwrap_or_default();
+        let old_was_managed = old_identity.as_ref().is_some_and(|old_id| {
+            managed_records
+                .iter()
+                .any(|(rec_id, _, _)| rec_id == old_id)
+        });
+        let mut extra_deletes = Vec::new();
+        if let Some(old_id) = old_identity.as_deref() {
+            extra_deletes.push((MANAGED_FAMILY, old_id));
+            extra_deletes.push(("claude", old_id));
+        }
+        storage
+            .mark_primary_account_cleared(MANAGED_FAMILY, "claude", &extra_deletes)
+            .map_err(|_| "Account metadata could not be removed.".to_owned())?;
+        if let Some(old_id) = &old_identity {
+            if !old_was_managed {
+                let _ = storage.save_provider_account_record(IGNORED_FAMILY, old_id, old_id, "{}");
+            }
+        }
+        if let Some(dir) = old_removable_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+        if let Ok(mut slot) = self.slot.write() {
+            slot.credential_scope = ClaudeCredentialScope::Standard;
+            slot.cage_target = None;
+            slot.removable_dir = None;
+            slot.removable_record = false;
+            slot.account_identity = None;
+            slot.log_roots.clear();
+            slot.include_standard_logs = true;
+            slot.include_pi = true;
+        }
+        self.primary_cleared.store(true, Ordering::SeqCst);
+        self.cage_backed.store(false, Ordering::Relaxed);
+        self.active_flag.store(false, Ordering::Relaxed);
+        if let Ok(mut label) = self.cached_label.lock() {
+            *label = None;
+        }
+        if let Ok(mut last) = self.last_good.lock() {
+            *last = None;
+        }
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn remove_account(&self, storage: &Storage, _app_data_dir: &Path) -> Result<(), String> {
         if !self.is_removable_account() {
             return Err("That account cannot be removed.".to_owned());
         }
-        if let Some(dir) = &self.removable_dir {
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
+        let removable_dir = self
+            .slot
+            .read()
+            .ok()
+            .and_then(|slot| slot.removable_dir.clone());
+        if let Some(dir) = removable_dir {
             let _ = fs::remove_dir_all(dir);
         }
         let _ = storage.delete_provider_account_record(MANAGED_FAMILY, self.provider_id());
@@ -1552,28 +2107,48 @@ impl crate::providers::UsageProvider for ClaudeProvider {
     }
 
     fn refresh(&self) -> Result<ProviderSnapshot, crate::providers::ProviderError> {
-        self.refresh_inner().map_err(|error| {
-            use crate::models::ProviderErrorKind as Kind;
+        self.refresh_inner().map_err(claude_provider_error)
+    }
 
-            let kind = match error {
-                ClaudeError::NotLoggedIn
-                | ClaudeError::DesktopAppOnly
-                | ClaudeError::SessionExpired
-                | ClaudeError::TokenExpired
-                | ClaudeError::CredentialsChanged
-                | ClaudeError::AccountChanged => Kind::Authentication,
-                ClaudeError::InvalidOAuthUrl | ClaudeError::InvalidResponse => {
-                    Kind::InvalidResponse
-                }
-                ClaudeError::AuthWrite => Kind::CredentialStorage,
-                ClaudeError::RequestFailed(429) => Kind::RateLimited,
-                ClaudeError::RequestFailed(_) | ClaudeError::ConnectionFailed => Kind::Network,
-                ClaudeError::LocalUsage => Kind::LocalData,
-                ClaudeError::AccountStore(_) => Kind::Internal,
-            };
-            crate::providers::ProviderError::from_display(kind, error)
+    fn refresh_for_service(
+        &self,
+    ) -> Result<crate::providers::ProviderRefresh, crate::providers::ProviderError> {
+        let start_epoch = self.slot_epoch.load(Ordering::SeqCst);
+        let snapshot = self.refresh_inner().map_err(claude_provider_error)?;
+        let cache_identity = {
+            let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.ensure_epoch(start_epoch)
+                .map_err(claude_provider_error)?;
+            crate::providers::UsageProvider::cache_identity(self)
+                .resolved_value()
+                .map(str::to_owned)
+        };
+        Ok(crate::providers::ProviderRefresh {
+            snapshot,
+            cache_identity,
+            account: None,
         })
     }
+}
+
+fn claude_provider_error(error: ClaudeError) -> crate::providers::ProviderError {
+    use crate::models::ProviderErrorKind as Kind;
+
+    let kind = match error {
+        ClaudeError::NotLoggedIn
+        | ClaudeError::DesktopAppOnly
+        | ClaudeError::SessionExpired
+        | ClaudeError::TokenExpired
+        | ClaudeError::CredentialsChanged
+        | ClaudeError::AccountChanged => Kind::Authentication,
+        ClaudeError::InvalidOAuthUrl | ClaudeError::InvalidResponse => Kind::InvalidResponse,
+        ClaudeError::AuthWrite => Kind::CredentialStorage,
+        ClaudeError::RequestFailed(429) => Kind::RateLimited,
+        ClaudeError::RequestFailed(_) | ClaudeError::ConnectionFailed => Kind::Network,
+        ClaudeError::LocalUsage => Kind::LocalData,
+        ClaudeError::AccountStore(_) => Kind::Internal,
+    };
+    crate::providers::ProviderError::from_display(kind, error)
 }
 
 #[cfg(test)]
@@ -1804,6 +2379,7 @@ mod tests {
                 cage_target: None,
                 removable_dir: None,
                 removable_record: false,
+                primary_cleared: false,
                 active_account: false,
                 account_label: None,
                 log_roots: vec![account_root],
@@ -1865,6 +2441,7 @@ mod tests {
                 cage_target: Some(target),
                 removable_dir: None,
                 removable_record: false,
+                primary_cleared: false,
                 active_account: true,
                 account_label: Some("US04 · acct".into()),
                 account_identity: Some("cage-identity-1".into()),
@@ -1882,5 +2459,118 @@ mod tests {
             def.local_usage_source_note.as_deref(),
             Some(super::cage::CAGE_USAGE_SOURCE_NOTE)
         );
+    }
+
+    #[test]
+    fn saved_cli_account_preserves_marker_across_token_rotation_and_promotion() {
+        use crate::providers::UsageProvider;
+        use std::collections::HashSet;
+
+        let directory = tempdir().unwrap();
+        let app_data_dir = directory.path().join("app-data");
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let pricing = Arc::new(PricingStore::new(directory.path().join("pricing")).unwrap());
+
+        let primary = ClaudeProvider::new_scoped(
+            ClaudeRuntimeConfig {
+                definition: definition(),
+                credential_scope: ClaudeCredentialScope::Standard,
+                cage_target: None,
+                removable_dir: None,
+                removable_record: false,
+                primary_cleared: false,
+                active_account: false,
+                account_label: None,
+                account_identity: Some("legacy-primary-id".into()),
+                log_roots: Vec::new(),
+                include_standard_logs: true,
+                include_pi: true,
+            },
+            storage.clone(),
+            pricing.clone(),
+            ClaudeClient::new().unwrap(),
+        );
+
+        let initial_cred = credential_json("access-v1", "refresh-v1", "pro");
+        let mut added_list = primary
+            .add_accounts(
+                &storage,
+                &app_data_dir,
+                &HashSet::from(["claude".to_owned()]),
+                Some("Personal"),
+                Some(&initial_cred),
+            )
+            .unwrap();
+        assert_eq!(added_list.len(), 1);
+        let added = added_list.pop().unwrap();
+        let saved_dir = super::saved_cli_dir(&app_data_dir, &added.provider_id);
+        assert!(saved_dir.join(".openquota-account.json").is_file());
+
+        // Rotate OAuth tokens inside saved_cli without any .claude.json present:
+        // marker file keeps identity stable so ensure_account_identity_current succeeds.
+        fs::write(
+            saved_dir.join(".credentials.json"),
+            credential_json("access-v2-rotated", "refresh-v2-rotated", "pro"),
+        )
+        .unwrap();
+        let added_scope = ClaudeCredentialScope::ConfigDir {
+            path: saved_dir.clone(),
+            keychain_literal: saved_dir.to_string_lossy().into_owned(),
+        };
+        let expected_identity = added.runtime.account_identity().unwrap();
+        assert_eq!(
+            accounts::identity_for_scope(&added_scope).as_deref(),
+            Some(expected_identity.as_str())
+        );
+
+        let epoch_before = primary.slot_epoch();
+        primary
+            .promote_account_from(
+                &added.provider_id,
+                Some(&expected_identity),
+                Some("Personal"),
+                false,
+                &storage,
+                &app_data_dir,
+            )
+            .unwrap();
+        assert!(primary.slot_epoch() > epoch_before);
+        assert_eq!(
+            primary.account_identity().as_deref(),
+            Some(expected_identity.as_str())
+        );
+        assert!(!saved_dir.exists());
+        assert!(super::saved_cli_dir(&app_data_dir, "claude")
+            .join(".openquota-account.json")
+            .is_file());
+        let slot_guard = primary.slot.read().unwrap();
+        assert!(slot_guard.include_standard_logs);
+        assert!(slot_guard.include_pi);
+        drop(slot_guard);
+
+        let recovered = super::runtimes(storage.clone(), pricing.clone(), &app_data_dir).unwrap();
+        let recovered_primary = recovered
+            .iter()
+            .find(|p| p.definition().id == "claude")
+            .unwrap();
+        assert_eq!(
+            recovered_primary.account_identity().as_deref(),
+            Some(expected_identity.as_str())
+        );
+        assert!(recovered_primary.has_local_credentials());
+
+        primary
+            .clear_primary_account(&storage, &app_data_dir)
+            .unwrap();
+        assert!(!primary.has_local_credentials());
+        assert_eq!(primary.account_identity(), None);
+
+        let after_clear = super::runtimes(storage, pricing, &app_data_dir).unwrap();
+        let cleared_primary = after_clear
+            .iter()
+            .find(|p| p.definition().id == "claude")
+            .unwrap();
+        assert!(!cleared_primary.has_local_credentials());
+        assert_eq!(cleared_primary.account_identity(), None);
     }
 }
