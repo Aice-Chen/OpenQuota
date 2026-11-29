@@ -3,12 +3,15 @@ import fs from 'node:fs';
 const root = new URL('../../', import.meta.url);
 const rustSource = [
   'src-tauri/src/models.rs',
+  'src-tauri/src/analytics/models.rs',
   'src-tauri/src/service.rs',
   'src-tauri/src/commands/bootstrap.rs',
 ]
   .map((file) => fs.readFileSync(new URL(file, root), 'utf8'))
   .join('\n');
-const typeScriptSource = fs.readFileSync(new URL('src/lib/types.ts', root), 'utf8');
+const typeScriptSource = ['src/lib/types.ts', 'src/lib/analyticsTypes.ts']
+  .map((file) => fs.readFileSync(new URL(file, root), 'utf8'))
+  .join('\n');
 const contracts = [
   'QuotaWindow',
   'MetricValue',
@@ -36,6 +39,20 @@ const contracts = [
   'AppSettings',
   'SettingsViewState',
   'BootstrapState',
+  'TokenAnalyticsQuery',
+  'AnalyticsFilterOption',
+  'TokenAnalyticsFilterCatalog',
+  'TokenAnalyticsSummary',
+  'TokenTrendPoint',
+  'AccountTokenAnalyticsRow',
+  'ModelTokenAnalyticsRow',
+  'TokenAnalyticsResult',
+  'AnalyticsExportPayload',
+  'CapacityAnalyticsQuery',
+  'CapacityEstimateSample',
+  'CapacityPoolSummary',
+  'CapacityAnalyticsResult',
+  'AnalyticsStorageStats',
 ];
 
 function camelCase(value) {

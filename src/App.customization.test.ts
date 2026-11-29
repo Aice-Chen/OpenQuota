@@ -1,8 +1,15 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
-import type { SettingsViewState } from './lib/types';
-import { liveState, providerCatalog, settingsState } from './test/appFixtures';
+import { i18n } from './lib/i18n.svelte';
+import type { SettingsViewState, UsageViewState } from './lib/types';
+import {
+  claudeState,
+  codexState,
+  liveState,
+  providerCatalog,
+  settingsState,
+} from './test/appFixtures';
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -19,7 +26,7 @@ vi.mock('@tauri-apps/api/window', () => ({
   }),
 }));
 
-type InvokeArgs = { settings?: SettingsViewState['settings'] };
+type InvokeArgs = { settings?: SettingsViewState['settings']; section?: string | null };
 type InvokeImplementation = (command: string, args?: InvokeArgs) => unknown;
 
 function mockInvoke(implementation: InvokeImplementation) {
@@ -34,8 +41,9 @@ function mockInvoke(implementation: InvokeImplementation) {
   });
 }
 
-describe('OpenQuota customization persistence and reorder', () => {
+describe('OpenQuota Tray Popup customization reflection and Desktop Dashboard delegation', () => {
   beforeEach(() => {
+    i18n.setPreference('en');
     mocks.currentMonitor.mockResolvedValue({
       scaleFactor: 1,
       workArea: { size: { width: 1280, height: 700 } },
@@ -55,271 +63,114 @@ describe('OpenQuota customization persistence and reorder', () => {
           ...settingsState,
           settings: args?.settings ?? settingsState.settings,
         });
-      if (command === 'reset_customization') return Promise.resolve(settingsState);
+      if (command === 'open_dashboard_window') return Promise.resolve();
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: false,
-          currentVersion: '0.1.0',
+          currentVersion: '0.8.0',
           version: null,
           body: null,
           installable: true,
-          releaseUrl: 'https://github.com/deviffyy/OpenQuota/releases/latest',
+          releaseUrl: 'https://github.com/Aice-Chen/OpenQuota/releases/latest',
         });
       return Promise.reject(new Error(`unexpected command ${command}`));
     });
   });
-  afterEach(cleanup);
 
-  it('uses an in-app confirmation sheet before resetting all customization', async () => {
-    const browserConfirm = vi.spyOn(window, 'confirm');
-    render(App);
-    await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Reset all customization' }));
-
-    const dialog = screen.getByRole('alertdialog', { name: 'Reset All Customization?' });
-    expect(dialog).toHaveTextContent('restores every provider');
-    expect(browserConfirm).not.toHaveBeenCalled();
-    expect(mocks.invoke).not.toHaveBeenCalledWith('reset_customization');
-
-    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
-
-    await fireEvent.click(screen.getByRole('button', { name: 'Reset all customization' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Reset All' }));
-    await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenCalledWith('reset_customization', {
-        expectedSettingsRevision: 0,
-        expectedAccountRevision: 0,
-      }),
-    );
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+  afterEach(() => {
+    cleanup();
+    i18n.setPreference('system');
   });
 
-  it('undoes the latest customization with Ctrl+Z', async () => {
-    render(App);
+  it('keeps the Tray Popup free of nested Customize/Settings screens and drag-reorder grips', async () => {
+    const { container } = render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
-    const toggle = screen.getByRole('checkbox', { name: 'Enable codex' });
-    await fireEvent.click(toggle);
-    await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenCalledWith(
-        'save_app_settings',
-        expect.objectContaining({
-          settings: expect.objectContaining({
-            providers: expect.arrayContaining([
-              expect.objectContaining({ id: 'codex', enabled: false }),
-            ]),
-          }),
-        }),
-      ),
-    );
-    await fireEvent.keyDown(document, { key: 'z', ctrlKey: true });
-    await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenLastCalledWith(
-        'save_app_settings',
-        expect.objectContaining({
-          settings: expect.objectContaining({
-            providers: expect.arrayContaining([
-              expect.objectContaining({ id: 'codex', enabled: true }),
-            ]),
-          }),
-        }),
-      ),
-    );
+
+    expect(container.querySelector('[data-reorder-handle]')).toBeNull();
+    expect(container.querySelector('[data-reorder-touch-handle]')).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Customize' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Settings' })).not.toBeInTheDocument();
+
+    // Pressing Enter does not navigate to a nested Customize screen inside the popup
+    await fireEvent.keyDown(document, { key: 'Enter' });
+    expect(screen.queryByRole('heading', { name: 'Customize' })).not.toBeInTheDocument();
   });
 
-  it('reloads persisted settings when a settings save fails', async () => {
-    mockInvoke((command: string, args?: { settings?: SettingsViewState['settings'] }) => {
+  it('reactively reflects external settings-state updates from the Desktop Dashboard', async () => {
+    let emitSettingsState: ((event: { payload: SettingsViewState }) => void) | undefined;
+    let emitUsageState: ((event: { payload: UsageViewState }) => void) | undefined;
+    mocks.listen.mockImplementation(
+      (eventName: string, handler: (event: { payload: unknown }) => void) => {
+        if (eventName === 'settings-state') {
+          emitSettingsState = handler as (event: { payload: SettingsViewState }) => void;
+        }
+        if (eventName === 'usage-state') {
+          emitUsageState = handler as (event: { payload: UsageViewState }) => void;
+        }
+        return Promise.resolve(vi.fn());
+      },
+    );
+
+    render(App);
+    await screen.findByRole('group', { name: 'Codex provider' });
+    expect(screen.getByRole('button', { name: 'View details' })).toBeInTheDocument();
+
+    await waitFor(() => expect(emitSettingsState).toBeTypeOf('function'));
+    emitUsageState?.({
+      payload: {
+        providers: {
+          claude: claudeState,
+          codex: codexState,
+        },
+      },
+    });
+    emitSettingsState?.({
+      payload: {
+        ...settingsState,
+        settingsRevision: 1,
+        settings: {
+          ...settingsState.settings,
+          showTotalSpend: false,
+          providerNames: { claude: 'Anthropic Claude' },
+          accountNames: { codex: 'Main' },
+          providers: [
+            {
+              id: 'claude',
+              enabled: true,
+              detected: true,
+              expanded: false,
+              metrics: [
+                { id: 'claude.session', enabled: true, section: 'alwaysVisible', pinned: true },
+              ],
+            },
+            settingsState.settings.providers[0],
+          ],
+        },
+      },
+    });
+
+    expect(
+      await screen.findByRole('group', { name: 'Anthropic Claude provider' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('group', { name: 'Codex · Main provider' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'View details' })).not.toBeInTheDocument();
+  });
+
+  it('reloads persisted settings and shows an alert when a quick setting save fails', async () => {
+    mockInvoke((command: string) => {
       if (command === 'get_usage_state') return Promise.resolve(liveState);
       if (command === 'get_app_settings') return Promise.resolve(settingsState);
-      if (command === 'save_app_settings') return Promise.reject('Launch at login is unavailable.');
-      return Promise.reject(new Error(`unexpected command ${command} ${String(args)}`));
+      if (command === 'save_app_settings') return Promise.reject('MiniHub could not be toggled.');
+      return Promise.resolve();
     });
+
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    const launchAtLogin = screen.getByRole('checkbox', { name: 'Launch at Login' });
+    const miniHub = screen.getByRole('button', { name: 'Show MiniHub' });
+    await fireEvent.click(miniHub);
 
-    await fireEvent.click(launchAtLogin);
-
-    await waitFor(() => expect(launchAtLogin).not.toBeChecked());
-    expect(screen.getByRole('alert')).toHaveTextContent('Launch at login is unavailable.');
+    expect(await screen.findByRole('alert')).toHaveTextContent('MiniHub could not be toggled.');
+    await waitFor(() => expect(miniHub).toHaveAttribute('aria-pressed', 'false'));
     expect(mocks.invoke).toHaveBeenCalledWith('get_app_settings');
-  });
-
-  it('reorders dashboard metrics directly with a custom drag lift', async () => {
-    render(App);
-    await screen.findByText('Plus');
-    const session = screen.getByRole('group', { name: 'Session options' });
-    const weekly = screen.getByRole('group', { name: 'Weekly options' });
-    const trend = screen.getByRole('group', { name: 'Usage Trend options' });
-    session.getBoundingClientRect = () =>
-      ({ top: 0, right: 280, bottom: 40, left: 0, width: 280, height: 40 }) as DOMRect;
-    weekly.getBoundingClientRect = () =>
-      ({ top: 40, right: 280, bottom: 80, left: 0, width: 280, height: 40 }) as DOMRect;
-    trend.getBoundingClientRect = () =>
-      ({ top: 80, right: 280, bottom: 120, left: 0, width: 280, height: 40 }) as DOMRect;
-    const savesBeforeDrag = mocks.invoke.mock.calls.filter(
-      ([command]) => command === 'save_app_settings',
-    ).length;
-    await fireEvent.pointerDown(session, {
-      pointerId: 1,
-      pointerType: 'mouse',
-      button: 0,
-      clientX: 20,
-      clientY: 20,
-    });
-    await fireEvent.pointerMove(window, {
-      pointerId: 1,
-      pointerType: 'mouse',
-      clientX: 20,
-      clientY: 52,
-    });
-    expect(document.querySelector('.pointer-reorder-lift')).not.toBeNull();
-    await fireEvent.pointerMove(window, {
-      pointerId: 1,
-      pointerType: 'mouse',
-      clientX: 20,
-      clientY: 92,
-    });
-    await fireEvent.pointerUp(window, {
-      pointerId: 1,
-      pointerType: 'mouse',
-      clientX: 20,
-      clientY: 52,
-    });
-    await waitFor(() =>
-      expect(mocks.invoke.mock.calls.some(([command]) => command === 'save_app_settings')).toBe(
-        true,
-      ),
-    );
-    const saveCall = [...mocks.invoke.mock.calls]
-      .reverse()
-      .find(([command]) => command === 'save_app_settings');
-    const saved = saveCall?.[1] as { settings: SettingsViewState['settings'] };
-    expect(
-      saved.settings.providers
-        .find((provider) => provider.id === 'codex')
-        ?.metrics.map((metric) => metric.id),
-    ).toEqual([
-      'codex.weekly',
-      'codex.spark',
-      'codex.sparkWeekly',
-      'codex.trend',
-      'codex.session',
-      'codex.credits',
-      'codex.rateLimitResets',
-      'codex.today',
-      'codex.yesterday',
-      'codex.last30',
-    ]);
-
-    const savesBeforeUndo = mocks.invoke.mock.calls.filter(
-      ([command]) => command === 'save_app_settings',
-    ).length;
-    expect(savesBeforeUndo).toBe(savesBeforeDrag + 1);
-    await fireEvent.keyDown(document, { key: 'z', ctrlKey: true });
-    await waitFor(() =>
-      expect(
-        mocks.invoke.mock.calls.filter(([command]) => command === 'save_app_settings').length,
-      ).toBeGreaterThan(savesBeforeUndo),
-    );
-    const undoSave = [...mocks.invoke.mock.calls]
-      .reverse()
-      .find(([command]) => command === 'save_app_settings');
-    const restored = undoSave?.[1] as { settings: SettingsViewState['settings'] };
-    expect(
-      restored.settings.providers
-        .find((provider) => provider.id === 'codex')
-        ?.metrics.map((metric) => metric.id),
-    ).toEqual([
-      'codex.session',
-      'codex.weekly',
-      'codex.spark',
-      'codex.sparkWeekly',
-      'codex.trend',
-      'codex.credits',
-      'codex.rateLimitResets',
-      'codex.today',
-      'codex.yesterday',
-      'codex.last30',
-    ]);
-  });
-
-  it('describes reorder controls for keyboard and assistive-technology users', async () => {
-    render(App);
-    await screen.findByText('Plus');
-
-    const instructions = screen.getByText(
-      'Drag to reorder. With a keyboard, use Alt plus Up Arrow or Alt plus Down Arrow.',
-    );
-    expect(instructions).toHaveClass('sr-only');
-    expect(instructions).toHaveAttribute('id', 'reorder-instructions');
-    const handles = document.querySelectorAll<HTMLElement>('[data-reorder-touch-handle]');
-    expect(handles.length).toBeGreaterThan(0);
-    handles.forEach((handle) => {
-      expect(handle).toHaveAttribute('aria-describedby', 'reorder-instructions');
-      expect(handle).toHaveAttribute('aria-keyshortcuts', 'Alt+ArrowUp Alt+ArrowDown');
-    });
-  });
-
-  it('does not let the global Enter shortcut steal an interactive control keypress', async () => {
-    render(App);
-    await screen.findByText('Plus');
-    const handle = screen.getByRole('button', { name: 'Move Session' });
-
-    handle.focus();
-    await fireEvent.keyDown(handle, { key: 'Enter' });
-    expect(screen.queryByRole('heading', { name: 'Customize' })).not.toBeInTheDocument();
-    expect(screen.getByText('Plus')).toBeInTheDocument();
-
-    handle.blur();
-    await fireEvent.keyDown(document, { key: 'Enter' });
-    expect(await screen.findByRole('heading', { name: 'Customize' })).toBeInTheDocument();
-  });
-
-  it('restores the pre-drag layout when a reorder is cancelled', async () => {
-    render(App);
-    await screen.findByText('Plus');
-    const session = screen.getByRole('group', { name: 'Session options' });
-    const weekly = screen.getByRole('group', { name: 'Weekly options' });
-    session.getBoundingClientRect = () =>
-      ({ top: 0, right: 280, bottom: 40, left: 0, width: 280, height: 40 }) as DOMRect;
-    weekly.getBoundingClientRect = () =>
-      ({ top: 40, right: 280, bottom: 80, left: 0, width: 280, height: 40 }) as DOMRect;
-    const savesBeforeDrag = mocks.invoke.mock.calls.filter(
-      ([command]) => command === 'save_app_settings',
-    ).length;
-
-    await fireEvent.pointerDown(session, {
-      pointerId: 1,
-      pointerType: 'mouse',
-      button: 0,
-      clientX: 20,
-      clientY: 20,
-    });
-    await fireEvent.pointerMove(window, {
-      pointerId: 1,
-      pointerType: 'mouse',
-      clientX: 20,
-      clientY: 52,
-    });
-    await fireEvent.keyDown(window, { key: 'Escape' });
-
-    await waitFor(() => {
-      const metricIds = [...document.querySelectorAll<HTMLElement>('[data-reorder-id]')]
-        .filter((element) => element.dataset.reorderGroup === 'dashboard-metrics:codex')
-        .map((element) => element.dataset.reorderId)
-        .filter((id) => id !== 'section:onDemand');
-      expect(metricIds.slice(0, 3)).toEqual(['codex.session', 'codex.weekly', 'codex.trend']);
-    });
-    expect(
-      mocks.invoke.mock.calls.filter(([command]) => command === 'save_app_settings'),
-    ).toHaveLength(savesBeforeDrag);
-    expect(document.querySelector('.pointer-reorder-lift')).toBeNull();
   });
 });

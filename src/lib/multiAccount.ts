@@ -122,6 +122,61 @@ export function combineFamilyUsage(
   };
 }
 
+/**
+ * Builds one consolidated `{ id, usage }` entry per enabled provider family for
+ * cross-provider spend aggregation (Tray Today Summary, Desktop Overview KPIs).
+ *
+ * Rules:
+ * 1. Only enabled accounts (`onlyEnabled = true`) can contribute usage.
+ * 2. Accounts whose catalog definition declares `localUsageSourceNote !== null` own an
+ *    explicit usage source (e.g. primary family slot, isolated Cage profile, saved CLI dir).
+ * 3. Secondary account slots with `localUsageSourceNote === null` share the family's host
+ *    log and do NOT get summed on top of an enabled explicit-source account; at most one
+ *    enabled shared-replica slot is used as a fallback when no explicit-source account in
+ *    that family is enabled with usage data.
+ */
+export function buildEnabledFamilySpendProviders(
+  settings: AppSettings,
+  catalog: ProviderCatalogIndex,
+  viewState: UsageViewState,
+  emptyUsage: UsageHistory,
+): Array<{ id: string; usage: UsageHistory }> {
+  const enabledFamilies = familyPrimaryProviders(settings, catalog, true);
+  return enabledFamilies.map((primary) => {
+    const familyId = providerFamily(primary.id);
+    const enabledAccounts = familyAccountLayouts(settings, catalog, familyId, true);
+    const seenHistories: UsageHistory[] = [];
+    const explicitSourceAccounts: ProviderLayout[] = [];
+    let fallbackSharedAccount: ProviderLayout | null = null;
+
+    for (const account of enabledAccounts) {
+      const accountUsage = viewState.providers[account.id]?.snapshot?.usage;
+      if (!accountUsage || !hasUsageData(accountUsage)) continue;
+      if (seenHistories.includes(accountUsage)) continue;
+
+      const sourceNote = catalog.provider(account.id)?.localUsageSourceNote ?? null;
+      if (sourceNote !== null || !isAccountProviderId(account.id)) {
+        seenHistories.push(accountUsage);
+        explicitSourceAccounts.push(account);
+      } else if (!fallbackSharedAccount) {
+        fallbackSharedAccount = account;
+      }
+    }
+
+    const contributingAccounts =
+      explicitSourceAccounts.length > 0
+        ? explicitSourceAccounts
+        : fallbackSharedAccount
+          ? [fallbackSharedAccount]
+          : [];
+
+    return {
+      id: familyId,
+      usage: combineFamilyUsage(contributingAccounts, viewState, emptyUsage),
+    };
+  });
+}
+
 export function mergeAccountSnapshotWithFamilyUsage(
   selectedSnapshot: ProviderSnapshot,
   canonicalSnapshot: ProviderSnapshot | null | undefined,

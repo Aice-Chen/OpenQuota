@@ -9,11 +9,27 @@ use crate::{
     },
     window::{
         finish_native_panel_resize, fit_panel_to_content as fit_native_panel_to_content,
-        hide_main_window, lock_native_panel_resize_axis, panel_resize_edge,
-        prepare_native_panel_resize, set_manual_panel_height, toggle_main_window, PanelHeightMode,
-        PanelResizeEdge, PanelResizeSession, MAIN_WINDOW,
+        hide_main_window, lock_native_panel_resize_axis, open_dashboard_window_blocking,
+        panel_resize_edge, prepare_native_panel_resize, set_manual_panel_height,
+        toggle_main_window, DashboardWindowCoordinator, PanelHeightMode, PanelResizeEdge,
+        PanelResizeSession, MAIN_WINDOW,
     },
 };
+
+#[tauri::command]
+pub async fn open_dashboard_window(app: AppHandle, section: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_dashboard_window_blocking(&app, section.as_deref())
+    })
+    .await
+    .map_err(|_| "OpenQuota dashboard window task failed.".to_owned())?
+}
+
+#[tauri::command]
+pub fn take_pending_dashboard_section(app: AppHandle) -> Option<String> {
+    app.try_state::<DashboardWindowCoordinator>()
+        .and_then(|coord| coord.take_pending_section())
+}
 
 #[tauri::command]
 pub fn dismiss_main_window(app: AppHandle) {

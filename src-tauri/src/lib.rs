@@ -1,3 +1,4 @@
+mod analytics;
 mod child_process;
 mod commands;
 mod desktop_integration;
@@ -97,6 +98,13 @@ fn build_tray_menu(
     #[cfg(not(target_os = "macos"))]
     {
         let open = MenuItem::with_id(app, "open", &labels.open, true, None::<&str>)?;
+        let open_dashboard = MenuItem::with_id(
+            app,
+            "open-dashboard",
+            &labels.open_dashboard,
+            true,
+            None::<&str>,
+        )?;
         let customize = MenuItem::with_id(app, "customize", &labels.customize, true, None::<&str>)?;
         let settings = MenuItem::with_id(app, "settings", &labels.settings, true, None::<&str>)?;
         let separator = PredefinedMenuItem::separator(app)?;
@@ -111,8 +119,9 @@ fn build_tray_menu(
                 None::<&str>,
             )?;
             let top_separator = PredefinedMenuItem::separator(app)?;
-            let items: [&dyn IsMenuItem<tauri::Wry>; 7] = [
+            let items: [&dyn IsMenuItem<tauri::Wry>; 8] = [
                 &open,
+                &open_dashboard,
                 &toggle_minihub,
                 &top_separator,
                 &customize,
@@ -123,7 +132,17 @@ fn build_tray_menu(
             Menu::with_items(app, &items)
         } else {
             let _ = mini_hub_enabled;
-            Menu::with_items(app, &[&open, &customize, &settings, &separator, &quit])
+            Menu::with_items(
+                app,
+                &[
+                    &open,
+                    &open_dashboard,
+                    &customize,
+                    &settings,
+                    &separator,
+                    &quit,
+                ],
+            )
         }
     }
 }
@@ -155,6 +174,9 @@ fn handle_app_menu_event(app: &AppHandle, event: MenuEvent) {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 show_main_window(&window);
             }
+        }
+        "minihub-open-dashboard" => {
+            window::spawn_open_dashboard_window(app.clone(), Some("overview".into()));
         }
         "minihub-reset-position" => {
             if let Err(error) = minihub::reset_minihub_position(app) {
@@ -193,6 +215,9 @@ fn install_tray(
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 show_main_window(&window);
             }
+        }
+        "open-dashboard" => {
+            window::spawn_open_dashboard_window(app.clone(), Some("overview".into()));
         }
         "toggle-minihub" => {
             let app_clone = app.clone();
@@ -305,6 +330,7 @@ fn spawn_status_notifier_monitor(app: AppHandle) {
 
 fn spawn_startup_credential_detection(
     app: AppHandle,
+    storage: Arc<Storage>,
     registry: Arc<ProviderRegistry>,
     service: Arc<ProviderService>,
     settings: Arc<SettingsService>,
@@ -313,7 +339,7 @@ fn spawn_startup_credential_detection(
 ) {
     tauri::async_runtime::spawn(async move {
         app_info!("config", "startup credential detection began");
-        let detected = detect_local_credentials(registry, plan.provider_ids()).await;
+        let detected = detect_local_credentials(registry.clone(), plan.provider_ids()).await;
         let command_guard = settings.lock_command_mutation().await;
         let Ok(outcome) = settings.apply_credential_detection(&plan, &detected) else {
             app_error!(
@@ -322,6 +348,11 @@ fn spawn_startup_credential_detection(
             );
             return;
         };
+        let _ = analytics::timeline::reconcile_active_accounts(
+            &storage,
+            &registry,
+            chrono::Utc::now().timestamp_millis(),
+        );
         app_info!(
             "config",
             "startup credential detection completed ({} detected, {} newly enabled)",
@@ -447,6 +478,7 @@ pub fn run() {
             None,
         ))
         .manage(PopupDismissGuard::default())
+        .manage(window::DashboardWindowCoordinator::default())
         .manage(updates::UpdateCoordinator::default())
         .setup(|app| {
             logging::init(logging::default_log_path(), models::LogLevel::Info);
@@ -530,6 +562,21 @@ pub fn run() {
                 logging::current_level().log_label()
             );
             let notifications = Arc::new(NotificationEvaluator::default());
+            let analytics = Arc::new(analytics::AnalyticsEngine::new(
+                storage.clone(),
+                pricing.clone(),
+                registry.clone(),
+                settings.clone(),
+                service.clone(),
+                app_data_dir.clone(),
+            ));
+            let _ = analytics::timeline::reconcile_active_accounts(
+                &storage,
+                &registry,
+                chrono::Utc::now().timestamp_millis(),
+            );
+            analytics.prune_to_configured_retention();
+            let startup_storage = storage.clone();
             app.manage(AppDataDir(app_data_dir));
             app.manage(storage);
             app.manage(pricing);
@@ -537,6 +584,7 @@ pub fn run() {
             app.manage(service.clone());
             app.manage(settings.clone());
             app.manage(notifications.clone());
+            app.manage(analytics.clone());
             app.manage(Arc::new(CodexResetClaimService::new()?));
 
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
@@ -615,19 +663,31 @@ pub fn run() {
             );
             spawn_startup_credential_detection(
                 app.handle().clone(),
+                startup_storage,
                 registry,
                 service.clone(),
                 settings.clone(),
                 notifications.clone(),
                 credential_detection_plan,
             );
-            refresh_loop::spawn(app.handle().clone(), service, settings, notifications);
+            refresh_loop::spawn(
+                app.handle().clone(),
+                service,
+                settings,
+                notifications,
+                analytics,
+            );
             app_info!("lifecycle", "OpenQuota startup completed");
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::bootstrap::get_bootstrap_state,
+            commands::analytics::get_token_analytics,
+            commands::analytics::export_token_analytics,
+            commands::analytics::get_capacity_analytics,
+            commands::analytics::get_analytics_storage_stats,
+            commands::analytics::clear_analytics_data,
             commands::provider::open_provider_link,
             commands::provider::get_provider_api_key_state,
             commands::provider::save_provider_api_key,
@@ -649,6 +709,8 @@ pub fn run() {
             commands::settings::open_log_folder,
             commands::settings::get_pricing_status,
             commands::settings::refresh_pricing,
+            commands::window::open_dashboard_window,
+            commands::window::take_pending_dashboard_section,
             commands::window::dismiss_main_window,
             commands::window::get_panel_resize_edge,
             commands::window::get_panel_height_mode,

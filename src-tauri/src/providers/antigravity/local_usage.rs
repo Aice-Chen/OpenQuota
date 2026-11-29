@@ -18,12 +18,16 @@ use crate::{
 };
 
 pub(crate) const USAGE_SOURCE_NOTE: &str = "From your Antigravity local database (estimated)";
-const LOG_CACHE_SCHEMA_VERSION: u8 = 1;
+const LOG_CACHE_SCHEMA_VERSION: u8 = 2;
 const MAX_PROTO_DEPTH: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AntigravityGenEvent {
     pub timestamp: DateTime<Utc>,
+    #[serde(default)]
+    pub timestamp_inferred: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_step_timestamp: Option<DateTime<Utc>>,
     pub request_id: Option<String>,
     pub response_id: Option<String>,
     pub model_slug: Option<String>,
@@ -42,7 +46,7 @@ impl AntigravityGenEvent {
             .saturating_add(self.output)
     }
 
-    fn dedup_key(&self) -> Option<&str> {
+    pub fn dedup_key(&self) -> Option<&str> {
         self.request_id
             .as_deref()
             .filter(|value| !value.is_empty())
@@ -52,6 +56,66 @@ impl AntigravityGenEvent {
                     .filter(|value| !value.is_empty())
             })
     }
+
+    pub(crate) fn total_token_sum(&self) -> u64 {
+        self.total_tokens()
+    }
+}
+
+pub(crate) fn default_conversations_directory() -> PathBuf {
+    conversations_directory()
+}
+
+pub(crate) fn discover_conversation_files_with_fingerprint(dir: &Path) -> Vec<(PathBuf, u64, i64)> {
+    discover_conversation_dbs(dir)
+        .into_iter()
+        .filter_map(|path| {
+            let (size, modified_nanos) = db_fingerprint(&path)?;
+            Some((path, size, modified_nanos))
+        })
+        .collect()
+}
+
+pub(crate) fn load_conversation_events(
+    storage: &Storage,
+    path: &Path,
+) -> Result<Option<Vec<AntigravityGenEvent>>, LocalUsageError> {
+    load_or_parse_db(storage, path)
+}
+
+pub(crate) fn estimate_event_cost(event: &AntigravityGenEvent, pricing: &ModelPricing) -> f64 {
+    let tokens = TokenBreakdown {
+        input: event.input,
+        cache_write_5m: event.cache_write,
+        cache_write_1h: 0,
+        cache_read: event.cache_read,
+        output: event.output,
+        is_fast: false,
+    };
+    resolve_event_cost(event, tokens, pricing)
+        .map(|(_, cost)| cost)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        .unwrap_or(0.0)
+}
+
+pub(crate) fn canonical_event_model(event: &AntigravityGenEvent) -> String {
+    event
+        .model_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase())
+        .or_else(|| {
+            event
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .and_then(|display| {
+                    slug_from_display_name(display).or_else(|| Some(display.to_owned()))
+                })
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 #[derive(Deserialize)]
@@ -428,6 +492,7 @@ fn read_conversation_db(path: &Path) -> Result<Vec<AntigravityGenEvent>, ()> {
     } else {
         (HashMap::new(), HashMap::new())
     };
+    let earliest_timestamp = step_timestamps.values().min().copied();
     let fallback_timestamp = step_timestamps.values().max().copied();
 
     let mut statement = connection
@@ -449,8 +514,8 @@ fn read_conversation_db(path: &Path) -> Result<Vec<AntigravityGenEvent>, ()> {
             && parsed.output == 0
         {
             continue;
-        }
-        let timestamp = parsed
+        };
+        let direct_timestamp = parsed
             .last_step_index
             .and_then(|step_idx| step_timestamps.get(&step_idx).copied())
             .or_else(|| {
@@ -458,13 +523,20 @@ fn read_conversation_db(path: &Path) -> Result<Vec<AntigravityGenEvent>, ()> {
                     .response_id
                     .as_deref()
                     .and_then(|resp_id| response_timestamps.get(resp_id).copied())
-            })
-            .or(fallback_timestamp);
-        let Some(timestamp) = timestamp else {
-            continue;
+            });
+        let (timestamp, timestamp_inferred, earliest_step_timestamp) = match direct_timestamp {
+            Some(ts) => (ts, false, None),
+            None => {
+                let Some(ts) = fallback_timestamp else {
+                    continue;
+                };
+                (ts, true, earliest_timestamp)
+            }
         };
         events.push(AntigravityGenEvent {
             timestamp,
+            timestamp_inferred,
+            earliest_step_timestamp,
             request_id: parsed.request_id,
             response_id: parsed.response_id,
             model_slug: parsed.model_slug,

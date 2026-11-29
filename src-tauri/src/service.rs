@@ -125,6 +125,15 @@ impl ProviderService {
         if let Ok(mut failures) = self.last_failed_refresh.lock() {
             failures.remove(provider_id);
         }
+        let _ = crate::analytics::timeline::close_provider_timeline_segments(
+            &self.storage,
+            provider_id,
+        );
+        let _ = crate::analytics::timeline::reconcile_active_accounts(
+            &self.storage,
+            &self.registry,
+            Utc::now().timestamp_millis(),
+        );
     }
 
     pub fn clear_provider_state(&self, provider_id: &str) {
@@ -141,6 +150,15 @@ impl ProviderService {
         if let Ok(mut failures) = self.last_failed_refresh.lock() {
             failures.remove(provider_id);
         }
+        let _ = crate::analytics::timeline::close_provider_timeline_segments(
+            &self.storage,
+            provider_id,
+        );
+        let _ = crate::analytics::timeline::reconcile_active_accounts(
+            &self.storage,
+            &self.registry,
+            Utc::now().timestamp_millis(),
+        );
     }
 
     pub fn promote_provider_state(&self, from_provider_id: &str, to_provider_id: &str) {
@@ -194,6 +212,17 @@ impl ProviderService {
             } else {
                 failures.remove(to_provider_id);
             }
+        }
+        if let Err(err) = crate::analytics::timeline::promote_account_history(
+            &self.storage,
+            Some(&self.registry),
+            from_provider_id,
+            to_provider_id,
+        ) {
+            crate::app_warn!(
+                "analytics",
+                "failed to promote account history from {from_provider_id} to {to_provider_id}: {err}"
+            );
         }
     }
 
@@ -651,6 +680,52 @@ impl ProviderService {
             crate::app_warn!("cache", "snapshot for {provider_id} could not be persisted");
         } else if result.is_ok() {
             crate::app_debug!("cache", "snapshot for {provider_id} persisted");
+        }
+        if !account_error && !cache_error {
+            match &result {
+                Ok(refresh) => {
+                    let observed_wall_ms = Utc::now().timestamp_millis();
+                    let resolved_id = refresh
+                        .cache_identity
+                        .as_deref()
+                        .or_else(|| refresh.account.as_ref().map(|acc| acc.identity.as_str()));
+                    if let Err(err) = crate::analytics::timeline::reconcile_refreshed_provider(
+                        &self.storage,
+                        &self.registry,
+                        provider_id,
+                        resolved_id,
+                        observed_wall_ms,
+                    ) {
+                        crate::app_warn!(
+                            "analytics",
+                            "failed to reconcile active timeline for {provider_id}: {err}"
+                        );
+                    }
+                    let effective_id = resolved_id.map(str::to_owned).or_else(|| {
+                        self.registry
+                            .runtime(provider_id)
+                            .and_then(|rt| rt.account_identity())
+                    });
+                    if let Err(err) = crate::analytics::capacity::record_snapshot_observations(
+                        &self.storage,
+                        provider_id,
+                        effective_id.as_deref(),
+                        &refresh.snapshot,
+                    ) {
+                        crate::app_warn!(
+                            "analytics",
+                            "failed to record quota observations for {provider_id}: {err}"
+                        );
+                    }
+                }
+                Err(error) if error.kind() == ProviderErrorKind::Authentication => {
+                    let _ = crate::analytics::timeline::close_provider_timeline_segments(
+                        &self.storage,
+                        provider_id,
+                    );
+                }
+                Err(_) => {}
+            }
         }
         let result = if account_error {
             Err(ProviderError::new(

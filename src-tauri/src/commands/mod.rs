@@ -1,3 +1,4 @@
+pub mod analytics;
 pub mod bootstrap;
 pub mod provider;
 pub mod settings;

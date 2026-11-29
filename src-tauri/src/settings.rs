@@ -722,6 +722,7 @@ impl SettingsService {
         next.known_provider_ids.retain(|id| id != provider_id);
         next.provider_names.remove(provider_id);
         next.account_names.remove(provider_id);
+        next.subscription_monthly_cents.remove(provider_id);
         let mut detected_set = detected_provider_set(&next);
         detected_set.remove(provider_id);
         let persisted_accounts = persisted_account_provider_ids(&self.storage)
@@ -815,6 +816,10 @@ impl SettingsService {
             next.account_names.insert(to_provider_id.to_owned(), name);
         } else {
             next.account_names.remove(to_provider_id);
+        }
+        if let Some(cents) = next.subscription_monthly_cents.remove(from_provider_id) {
+            next.subscription_monthly_cents
+                .insert(to_provider_id.to_owned(), cents);
         }
 
         let from_flags = next
@@ -1075,6 +1080,12 @@ fn normalize_with_persisted_accounts(
         *name = name.trim().chars().take(48).collect();
         !name.is_empty()
     });
+    settings
+        .subscription_monthly_cents
+        .retain(|key, cents| !key.trim().is_empty() && *cents > 0 && *cents <= 10_000_000);
+    if !matches!(settings.analytics_retention_days, 0 | 30 | 90 | 180 | 365) {
+        settings.analytics_retention_days = 365;
+    }
 
     if settings.known_provider_ids.is_empty() {
         settings.known_provider_ids = settings

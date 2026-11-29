@@ -217,6 +217,8 @@ export interface AppSettings {
   knownProviderIds: string[];
   providerNames: Record<string, string>;
   accountNames?: Record<string, string>;
+  subscriptionMonthlyCents?: Record<string, number>;
+  analyticsRetentionDays?: number;
   showTotalSpend: boolean;
   language: LanguagePreference;
   theme: 'system' | 'light' | 'dark';
@@ -290,3 +292,5 @@ export interface PricingStatus {
   openrouterModelCount: number;
   lastUpdatedAt: string | null;
 }
+
+export * from './analyticsTypes';

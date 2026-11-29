@@ -1,14 +1,22 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  AnalyticsExportFormat,
+  AnalyticsExportPayload,
+  AnalyticsStorageStats,
   ApiKeyMutationOutcome,
   AppSettings,
   BootstrapState,
+  CapacityAnalyticsQuery,
+  CapacityAnalyticsResult,
+  DashboardSection,
   PricingStatus,
   ProviderApiKeyState,
   ProviderCatalog,
   ResetClaimOutcome,
   SettingsViewState,
+  TokenAnalyticsQuery,
+  TokenAnalyticsResult,
   UpdateProgress,
   UpdateStatus,
   UsageViewState,
@@ -149,6 +157,34 @@ export function refreshPricing() {
   return invoke<PricingStatus>('refresh_pricing');
 }
 
+export function openDashboardWindow(section?: DashboardSection) {
+  return invoke<void>('open_dashboard_window', { section: section ?? null });
+}
+
+export function takePendingDashboardSection() {
+  return invoke<DashboardSection | string | null>('take_pending_dashboard_section');
+}
+
+export function getTokenAnalytics(query: TokenAnalyticsQuery) {
+  return invoke<TokenAnalyticsResult>('get_token_analytics', { query });
+}
+
+export function exportTokenAnalytics(query: TokenAnalyticsQuery, format: AnalyticsExportFormat) {
+  return invoke<AnalyticsExportPayload>('export_token_analytics', { query, format });
+}
+
+export function getCapacityAnalytics(query: CapacityAnalyticsQuery) {
+  return invoke<CapacityAnalyticsResult>('get_capacity_analytics', { query });
+}
+
+export function getAnalyticsStorageStats() {
+  return invoke<AnalyticsStorageStats>('get_analytics_storage_stats');
+}
+
+export function clearAnalyticsData() {
+  return invoke<AnalyticsStorageStats>('clear_analytics_data');
+}
+
 export function dismissMainWindow() {
   return invoke<void>('dismiss_main_window');
 }
@@ -237,6 +273,10 @@ export function onCatalogState(handler: PayloadHandler<ProviderCatalog>) {
 
 export function onOpenScreen(handler: PayloadHandler<string>) {
   return onEvent('open-screen', handler);
+}
+
+export function onDashboardNavigate(handler: PayloadHandler<DashboardSection | string>) {
+  return onEvent('dashboard-navigate', handler);
 }
 
 export function onMainWindowHidden(handler: PayloadHandler<void>) {

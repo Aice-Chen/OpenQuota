@@ -340,6 +340,14 @@ async fn save_app_settings_inner(
     {
         crate::update_tray_menu(&app, updated.language, updated.mini_hub_enabled);
     }
+    if previous.analytics_retention_days != updated.analytics_retention_days {
+        if let Some(analytics) = app.try_state::<Arc<crate::analytics::AnalyticsEngine>>() {
+            analytics.on_retention_days_changed(
+                previous.analytics_retention_days,
+                updated.analytics_retention_days,
+            );
+        }
+    }
     crate::app_debug!("config", "application settings persisted");
     tray_presentation::update(
         &app,

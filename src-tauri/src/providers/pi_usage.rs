@@ -20,29 +20,30 @@ use super::{
 };
 
 const LOG_CACHE_SCHEMA_VERSION: u8 = 1;
+pub(crate) const PI_LOG_CACHE_SCHEMA_VERSION: u8 = LOG_CACHE_SCHEMA_VERSION;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-struct PiUsageEvent {
-    id: Option<String>,
-    timestamp: DateTime<Utc>,
-    card_id: String,
-    model: String,
-    carried_cost: Option<f64>,
-    tokens: PiTokenBreakdown,
-    reported_total_tokens: u64,
+pub(crate) struct PiUsageEvent {
+    pub(crate) id: Option<String>,
+    pub(crate) timestamp: DateTime<Utc>,
+    pub(crate) card_id: String,
+    pub(crate) model: String,
+    pub(crate) carried_cost: Option<f64>,
+    pub(crate) tokens: PiTokenBreakdown,
+    pub(crate) reported_total_tokens: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-struct PiTokenBreakdown {
-    input: u64,
-    cache_write_5m: u64,
-    cache_write_1h: u64,
-    cache_read: u64,
-    output: u64,
+pub(crate) struct PiTokenBreakdown {
+    pub(crate) input: u64,
+    pub(crate) cache_write_5m: u64,
+    pub(crate) cache_write_1h: u64,
+    pub(crate) cache_read: u64,
+    pub(crate) output: u64,
 }
 
 impl PiTokenBreakdown {
-    fn pricing_tokens(self) -> TokenBreakdown {
+    pub(crate) fn pricing_tokens(self) -> TokenBreakdown {
         TokenBreakdown {
             input: self.input,
             cache_write_5m: self.cache_write_5m,
@@ -52,6 +53,27 @@ impl PiTokenBreakdown {
             is_fast: false,
         }
     }
+}
+
+pub(crate) fn default_pi_sessions_directory() -> PathBuf {
+    let home = home_directory();
+    sessions_directory(
+        env_text("PI_CODING_AGENT_SESSION_DIR").as_deref(),
+        env_text("PI_CODING_AGENT_DIR").as_deref(),
+        &home,
+    )
+}
+
+pub(crate) fn discover_pi_files(directory: &Path) -> Vec<PathBuf> {
+    discover_files(directory)
+}
+
+pub(crate) fn parse_pi_jsonl(content: &str) -> Vec<PiUsageEvent> {
+    parse_jsonl(content)
+}
+
+pub(crate) fn deduplicate_pi_events(events: Vec<PiUsageEvent>) -> Vec<PiUsageEvent> {
+    deduplicate(events)
 }
 
 /// Folds usage written by pi into the card of the underlying model provider. Returns whether at

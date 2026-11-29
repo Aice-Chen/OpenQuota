@@ -34,6 +34,7 @@ pub struct CageAccountTarget {
     pub account_id: Option<String>,
     pub guest_id: String,
     pub identity: String,
+    pub analytics_identity: String,
     pub label: String,
     pub is_primary_in_profile: bool,
     pub is_active_profile: bool,
@@ -353,12 +354,15 @@ pub fn targets_from_dirs_detailed(dirs: &[(PathBuf, bool, bool)]) -> Vec<CageAcc
                 } else {
                     cage_target_identity(config_dir, Some(&account.id))
                 };
+                let analytics_identity =
+                    cage_analytics_identity(config_dir, member_analytics_discriminator(account));
                 let is_active = profile_active && Some(account.id.as_str()) == active_id;
                 targets.push(CageAccountTarget {
                     config_dir: config_dir.clone(),
                     account_id: Some(account.id.clone()),
                     guest_id: account.guest_id().to_owned(),
                     identity,
+                    analytics_identity,
                     label,
                     is_primary_in_profile: index == 0,
                     is_active_profile: is_active,
@@ -366,11 +370,19 @@ pub fn targets_from_dirs_detailed(dirs: &[(PathBuf, bool, bool)]) -> Vec<CageAcc
             }
         } else if *include_empty || !usage_file.snapshot.days.is_empty() {
             let identity = cage_target_identity(config_dir, None);
+            let username_disc = fs::read(config_dir.join("account.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<CageProfileAccountFile>(&bytes).ok())
+                .map(|f| f.username.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let analytics_identity =
+                cage_analytics_identity(config_dir, username_disc.as_deref().unwrap_or("default"));
             targets.push(CageAccountTarget {
                 config_dir: config_dir.clone(),
                 account_id: None,
                 guest_id: "default".to_owned(),
                 identity,
+                analytics_identity,
                 label: env_name,
                 is_primary_in_profile: true,
                 is_active_profile: profile_active,
@@ -731,6 +743,98 @@ fn map_cage_window(
         estimated: false,
         source_note: None,
     })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawCageDailyUsage {
+    pub(crate) date: NaiveDate,
+    pub(crate) model: String,
+    pub(crate) source: String,
+    pub(crate) input_tokens: u64,
+    pub(crate) cache_write_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) estimated_cost_usd: f64,
+}
+
+pub(crate) fn extract_cage_target_usage(
+    target: &CageAccountTarget,
+    pricing: &ModelPricing,
+) -> Option<(PathBuf, Vec<RawCageDailyUsage>)> {
+    let usage_path = target.config_dir.join("token-usage.json");
+    if !usage_path.is_file() {
+        return None;
+    }
+    let accounts_file = load_accounts_file(&target.config_dir);
+    let usage_file = load_usage_file(&target.config_dir);
+    if !usage_file.enabled || usage_file.snapshot.days.is_empty() {
+        return Some((usage_path, Vec::new()));
+    }
+    let ordered = ordered_accounts(&accounts_file.accounts);
+    let matched_account = if target.is_primary_in_profile {
+        target
+            .account_id
+            .as_deref()
+            .and_then(|id| ordered.iter().copied().find(|account| account.id == id))
+            .or_else(|| ordered.first().copied())
+    } else {
+        target
+            .account_id
+            .as_deref()
+            .and_then(|id| ordered.iter().copied().find(|account| account.id == id))
+    };
+    let single_account_profile = ordered.len() <= 1;
+    let effective_guest_id = matched_account
+        .map(|account| account.guest_id())
+        .unwrap_or(&target.guest_id);
+
+    let mut rows = Vec::new();
+    for day in &usage_file.snapshot.days {
+        let Ok(date) = NaiveDate::parse_from_str(day.date.trim(), "%Y-%m-%d") else {
+            continue;
+        };
+        let matches_account = single_account_profile
+            || day.source == effective_guest_id
+            || (target.is_primary_in_profile
+                && matches!(day.source.as_str(), "default" | "unknown" | ""));
+        if !matches_account {
+            continue;
+        }
+        let total_tokens = day
+            .input_tokens
+            .saturating_add(day.output_tokens)
+            .saturating_add(day.cache_read_input_tokens)
+            .saturating_add(day.cache_creation_input_tokens);
+        if total_tokens == 0 {
+            continue;
+        }
+        let model = day.model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        let breakdown = TokenBreakdown {
+            input: day.input_tokens,
+            cache_write_5m: day.cache_creation_input_tokens,
+            cache_read: day.cache_read_input_tokens,
+            output: day.output_tokens,
+            ..TokenBreakdown::default()
+        };
+        let cost = pricing
+            .estimated_cost_dollars(model, breakdown, false)
+            .filter(|c| c.is_finite() && *c >= 0.0)
+            .unwrap_or(0.0);
+        rows.push(RawCageDailyUsage {
+            date,
+            model: model.to_owned(),
+            source: day.source.clone(),
+            input_tokens: day.input_tokens,
+            cache_write_tokens: day.cache_creation_input_tokens,
+            cache_read_tokens: day.cache_read_input_tokens,
+            output_tokens: day.output_tokens,
+            estimated_cost_usd: cost,
+        });
+    }
+    Some((usage_path, rows))
 }
 
 fn build_cage_usage(
@@ -1099,6 +1203,56 @@ pub fn cage_target_identity(config_dir: &Path, account_id: Option<&str>) -> Stri
         account_id.unwrap_or("default")
     );
     sha256_hex(key.as_bytes())
+}
+
+fn member_analytics_discriminator(account: &CageAccountEntry) -> &str {
+    for candidate in [
+        account.id.trim(),
+        account.email.trim(),
+        account.profile_id.trim(),
+        account.label.trim(),
+    ] {
+        if !candidate.is_empty() {
+            return candidate;
+        }
+    }
+    "default"
+}
+
+pub fn cage_analytics_identity(config_dir: &Path, member_discriminator: &str) -> String {
+    let canon = fs::canonicalize(config_dir).unwrap_or_else(|_| config_dir.to_path_buf());
+    let trimmed = member_discriminator.trim();
+    let effective = if trimmed.is_empty() {
+        "default"
+    } else {
+        trimmed
+    };
+    let key = format!(
+        "cage-analytics:{}:{}",
+        normalized_path_key(&canon),
+        effective.to_ascii_lowercase()
+    );
+    sha256_hex(key.as_bytes())
+}
+
+pub fn cage_dir_member_count(config_dir: &Path) -> usize {
+    load_accounts_file(config_dir).accounts.len()
+}
+
+pub fn resolve_live_cage_target(target: &CageAccountTarget) -> CageAccountTarget {
+    let refreshed =
+        targets_from_dirs_detailed(&[(target.config_dir.clone(), target.is_active_profile, true)]);
+    if target.is_primary_in_profile {
+        refreshed
+            .into_iter()
+            .find(|t| t.is_primary_in_profile)
+            .unwrap_or_else(|| target.clone())
+    } else {
+        refreshed
+            .into_iter()
+            .find(|t| t.account_id == target.account_id || t.identity == target.identity)
+            .unwrap_or_else(|| target.clone())
+    }
 }
 
 pub(super) fn normalized_cage_dir_key(path: &Path) -> String {

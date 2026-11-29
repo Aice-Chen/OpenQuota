@@ -1,6 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
+import { i18n } from './lib/i18n.svelte';
+import { UPDATE_STARTUP_DELAY_MS } from './lib/updateSchedule';
 import type { SettingsViewState, UpdateProgress } from './lib/types';
 import { liveState, providerCatalog, settingsState } from './test/appFixtures';
 
@@ -34,8 +36,10 @@ function mockInvoke(implementation: InvokeImplementation) {
   });
 }
 
-describe('OpenQuota update lifecycle', () => {
+describe('OpenQuota Tray Popup update lifecycle', () => {
   beforeEach(() => {
+    vi.useFakeTimers();
+    i18n.setPreference('en');
     mocks.currentMonitor.mockResolvedValue({
       scaleFactor: 1,
       workArea: { size: { width: 1280, height: 700 } },
@@ -53,60 +57,40 @@ describe('OpenQuota update lifecycle', () => {
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: false,
-          currentVersion: '0.1.0',
+          currentVersion: '0.8.0',
           version: null,
           body: null,
           installable: true,
-          releaseUrl: 'https://github.com/deviffyy/OpenQuota/releases/latest',
+          releaseUrl: 'https://github.com/Aice-Chen/OpenQuota/releases/latest',
         });
       return Promise.reject(new Error(`unexpected command ${command}`));
     });
   });
+
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     vi.restoreAllMocks();
+    i18n.setPreference('system');
   });
 
-  it('checks for updates manually and persists the macOS menu bar style', async () => {
-    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
-    );
+  it('runs automatic update checks on schedule and persists lastUpdateCheckAt', async () => {
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
+
+    await vi.advanceTimersByTimeAsync(UPDATE_STARTUP_DELAY_MS);
     await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('check_for_updates'));
-    expect(await screen.findByText('OpenQuota 0.1.0 is up to date.')).toBeInTheDocument();
-    expect(document.querySelector('.settings-update-status')).toBeNull();
-    expect(mocks.invoke).toHaveBeenCalledWith(
-      'save_app_settings',
-      expect.objectContaining({
-        settings: expect.objectContaining({ lastUpdateCheckAt: expect.any(String) }),
-      }),
-    );
-    await fireEvent.click(screen.getByRole('combobox', { name: 'Icon Style' }));
-    await fireEvent.click(screen.getByRole('option', { name: 'Bars' }));
     await waitFor(() =>
       expect(mocks.invoke).toHaveBeenCalledWith(
         'save_app_settings',
-        expect.objectContaining({ settings: expect.objectContaining({ menuBarStyle: 'bars' }) }),
+        expect.objectContaining({
+          settings: expect.objectContaining({ lastUpdateCheckAt: expect.any(String) }),
+        }),
       ),
     );
   });
 
-  it('hides the macOS-only icon style on other desktop platforms', async () => {
-    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-    );
-    render(App);
-    await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    expect(screen.queryByRole('combobox', { name: 'Icon Style' })).not.toBeInTheDocument();
-  });
-
-  it('surfaces an available update on the dashboard and allows it to be dismissed', async () => {
+  it('surfaces an available update on the Tray Popup and allows it to be dismissed', async () => {
     mockInvoke((command: string, args?: InvokeArgs) => {
       if (command === 'get_usage_state') return Promise.resolve(liveState);
       if (command === 'get_app_settings') return Promise.resolve(settingsState);
@@ -118,28 +102,30 @@ describe('OpenQuota update lifecycle', () => {
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: true,
-          currentVersion: '0.1.0',
-          version: '0.2.0',
+          currentVersion: '0.8.0',
+          version: '0.9.0',
           body: 'New release',
           installable: true,
-          releaseUrl: 'https://github.com/deviffyy/OpenQuota/releases/latest',
+          releaseUrl: 'https://github.com/Aice-Chen/OpenQuota/releases/latest',
         });
       return Promise.resolve();
     });
+
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
+    await vi.advanceTimersByTimeAsync(UPDATE_STARTUP_DELAY_MS);
+
     expect(await screen.findByRole('region', { name: 'Update Available' })).toHaveTextContent(
-      'OpenQuota 0.2.0 is ready to download.',
+      'OpenQuota 0.9.0 is ready to download.',
     );
     expect(screen.getByText('New release')).toBeInTheDocument();
+
     await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByRole('region', { name: 'Update Available' })).not.toBeInTheDocument();
     expect(mocks.invoke).toHaveBeenCalledWith(
       'save_app_settings',
       expect.objectContaining({
-        settings: expect.objectContaining({ dismissedUpdateVersion: '0.2.0' }),
+        settings: expect.objectContaining({ dismissedUpdateVersion: '0.9.0' }),
       }),
     );
   });
@@ -152,19 +138,20 @@ describe('OpenQuota update lifecycle', () => {
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: true,
-          currentVersion: '0.1.0',
-          version: '0.2.0',
+          currentVersion: '0.8.0',
+          version: '0.9.0',
           body: null,
           installable: false,
-          releaseUrl: 'https://github.com/deviffyy/OpenQuota/releases/latest',
+          releaseUrl: 'https://github.com/Aice-Chen/OpenQuota/releases/latest',
         });
       if (command === 'open_update_page') return Promise.resolve();
       return Promise.resolve();
     });
+
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
+    await vi.advanceTimersByTimeAsync(UPDATE_STARTUP_DELAY_MS);
+
     await fireEvent.click(await screen.findByRole('button', { name: 'Download from GitHub' }));
     expect(mocks.invoke).toHaveBeenCalledWith('open_update_page');
   });
@@ -184,11 +171,11 @@ describe('OpenQuota update lifecycle', () => {
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: true,
-          currentVersion: '0.1.0',
-          version: '0.2.0',
+          currentVersion: '0.8.0',
+          version: '0.9.0',
           body: 'Safer updates',
           installable: true,
-          releaseUrl: 'https://github.com/deviffyy/OpenQuota/releases/latest',
+          releaseUrl: 'https://github.com/Aice-Chen/OpenQuota/releases/latest',
         });
       if (command === 'install_update') return Promise.resolve();
       return Promise.resolve();
@@ -196,8 +183,8 @@ describe('OpenQuota update lifecycle', () => {
 
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
+    await vi.advanceTimersByTimeAsync(UPDATE_STARTUP_DELAY_MS);
+
     await fireEvent.click(await screen.findByRole('button', { name: 'Install Update' }));
     expect(mocks.invoke).toHaveBeenCalledWith('install_update');
 
@@ -229,11 +216,11 @@ describe('OpenQuota update lifecycle', () => {
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: true,
-          currentVersion: '0.1.0',
-          version: '0.2.0',
+          currentVersion: '0.8.0',
+          version: '0.9.0',
           body: null,
           installable: true,
-          releaseUrl: 'https://github.com/deviffyy/OpenQuota/releases/latest',
+          releaseUrl: 'https://github.com/Aice-Chen/OpenQuota/releases/latest',
         });
       if (command === 'install_update')
         return Promise.reject({
@@ -248,10 +235,9 @@ describe('OpenQuota update lifecycle', () => {
 
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
-    await fireEvent.click(await screen.findByRole('button', { name: 'Install Update' }));
+    await vi.advanceTimersByTimeAsync(UPDATE_STARTUP_DELAY_MS);
 
+    await fireEvent.click(await screen.findByRole('button', { name: 'Install Update' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'GitHub refused the update download.',
     );

@@ -137,6 +137,21 @@ impl OpenCodeUsageScanner {
     }
 }
 
+pub(crate) fn default_database_files() -> Vec<PathBuf> {
+    OpenCodePaths::new().database_files().unwrap_or_default()
+}
+
+pub(crate) fn read_database_records_for_analytics(
+    path: &std::path::Path,
+    cutoff_ms: i64,
+    pricing: &ModelPricing,
+) -> Option<Vec<UsageRecord>> {
+    match read_database(path, cutoff_ms, pricing) {
+        Ok(DatabaseRead::Usable(database)) => Some(deduplicate(database.records)),
+        Ok(DatabaseRead::Missing) | Err(()) => None,
+    }
+}
+
 fn deduplicate(records: Vec<UsageRecord>) -> Vec<UsageRecord> {
     let mut deduplicated = HashMap::<(String, String), UsageRecord>::new();
     for candidate in records {
@@ -216,6 +231,11 @@ mod unit_tests {
             timestamp: Utc.with_ymd_and_hms(2026, 7, 18, 10, 0, 0).unwrap(),
             model: "model".into(),
             tokens,
+            breakdown: crate::pricing::TokenBreakdown {
+                input: tokens,
+                ..crate::pricing::TokenBreakdown::default()
+            },
+            reasoning: 0,
             cost,
             cost_provenance: if exact {
                 CostProvenance::Exact

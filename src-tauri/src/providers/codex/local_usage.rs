@@ -33,9 +33,175 @@ pub struct TokenEvent {
     pub reasoning: u64,
     pub total: u64,
     pub is_fast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
-const LOG_CACHE_SCHEMA_VERSION: u8 = 3;
+const LOG_CACHE_SCHEMA_VERSION: u8 = 4;
+pub(crate) const CODEX_LOG_CACHE_SCHEMA_VERSION: u8 = LOG_CACHE_SCHEMA_VERSION;
+
+#[derive(Debug, Clone)]
+pub(crate) struct CodexSessionEntry {
+    pub(crate) canonical_home: PathBuf,
+    pub(crate) path: PathBuf,
+    pub(crate) is_archived: bool,
+}
+
+pub(crate) fn default_codex_homes() -> Vec<PathBuf> {
+    let home = home_directory();
+    let configured_home = crate::provider_environment::value("CODEX_HOME");
+    codex_homes(configured_home.as_deref().map(OsStr::new), &home)
+}
+
+pub(crate) fn discover_codex_session_entries(homes: &[PathBuf]) -> Vec<CodexSessionEntry> {
+    let mut output = Vec::new();
+    let mut seen_directories = HashSet::new();
+    let mut seen_files = HashSet::new();
+    for home in homes {
+        let canonical_home = fs::canonicalize(home).unwrap_or_else(|_| home.clone());
+        let sources = [
+            (home.join("sessions"), false),
+            (home.join("archived_sessions"), true),
+        ]
+        .into_iter()
+        .filter(|(path, _)| path.is_dir())
+        .collect::<Vec<_>>();
+        let sources = if sources.is_empty() {
+            if home.is_dir() {
+                vec![(home.clone(), false)]
+            } else {
+                Vec::new()
+            }
+        } else {
+            sources
+        };
+
+        for (source, is_archived) in sources {
+            let source = fs::canonicalize(&source).unwrap_or(source);
+            if !seen_directories.insert(source.clone()) {
+                continue;
+            }
+            let mut source_files = WalkDir::new(&source)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_type().is_file())
+                .map(|entry| entry.into_path())
+                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("jsonl"))
+                .collect::<Vec<_>>();
+            source_files.sort();
+            for path in source_files {
+                let canon_file = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen_files.insert(canon_file) {
+                    output.push(CodexSessionEntry {
+                        canonical_home: canonical_home.clone(),
+                        path,
+                        is_archived,
+                    });
+                }
+            }
+        }
+    }
+    output
+}
+
+fn extract_uuid_suffix(stem: &str) -> Option<String> {
+    if stem.len() < 36 {
+        return None;
+    }
+    let tail = &stem[stem.len() - 36..];
+    let bytes = tail.as_bytes();
+    let valid = bytes.iter().enumerate().all(|(idx, ch)| match idx {
+        8 | 13 | 18 | 23 => *ch == b'-',
+        _ => ch.is_ascii_hexdigit(),
+    });
+    if !valid {
+        return None;
+    }
+    if stem.len() > 36 && stem.as_bytes()[stem.len() - 37] != b'-' {
+        return None;
+    }
+    Some(tail.to_ascii_lowercase())
+}
+
+pub(crate) fn resolve_codex_session_key(path: &Path, size: i64, modified_nanos: i64) -> String {
+    use std::sync::{Mutex, OnceLock};
+
+    type HeaderCacheMap = std::collections::HashMap<PathBuf, (i64, i64, Option<String>)>;
+    static HEADER_CACHE: OnceLock<Mutex<HeaderCacheMap>> = OnceLock::new();
+
+    let cache = HEADER_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let cached_meta = cache
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(path).cloned())
+        .and_then(|(s, m, id)| (s == size && m == modified_nanos).then_some(id));
+
+    let meta_id = match cached_meta {
+        Some(found) => found,
+        None => {
+            let extracted = extract_session_meta_id(path);
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() > 8_192 {
+                    guard.clear();
+                }
+                guard.insert(
+                    path.to_path_buf(),
+                    (size, modified_nanos, extracted.clone()),
+                );
+            }
+            extracted
+        }
+    };
+
+    if let Some(id) = meta_id {
+        return format!("id:{}", id.to_ascii_lowercase());
+    }
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(uuid) = extract_uuid_suffix(stem) {
+            return format!("id:{uuid}");
+        }
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| path.to_string_lossy().to_ascii_lowercase());
+    format!("file:{file_name}")
+}
+
+pub(crate) fn extract_session_meta_id(path: &Path) -> Option<String> {
+    use std::io::{BufRead, BufReader};
+    let file = fs::File::open(path).ok()?;
+    let reader = BufReader::new(file);
+    for line in reader.lines().take(24).flatten() {
+        if !line.contains("\"type\":\"session_meta\"")
+            && !line.contains("\"type\": \"session_meta\"")
+        {
+            continue;
+        }
+        let Ok(object) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if object.get("type").and_then(Value::as_str) == Some("session_meta") {
+            if let Some(id) = object
+                .get("payload")
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn estimate_event_cost(event: &TokenEvent, pricing: &ModelPricing) -> f64 {
+    estimate_cost(event, pricing)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+        .unwrap_or(0.0)
+}
 
 pub fn scan_local_usage(
     storage: &Storage,
@@ -184,6 +350,7 @@ fn discover_session_files(homes: &[PathBuf]) -> Vec<PathBuf> {
 pub fn parse_jsonl(content: &str) -> Vec<TokenEvent> {
     let mut current_model: Option<String> = None;
     let mut current_tier_is_fast = false;
+    let mut current_reasoning_effort: Option<String> = None;
     let mut previous_totals: Option<RawUsage> = None;
     let mut saw_session_meta = false;
     let mut replay_gate: Option<ChildReplayGate> = None;
@@ -211,6 +378,9 @@ pub fn parse_jsonl(content: &str) -> Vec<TokenEvent> {
         if object_type == Some("turn_context") {
             if let Some(model) = model_name(object.get("payload")) {
                 current_model = Some(model);
+            }
+            if let Some(effort) = parse_reasoning_effort(object.get("payload")) {
+                current_reasoning_effort = effort;
             }
             continue;
         }
@@ -242,6 +412,9 @@ pub fn parse_jsonl(content: &str) -> Vec<TokenEvent> {
         if payload_type == Some("thread_settings_applied") {
             if let Some(tier) = service_tier(payload) {
                 current_tier_is_fast = matches!(tier, "fast" | "priority");
+            }
+            if let Some(effort) = parse_reasoning_effort(Some(payload)) {
+                current_reasoning_effort = effort;
             }
             continue;
         }
@@ -295,6 +468,11 @@ pub fn parse_jsonl(content: &str) -> Vec<TokenEvent> {
         if usage.input == 0 && usage.cached == 0 && usage.output == 0 && usage.reasoning == 0 {
             continue;
         }
+        if let Some(effort) =
+            parse_reasoning_effort(Some(payload)).or_else(|| parse_reasoning_effort(info))
+        {
+            current_reasoning_effort = effort;
+        }
         let parsed_model = model_name(Some(payload)).or_else(|| model_name(info));
         let model = resolve_model(parsed_model, &mut current_model);
         events.push(TokenEvent {
@@ -306,9 +484,48 @@ pub fn parse_jsonl(content: &str) -> Vec<TokenEvent> {
             reasoning: usage.reasoning,
             total: usage.total,
             is_fast: current_tier_is_fast,
+            reasoning_effort: current_reasoning_effort.clone(),
         });
     }
     events
+}
+
+fn parse_reasoning_effort(value: Option<&Value>) -> Option<Option<String>> {
+    let value = value?;
+    let raw = [
+        value
+            .get("thread_settings")
+            .and_then(|settings| settings.get("reasoning_effort")),
+        value
+            .get("thread_settings")
+            .and_then(|settings| settings.get("effort")),
+        value
+            .get("collaboration_mode")
+            .and_then(|mode| mode.get("settings"))
+            .and_then(|settings| settings.get("reasoning_effort")),
+        value
+            .get("reasoning")
+            .and_then(|reasoning| reasoning.get("effort")),
+        value.get("reasoning_effort"),
+        value.get("effort"),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|entry| {
+        entry
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    })?;
+
+    let normalized = match raw.to_ascii_lowercase().as_str() {
+        "xhigh" | "extra-high" | "extra_high" => Some("xhigh".to_owned()),
+        "high" => Some("high".to_owned()),
+        "medium" | "med" => Some("medium".to_owned()),
+        "low" | "minimal" => Some("low".to_owned()),
+        _ => None,
+    };
+    Some(normalized)
 }
 
 fn service_tier(payload: &Value) -> Option<&str> {
@@ -912,9 +1129,21 @@ mod tests {
             .unwrap()
             .unwrap();
         let cached = serde_json::from_str::<serde_json::Value>(&cached).unwrap();
-        assert_eq!(cached["schema_version"], 3);
+        assert_eq!(cached["schema_version"], 4);
         assert_eq!(cached["events"][0]["model"], "codex-auto-review");
         assert!(cached["events"][0].get("pricing_model").is_none());
+    }
+
+    #[test]
+    fn parses_reasoning_effort_from_turn_context_and_thread_settings() {
+        let content = r#"{"timestamp":"2026-07-10T08:00:00Z","type":"turn_context","payload":{"model":"gpt-5.4","effort":"xhigh"}}
+{"timestamp":"2026-07-10T08:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":10,"reasoning_output_tokens":5,"total_tokens":115}}}}
+{"timestamp":"2026-07-10T08:02:00Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"reasoning_effort":"medium"}}}
+{"timestamp":"2026-07-10T08:03:00Z","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":50,"output_tokens":10,"total_tokens":60}}}}"#;
+        let events = parse_jsonl(content);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(events[1].reasoning_effort.as_deref(), Some("medium"));
     }
 
     #[cfg(unix)]
@@ -1021,6 +1250,7 @@ mod tests {
             reasoning: 0,
             total: 1_000_000,
             is_fast: false,
+            reasoning_effort: None,
         };
         assert_eq!(estimate_cost(&event, &pricing), Some(2.0));
         assert_eq!(
@@ -1056,6 +1286,7 @@ mod tests {
             reasoning: 0,
             total: 1_000_000,
             is_fast: false,
+            reasoning_effort: None,
         };
 
         assert_eq!(estimate_cost(&event, &pricing), Some(2.0));
@@ -1082,6 +1313,7 @@ mod tests {
             reasoning: 0,
             total: 100_000,
             is_fast: false,
+            reasoning_effort: None,
         };
 
         assert_eq!(estimate_cost(&event, &pricing), Some(0.2));
@@ -1106,6 +1338,7 @@ mod tests {
             reasoning: 0,
             total: input,
             is_fast: false,
+            reasoning_effort: None,
         };
 
         assert!((estimate_cost(&event(272_000), &pricing).unwrap() - 0.68).abs() < 0.000_001);
@@ -1186,6 +1419,7 @@ mod tests {
             reasoning: 0,
             total: 100_000,
             is_fast: true,
+            reasoning_effort: None,
         };
 
         assert_eq!(estimate_cost(&event, &pricing), Some(0.5));
@@ -1210,6 +1444,7 @@ mod tests {
             reasoning: 0,
             total: 100_000,
             is_fast: true,
+            reasoning_effort: None,
         };
 
         assert_eq!(estimate_cost(&event, &pricing), Some(0.6));

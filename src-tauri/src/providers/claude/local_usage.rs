@@ -42,6 +42,22 @@ pub struct ClaudeTokenEvent {
 }
 
 const LOG_CACHE_SCHEMA_VERSION: u8 = 3;
+pub(crate) const CLAUDE_LOG_CACHE_SCHEMA_VERSION: u8 = LOG_CACHE_SCHEMA_VERSION;
+
+pub(crate) fn standard_log_roots() -> Vec<PathBuf> {
+    let home = home_directory();
+    let config = env_text("CLAUDE_CONFIG_DIR");
+    let xdg = env_text("XDG_CONFIG_HOME");
+    claude_roots(config.as_deref(), xdg.as_deref(), &home)
+}
+
+pub(crate) fn discover_jsonl_files_in_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    discover_files_in_roots(roots)
+}
+
+pub(crate) fn deduplicate_events(events: Vec<ClaudeTokenEvent>) -> Vec<ClaudeTokenEvent> {
+    deduplicate(events)
+}
 
 impl ClaudeTokenEvent {
     fn total_tokens(&self) -> u64 {

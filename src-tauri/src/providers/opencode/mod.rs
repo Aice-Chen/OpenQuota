@@ -2,8 +2,8 @@ mod client;
 mod database;
 mod mapper;
 mod paths;
-mod record;
-mod scanner;
+pub(crate) mod record;
+pub(crate) mod scanner;
 
 use std::sync::Arc;
 

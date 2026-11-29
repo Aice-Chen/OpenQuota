@@ -20,6 +20,8 @@ pub(crate) struct UsageRecord {
     pub(crate) timestamp: DateTime<Utc>,
     pub(crate) model: String,
     pub(crate) tokens: u64,
+    pub(crate) breakdown: TokenBreakdown,
+    pub(crate) reasoning: u64,
     pub(crate) cost: Option<f64>,
     pub(crate) cost_provenance: CostProvenance,
     pub(crate) incomplete_cost: bool,
@@ -66,6 +68,8 @@ impl ParsedMessage {
             timestamp: self.timestamp,
             model: self.model,
             tokens: tokens.total,
+            breakdown: tokens.breakdown,
+            reasoning: tokens.reasoning,
             cost,
             cost_provenance,
             incomplete_cost,
@@ -76,6 +80,7 @@ impl ParsedMessage {
 #[derive(Debug, Clone, Copy, Default)]
 struct ParsedTokens {
     breakdown: TokenBreakdown,
+    reasoning: u64,
     total: u64,
 }
 
@@ -99,6 +104,7 @@ impl ParsedTokens {
                 output: self.breakdown.output.saturating_add(other.breakdown.output),
                 is_fast: self.breakdown.is_fast || other.breakdown.is_fast,
             },
+            reasoning: self.reasoning.saturating_add(other.reasoning),
             total: self.total.saturating_add(other.total),
         }
     }
@@ -302,6 +308,7 @@ fn parse_tokens(value: &Value) -> Option<ParsedTokens> {
             output: output.saturating_add(reasoning),
             ..TokenBreakdown::default()
         },
+        reasoning,
         total: reported.filter(|total| *total > 0).unwrap_or(recomputed),
     })
 }

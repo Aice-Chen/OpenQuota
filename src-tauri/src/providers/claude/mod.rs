@@ -2,7 +2,7 @@ mod accounts;
 pub mod auth;
 pub mod cage;
 mod client;
-mod local_usage;
+pub(crate) mod local_usage;
 mod mapper;
 
 use std::{
@@ -258,6 +258,24 @@ fn write_saved_cli_identity_marker(auth_dir: &Path, identity: &str) -> Result<()
         .map_err(|_| "Account credentials could not be saved.".to_owned())
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 fn copy_saved_cli_directory(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     let cred_bytes = fs::read(src_dir.join(".credentials.json"))
         .map_err(|_| "Account credentials could not be read.".to_owned())?;
@@ -270,7 +288,220 @@ fn copy_saved_cli_directory(src_dir: &Path, dst_dir: &Path) -> Result<(), String
         fs::write(dst_dir.join(".openquota-account.json"), &marker)
             .map_err(|_| "Account credentials could not be saved.".to_owned())?;
     }
+    let src_projects = src_dir.join("projects");
+    if src_projects.is_dir() {
+        copy_dir_recursive(&src_projects, &dst_dir.join("projects"))
+            .map_err(|_| "Account usage history could not be saved.".to_owned())?;
+    }
     Ok(())
+}
+
+fn write_and_flush_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn archive_saved_cli_projects(
+    app_data_dir: &Path,
+    cli_dir: &Path,
+    identity_hint: Option<&str>,
+) -> Result<(), String> {
+    static ARCHIVE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let projects_dir = cli_dir.join("projects");
+    if !projects_dir.exists() {
+        return Ok(());
+    }
+    let resolved_identity = identity_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            accounts::identity_for_scope(&ClaudeCredentialScope::ConfigDir {
+                path: cli_dir.to_path_buf(),
+                keychain_literal: cli_dir.to_string_lossy().into_owned(),
+            })
+        });
+    let Some(identity) = resolved_identity else {
+        return Err("Account usage history could not be archived.".to_owned());
+    };
+
+    let err_msg = || "Account usage history could not be archived.".to_owned();
+    let id_hash = crate::hashing::sha256_hex(identity.as_bytes());
+    let short_hash = &id_hash[..16.min(id_hash.len())];
+    let archive_base = app_data_dir.join("claude").join("analytics-archive");
+    fs::create_dir_all(&archive_base).map_err(|_| err_msg())?;
+
+    let final_dir = archive_base.join(short_hash);
+    let seq = ARCHIVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let staging_dir = archive_base.join(format!(".staging_{short_hash}_{pid}_{seq}"));
+    let _ = fs::remove_dir_all(&staging_dir);
+
+    let staging_projects = staging_dir.join("projects");
+    if fs::create_dir_all(&staging_projects).is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err_msg());
+    }
+    if final_dir.join("projects").is_dir()
+        && copy_dir_recursive(&final_dir.join("projects"), &staging_projects).is_err()
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err_msg());
+    }
+    if !projects_dir.is_dir() || copy_dir_recursive(&projects_dir, &staging_projects).is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err_msg());
+    }
+
+    let marker_json = serde_json::json!({ "accountIdentity": identity }).to_string();
+    if write_and_flush_file(
+        &staging_dir.join(".openquota-identity"),
+        identity.as_bytes(),
+    )
+    .is_err()
+        || write_and_flush_file(
+            &staging_dir.join(".openquota-account.json"),
+            marker_json.as_bytes(),
+        )
+        .is_err()
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err_msg());
+    }
+
+    if final_dir.exists() {
+        let swap_dir = archive_base.join(format!(".swap_{short_hash}_{pid}_{seq}"));
+        let _ = fs::remove_dir_all(&swap_dir);
+        if fs::rename(&final_dir, &swap_dir).is_err() {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err_msg());
+        }
+        if fs::rename(&staging_dir, &final_dir).is_err() {
+            let _ = fs::rename(&swap_dir, &final_dir);
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err_msg());
+        }
+        let _ = fs::remove_dir_all(&swap_dir);
+    } else if fs::rename(&staging_dir, &final_dir).is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err_msg());
+    }
+
+    Ok(())
+}
+
+pub(crate) fn archived_isolated_analytics_sources(app_data_dir: &Path) -> Vec<(String, PathBuf)> {
+    let archive_base = app_data_dir.join("claude").join("analytics-archive");
+    let Ok(entries) = fs::read_dir(&archive_base) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() || ft.is_symlink() {
+            continue;
+        }
+        let dir = entry.path();
+        if !dir.join("projects").is_dir() {
+            continue;
+        }
+        let identity = fs::read_to_string(dir.join(".openquota-identity"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                fs::read(dir.join(".openquota-account.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|val| {
+                        val.get("accountIdentity")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+            });
+        if let Some(identity) = identity {
+            out.push((identity, dir));
+        }
+    }
+    out.sort_by(|a, b| a.1.cmp(&b.1));
+    out
+}
+
+pub(crate) fn probe_live_active_for_family(
+    runtimes: &[&ClaudeProvider],
+) -> Option<(String, String)> {
+    if auth::has_local_credentials(&ClaudeCredentialScope::Standard) {
+        let live_id = accounts::identity_for_scope(&ClaudeCredentialScope::Standard)?;
+        let mut best: Option<(bool, String, String)> = None;
+        for rt in runtimes {
+            if rt.primary_cleared.load(Ordering::SeqCst) {
+                continue;
+            }
+            let rt_identity = rt.current_account_identity();
+            let matches = if let Some(expected) = rt_identity.as_deref() {
+                expected == live_id
+            } else {
+                rt.provider_id() == "claude"
+                    && !rt.is_cage_backed_runtime()
+                    && matches!(
+                        rt.current_credential_scope(),
+                        ClaudeCredentialScope::Standard
+                    )
+            };
+            if matches {
+                let is_primary = rt.provider_id() == "claude";
+                let should_take = match &best {
+                    None => true,
+                    Some((prev_primary, _, _)) => is_primary && !*prev_primary,
+                };
+                if should_take {
+                    best = Some((is_primary, rt.provider_id().to_owned(), live_id.clone()));
+                }
+            }
+        }
+        return best.map(|(_, pid, id)| (pid, id));
+    }
+
+    let first_rt = runtimes.first()?;
+    let all_cage_dirs = collect_known_cage_dirs(&first_rt.storage);
+    if all_cage_dirs.is_empty() {
+        return None;
+    }
+    let active_cage = cage::targets_from_dirs_detailed(&all_cage_dirs)
+        .into_iter()
+        .find(|target| target.is_active_profile)?;
+    let mut best: Option<(bool, String, String)> = None;
+    for rt in runtimes {
+        if rt.primary_cleared.load(Ordering::SeqCst) {
+            continue;
+        }
+        if rt.current_account_identity().as_deref() == Some(active_cage.identity.as_str()) {
+            let is_primary = rt.provider_id() == "claude";
+            let should_take = match &best {
+                None => true,
+                Some((prev_primary, _, _)) => is_primary && !*prev_primary,
+            };
+            if should_take {
+                best = Some((
+                    is_primary,
+                    rt.provider_id().to_owned(),
+                    active_cage.identity.clone(),
+                ));
+            }
+        }
+    }
+    best.map(|(_, pid, id)| (pid, id))
 }
 
 pub(crate) fn runtimes(
@@ -652,7 +883,75 @@ fn apply_cage_isolation(definition: &mut ProviderDefinition) {
     definition.local_usage_source_note = Some(cage::CAGE_USAGE_SOURCE_NOTE.into());
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ClaudeIsolatedSource {
+    pub(crate) provider_id: String,
+    pub(crate) identity_key: Option<String>,
+    pub(crate) log_roots: Vec<PathBuf>,
+    pub(crate) cage_target: Option<cage::CageAccountTarget>,
+}
+
 impl ClaudeProvider {
+    pub(crate) fn is_cage_backed_runtime(&self) -> bool {
+        self.current_cage_target().is_some() || self.cage_backed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn live_analytics_identity(&self) -> Option<String> {
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return None;
+        }
+        let slot = self.slot.read().ok()?;
+        if let Some(target) = &slot.cage_target {
+            return Some(cage::resolve_live_cage_target(target).analytics_identity);
+        }
+        slot.account_identity.clone().or_else(|| {
+            matches!(
+                slot.credential_scope,
+                ClaudeCredentialScope::ConfigDir { .. }
+            )
+            .then(|| accounts::identity_for_scope(&slot.credential_scope))
+            .flatten()
+        })
+    }
+
+    pub(crate) fn isolated_analytics_source(&self) -> Option<ClaudeIsolatedSource> {
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return None;
+        }
+        let slot = self.slot.read().ok()?;
+        let mut log_roots = slot.log_roots.clone();
+        if let ClaudeCredentialScope::ConfigDir { path, .. } = &slot.credential_scope {
+            log_roots.push(path.clone());
+        }
+        log_roots.sort();
+        log_roots.dedup();
+        let live_cage = slot
+            .cage_target
+            .as_ref()
+            .map(cage::resolve_live_cage_target);
+        if log_roots.is_empty() && live_cage.is_none() {
+            return None;
+        }
+        let identity_key = if let Some(ref target) = live_cage {
+            Some(target.analytics_identity.clone())
+        } else {
+            slot.account_identity.clone().or_else(|| {
+                matches!(
+                    slot.credential_scope,
+                    ClaudeCredentialScope::ConfigDir { .. }
+                )
+                .then(|| accounts::identity_for_scope(&slot.credential_scope))
+                .flatten()
+            })
+        };
+        Some(ClaudeIsolatedSource {
+            provider_id: self.provider_id().to_owned(),
+            identity_key,
+            log_roots,
+            cage_target: live_cage,
+        })
+    }
+
     #[cfg(test)]
     pub fn new(storage: Arc<Storage>, pricing: Arc<PricingStore>) -> Result<Self, ClaudeError> {
         Ok(Self::new_scoped(
@@ -1606,6 +1905,10 @@ impl ClaudeProvider {
 }
 
 impl crate::providers::UsageProvider for ClaudeProvider {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn definition(&self) -> ProviderDefinition {
         let mut def = self.definition.clone();
         if self.current_cage_target().is_some() || self.cage_backed.load(Ordering::Relaxed) {
@@ -1904,15 +2207,28 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         if kind == "saved_cli" {
             let src_dir = saved_cli_dir(app_data_dir, source_provider_id);
             let dst_dir = saved_cli_dir(app_data_dir, "claude");
+            if dst_dir.exists() && old_identity.as_deref() != Some(src_identity_check.as_str()) {
+                archive_saved_cli_projects(app_data_dir, &dst_dir, old_identity.as_deref())?;
+            }
+            if let Some(old_dir) = old_removable_dir
+                .as_ref()
+                .filter(|d| *d != &dst_dir && *d != &src_dir)
+            {
+                archive_saved_cli_projects(app_data_dir, old_dir, old_identity.as_deref())?;
+            }
+
             let backup_dir = saved_cli_dir(app_data_dir, "claude.__backup__");
             let _ = fs::remove_dir_all(&backup_dir);
             let had_existing_dst = dst_dir.join(".credentials.json").is_file();
             if had_existing_dst {
                 copy_saved_cli_directory(&dst_dir, &backup_dir)?;
+                let _ = fs::remove_dir_all(&dst_dir);
+            } else if dst_dir.is_dir() {
+                let _ = fs::remove_dir_all(&dst_dir);
             }
             if let Err(err) = copy_saved_cli_directory(&src_dir, &dst_dir) {
+                let _ = fs::remove_dir_all(&dst_dir);
                 if had_existing_dst {
-                    let _ = fs::remove_dir_all(&dst_dir);
                     let _ = copy_saved_cli_directory(&backup_dir, &dst_dir);
                     let _ = fs::remove_dir_all(&backup_dir);
                 }
@@ -1937,7 +2253,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
             if src_dir != dst_dir {
                 let _ = fs::remove_dir_all(&src_dir);
             }
-            if let Some(old_dir) = old_removable_dir.filter(|d| d != &dst_dir) {
+            if let Some(old_dir) = old_removable_dir.filter(|d| d != &dst_dir && d != &src_dir) {
                 let _ = fs::remove_dir_all(old_dir);
             }
             if let Some(old_id) = &old_identity {
@@ -1978,6 +2294,9 @@ impl crate::providers::UsageProvider for ClaudeProvider {
             return Ok(());
         }
 
+        if let Some(old_dir) = &old_removable_dir {
+            archive_saved_cli_projects(app_data_dir, old_dir, old_identity.as_deref())?;
+        }
         let (src_identity, _) = storage
             .promote_provider_account_record(MANAGED_FAMILY, source_provider_id, "claude")
             .map_err(|_| "Account metadata could not be saved.".to_owned())?;
@@ -2029,7 +2348,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         Ok(())
     }
 
-    fn clear_primary_account(&self, storage: &Storage, _app_data_dir: &Path) -> Result<(), String> {
+    fn clear_primary_account(&self, storage: &Storage, app_data_dir: &Path) -> Result<(), String> {
         if self.provider_id() != "claude" {
             return Err("That account cannot be removed.".to_owned());
         }
@@ -2040,6 +2359,9 @@ impl crate::providers::UsageProvider for ClaudeProvider {
             .ok()
             .map(|slot| (slot.removable_dir.clone(), slot.account_identity.clone()))
             .unwrap_or((None, None));
+        if let Some(dir) = &old_removable_dir {
+            archive_saved_cli_projects(app_data_dir, dir, old_identity.as_deref())?;
+        }
         let managed_records = storage
             .load_provider_account_records(MANAGED_FAMILY)
             .unwrap_or_default();
@@ -2087,17 +2409,21 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         Ok(())
     }
 
-    fn remove_account(&self, storage: &Storage, _app_data_dir: &Path) -> Result<(), String> {
+    fn remove_account(&self, storage: &Storage, app_data_dir: &Path) -> Result<(), String> {
         if !self.is_removable_account() {
             return Err("That account cannot be removed.".to_owned());
         }
         let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
-        let removable_dir = self
+        let (removable_dir, account_identity) = self
             .slot
             .read()
             .ok()
-            .and_then(|slot| slot.removable_dir.clone());
+            .map(|slot| (slot.removable_dir.clone(), slot.account_identity.clone()))
+            .unwrap_or((None, None));
+        if let Some(dir) = &removable_dir {
+            archive_saved_cli_projects(app_data_dir, dir, account_identity.as_deref())?;
+        }
+        self.slot_epoch.fetch_add(1, Ordering::SeqCst);
         if let Some(dir) = removable_dir {
             let _ = fs::remove_dir_all(dir);
         }
@@ -2430,6 +2756,7 @@ mod tests {
             account_id: Some("acct-1".into()),
             guest_id: "acct-1".into(),
             identity: "cage-identity-1".into(),
+            analytics_identity: "cage-analytics-identity-1".into(),
             label: "US04 · acct".into(),
             is_primary_in_profile: true,
             is_active_profile: true,

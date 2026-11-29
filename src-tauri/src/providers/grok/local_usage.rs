@@ -21,6 +21,7 @@ use crate::{
 use super::GrokError;
 
 const LOG_CACHE_SCHEMA_VERSION: u8 = 1;
+pub(crate) const GROK_LOG_CACHE_SCHEMA_VERSION: u8 = LOG_CACHE_SCHEMA_VERSION;
 const SOURCE_NOTE: &str = "From your Grok logs (estimated)";
 
 #[derive(Debug, Clone)]
@@ -58,13 +59,28 @@ impl GrokLogUsageScanner {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct TokenEvent {
-    timestamp: DateTime<Utc>,
-    model: Option<String>,
-    prompt: u64,
-    cached_prompt: u64,
-    completion: u64,
-    reasoning: u64,
+pub(crate) struct TokenEvent {
+    pub(crate) timestamp: DateTime<Utc>,
+    pub(crate) model: Option<String>,
+    pub(crate) prompt: u64,
+    pub(crate) cached_prompt: u64,
+    pub(crate) completion: u64,
+    pub(crate) reasoning: u64,
+}
+
+pub(crate) fn default_grok_log_path() -> PathBuf {
+    log_path(
+        &home_directory(),
+        std::env::var("GROK_HOME")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .as_deref(),
+    )
+}
+
+pub(crate) fn parse_grok_jsonl(content: &str) -> Vec<TokenEvent> {
+    parse_jsonl(content)
 }
 
 fn scan_path(

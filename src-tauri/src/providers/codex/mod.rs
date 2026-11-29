@@ -669,6 +669,44 @@ fn live_codex_identity() -> Option<String> {
         .map(|id| account_identity_key(&id))
 }
 
+pub(crate) fn probe_live_active_for_family(
+    runtimes: &[&CodexProvider],
+) -> Option<(String, String)> {
+    let live_id = live_codex_identity()?;
+    let mut best: Option<(bool, String, String)> = None;
+    for rt in runtimes {
+        if rt.primary_cleared.load(Ordering::SeqCst) {
+            continue;
+        }
+        let matches = match &rt.mode {
+            CodexAccountMode::SavedAccount { identity, .. } => live_id == *identity,
+            CodexAccountMode::Default {
+                pinned_identity, ..
+            } => {
+                let current_pinned = pinned_identity.lock().ok().and_then(|g| g.clone());
+                if let Some(pinned_id) = current_pinned {
+                    live_id == pinned_id
+                } else {
+                    !rt.other_saved_records()
+                        .iter()
+                        .any(|(other_id, _)| other_id == &live_id)
+                }
+            }
+        };
+        if matches {
+            let is_primary = rt.provider_id() == FAMILY;
+            let should_take = match &best {
+                None => true,
+                Some((prev_primary, _, _)) => is_primary && !*prev_primary,
+            };
+            if should_take {
+                best = Some((is_primary, rt.provider_id().to_owned(), live_id.clone()));
+            }
+        }
+    }
+    best.map(|(_, pid, id)| (pid, id))
+}
+
 fn saved_auth_path(app_data_dir: &Path, provider_id: &str) -> PathBuf {
     let suffix = provider_id
         .split_once('@')
@@ -899,6 +937,10 @@ fn provider_error(error: CodexError) -> crate::providers::ProviderError {
 }
 
 impl UsageProvider for CodexProvider {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn definition(&self) -> ProviderDefinition {
         match &self.mode {
             CodexAccountMode::Default { .. } => definition(),

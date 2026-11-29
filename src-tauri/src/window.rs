@@ -24,7 +24,42 @@ use crate::{
 };
 
 pub const MAIN_WINDOW: &str = "main";
+pub const DASHBOARD_WINDOW: &str = "dashboard";
+pub const DASHBOARD_DEFAULT_WIDTH: f64 = 1000.0;
+pub const DASHBOARD_DEFAULT_HEIGHT: f64 = 680.0;
+pub const DASHBOARD_MIN_WIDTH: f64 = 840.0;
+pub const DASHBOARD_MIN_HEIGHT: f64 = 580.0;
 pub const PANEL_WIDTH: f64 = 320.0;
+
+#[derive(Default)]
+pub struct DashboardWindowCoordinator {
+    lifecycle_lock: Mutex<()>,
+    closing: AtomicBool,
+    pending_section: Mutex<Option<String>>,
+}
+
+impl DashboardWindowCoordinator {
+    pub fn set_pending_section(&self, section: &str) {
+        if let Ok(mut guard) = self.pending_section.lock() {
+            *guard = Some(section.to_owned());
+        }
+    }
+
+    pub fn take_pending_section(&self) -> Option<String> {
+        self.pending_section
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    }
+
+    pub fn mark_closing(&self, closing: bool) {
+        self.closing.store(closing, Ordering::SeqCst);
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+}
 pub const PANEL_MIN_HEIGHT: u32 = 240;
 const PANEL_SCREEN_FRACTION: f64 = 0.85;
 const PANEL_RESIZE_SAVE_DELAY: Duration = Duration::from_millis(120);
@@ -819,11 +854,130 @@ pub fn toggle_main_window(app: &AppHandle) {
     }
 }
 
+pub fn normalize_dashboard_section(section: Option<&str>) -> &'static str {
+    match section.map(str::trim) {
+        Some("tokens") => "tokens",
+        Some("capacity") => "capacity",
+        Some("settings") => "settings",
+        Some("customize") => "customize",
+        _ => "overview",
+    }
+}
+
+pub fn open_dashboard_window_blocking(
+    app: &AppHandle,
+    section: Option<&str>,
+) -> Result<(), String> {
+    let target_section = normalize_dashboard_section(section);
+    if let Some(guard) = app.try_state::<PopupDismissGuard>() {
+        guard.cancel_pending();
+    }
+    if let Some(popup) = app.get_webview_window(MAIN_WINDOW) {
+        let keep_popup = app
+            .try_state::<DesktopIntegration>()
+            .is_some_and(|integration| integration.is_floating());
+        if !keep_popup {
+            hide_main_window(&popup);
+        }
+    }
+
+    let coordinator = app.state::<DashboardWindowCoordinator>();
+    let _lifecycle_guard = coordinator
+        .lifecycle_lock
+        .lock()
+        .map_err(|_| "OpenQuota dashboard window state is unavailable.".to_owned())?;
+    coordinator.set_pending_section(target_section);
+
+    if coordinator.is_closing() {
+        for _ in 0..25 {
+            if app.get_webview_window(DASHBOARD_WINDOW).is_none() {
+                coordinator.mark_closing(false);
+                break;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    if let Some(existing) = app.get_webview_window(DASHBOARD_WINDOW) {
+        let woke = !coordinator.is_closing()
+            && existing.unminimize().is_ok()
+            && existing.show().is_ok()
+            && app.get_webview_window(DASHBOARD_WINDOW).is_some()
+            && !coordinator.is_closing();
+        if woke {
+            let _ = existing.set_focus();
+            let _ = app.emit("dashboard-navigate", target_section);
+            return Ok(());
+        }
+        for _ in 0..25 {
+            if app.get_webview_window(DASHBOARD_WINDOW).is_none() {
+                coordinator.mark_closing(false);
+                break;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+    }
+
+    coordinator.mark_closing(false);
+
+    let preference = app
+        .try_state::<Arc<SettingsService>>()
+        .map(|settings| settings.get().theme)
+        .unwrap_or(ThemePreference::System);
+    let native_theme = match preference {
+        ThemePreference::Dark => Some(Theme::Dark),
+        ThemePreference::Light => Some(Theme::Light),
+        ThemePreference::System => None,
+    };
+    let surface = panel_surface_color(preference, Theme::Dark);
+    let url = format!("index.html?view=dashboard&section={target_section}");
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(app, DASHBOARD_WINDOW, tauri::WebviewUrl::App(url.into()))
+            .title("OpenQuota")
+            .inner_size(DASHBOARD_DEFAULT_WIDTH, DASHBOARD_DEFAULT_HEIGHT)
+            .min_inner_size(DASHBOARD_MIN_WIDTH, DASHBOARD_MIN_HEIGHT)
+            .resizable(true)
+            .decorations(true)
+            .skip_taskbar(false)
+            .always_on_top(false)
+            .background_color(surface)
+            .center();
+    if let Some(theme) = native_theme {
+        builder = builder.theme(Some(theme));
+    }
+    let dashboard = builder
+        .build()
+        .map_err(|error| format!("OpenQuota dashboard window could not be opened: {error}"))?;
+    let _ = apply_panel_surface_for_theme(
+        &dashboard,
+        preference,
+        dashboard.theme().unwrap_or(Theme::Light),
+    );
+    let _ = dashboard.show();
+    let _ = dashboard.set_focus();
+    Ok(())
+}
+
+pub fn spawn_open_dashboard_window(app: AppHandle, section: Option<String>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(error) = open_dashboard_window_blocking(&app, section.as_deref()) {
+            crate::app_warn!("window", "{error}");
+        }
+    });
+}
+
 pub fn open_screen(app: &AppHandle, screen: &str) {
-    app.state::<PopupDismissGuard>().cancel_pending();
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        show_main_window(&window);
-        let _ = app.emit("open-screen", screen);
+    match screen {
+        "settings" | "customize" | "overview" | "tokens" | "capacity" => {
+            spawn_open_dashboard_window(app.clone(), Some(screen.to_owned()));
+        }
+        _ => {
+            app.state::<PopupDismissGuard>().cancel_pending();
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                show_main_window(&window);
+                let _ = app.emit("open-screen", screen);
+            }
+        }
     }
 }
 
@@ -1457,6 +1611,41 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
     if window.label() != MAIN_WINDOW {
         if window.label() == crate::minihub::MINIHUB_WINDOW {
             crate::minihub::handle_minihub_window_event(window, event);
+        } else if window.label() == DASHBOARD_WINDOW {
+            match event {
+                WindowEvent::ThemeChanged(theme) => {
+                    let app = window.app_handle();
+                    let preference = app
+                        .try_state::<Arc<SettingsService>>()
+                        .map(|settings| settings.get().theme);
+                    if preference == Some(ThemePreference::System) {
+                        if let Some(webview) = app.get_webview_window(DASHBOARD_WINDOW) {
+                            let _ = apply_panel_surface_for_theme(
+                                &webview,
+                                ThemePreference::System,
+                                *theme,
+                            );
+                        }
+                    }
+                }
+                WindowEvent::CloseRequested { .. } => {
+                    if let Some(coord) = window
+                        .app_handle()
+                        .try_state::<DashboardWindowCoordinator>()
+                    {
+                        coord.mark_closing(true);
+                    }
+                }
+                WindowEvent::Destroyed => {
+                    if let Some(coord) = window
+                        .app_handle()
+                        .try_state::<DashboardWindowCoordinator>()
+                    {
+                        coord.mark_closing(false);
+                    }
+                }
+                _ => {}
+            }
         }
         return;
     }

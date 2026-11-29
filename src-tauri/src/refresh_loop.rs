@@ -3,8 +3,9 @@ use std::sync::{atomic::AtomicU64, Arc};
 use tauri::{AppHandle, Emitter};
 
 use crate::{
-    commands::settings::emit_settings_if_account_changed, notifications::finish_refresh,
-    pacing::NotificationEvaluator, service::ProviderService, settings::SettingsService,
+    analytics::AnalyticsEngine, commands::settings::emit_settings_if_account_changed,
+    notifications::finish_refresh, pacing::NotificationEvaluator, service::ProviderService,
+    settings::SettingsService,
 };
 
 pub fn spawn(
@@ -12,9 +13,16 @@ pub fn spawn(
     service: Arc<ProviderService>,
     settings: Arc<SettingsService>,
     notifications: Arc<NotificationEvaluator>,
+    analytics: Arc<AnalyticsEngine>,
 ) {
     tauri::async_runtime::spawn(async move {
         loop {
+            let analytics_for_prune = analytics.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                analytics_for_prune.maybe_run_periodic_prune();
+            })
+            .await;
+
             crate::commands::provider::sync_dynamic_provider_accounts(&app).await;
             let provider_ids = settings.enabled_provider_ids();
             if !provider_ids.is_empty() {

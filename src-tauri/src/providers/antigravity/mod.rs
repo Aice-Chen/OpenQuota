@@ -1,7 +1,7 @@
 mod auth;
 mod client;
 mod discovery;
-mod local_usage;
+pub(crate) mod local_usage;
 mod mapper;
 mod rules;
 
@@ -1606,7 +1606,41 @@ fn has_refresh_source(
     has_credentials || local_server_available()
 }
 
+pub(crate) fn probe_live_active_for_family(
+    runtimes: &[&AntigravityProvider],
+) -> Option<(String, String)> {
+    let live_default = read_live_default_credential().ok().flatten();
+    let has_live_ide =
+        live_ide_email_hash().is_some() || live_default.is_some() || auth::has_local_credentials();
+    if !has_live_ide {
+        return None;
+    }
+    let live_default_id = live_default.map(|(_, _, id)| id);
+    let mut best: Option<(bool, String, String)> = None;
+    for rt in runtimes {
+        if !crate::providers::UsageProvider::is_active_account(*rt) {
+            continue;
+        }
+        let Some(identity) = rt.current_identity().or_else(|| live_default_id.clone()) else {
+            continue;
+        };
+        let is_primary = rt.provider_id() == FAMILY;
+        let should_take = match &best {
+            None => true,
+            Some((prev_primary, _, _)) => is_primary && !*prev_primary,
+        };
+        if should_take {
+            best = Some((is_primary, rt.provider_id().to_owned(), identity));
+        }
+    }
+    best.map(|(_, pid, id)| (pid, id))
+}
+
 impl crate::providers::UsageProvider for AntigravityProvider {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn definition(&self) -> ProviderDefinition {
         match &self.account {
             AntigravityAccountMode::Default { .. } => definition(),

@@ -26,6 +26,7 @@ struct LocalizedTrayMenu {
 #[serde(rename_all = "camelCase")]
 pub struct TrayMenuLabels {
     pub open: String,
+    pub open_dashboard: String,
     pub mini_hub: String,
     pub mini_hub_reset_position: String,
     pub mini_hub_hide: String,

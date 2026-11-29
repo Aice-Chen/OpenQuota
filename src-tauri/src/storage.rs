@@ -122,9 +122,26 @@ impl Storage {
                 [],
             )?;
         }
+        crate::analytics::schema::initialize(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
         })
+    }
+
+    pub(crate) fn with_connection<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let guard = self.connection()?;
+        f(&guard)
+    }
+
+    pub(crate) fn with_connection_mut<T>(
+        &self,
+        f: impl FnOnce(&mut Connection) -> Result<T, StorageError>,
+    ) -> Result<T, StorageError> {
+        let mut guard = self.connection()?;
+        f(&mut guard)
     }
 
     #[cfg(test)]

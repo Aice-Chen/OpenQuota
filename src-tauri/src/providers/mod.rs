@@ -10,11 +10,11 @@ mod detection;
 pub mod devin;
 pub mod grok;
 pub mod kimi;
-mod log_usage;
+pub(crate) mod log_usage;
 pub mod minimax;
 pub mod opencode;
 pub mod openrouter;
-mod pi_usage;
+pub(crate) mod pi_usage;
 mod registry;
 #[cfg(test)]
 pub mod test_http;
@@ -175,6 +175,10 @@ pub trait UsageProvider: Send + Sync {
     fn definition(&self) -> ProviderDefinition;
     fn has_local_credentials(&self) -> bool;
     fn refresh(&self) -> Result<ProviderSnapshot, ProviderError>;
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
 
     fn slot_epoch(&self) -> u64 {
         1

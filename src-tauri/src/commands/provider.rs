@@ -368,6 +368,7 @@ pub async fn add_provider_account(
         let storage_for_promote = storage.inner().clone();
         let data_dir_for_promote = app_data_dir.0.clone();
         let runtime_for_promote = runtime.clone();
+        let first_id_for_promote = first_id.clone();
         if let Err(err) = tauri::async_runtime::spawn_blocking(move || {
             runtime_for_promote.promote_account_from(
                 &first_id,
@@ -387,6 +388,17 @@ pub async fn add_provider_account(
                 let _ = rest.runtime.remove_account(&storage, &app_data_dir.0);
             }
             return Err(err);
+        }
+        if let Err(err) = crate::analytics::timeline::promote_account_history(
+            &storage,
+            Some(&registry),
+            &first_id_for_promote,
+            &provider_id,
+        ) {
+            crate::app_warn!(
+                "analytics",
+                "failed to promote account history from {first_id_for_promote} to {provider_id}: {err}"
+            );
         }
         updated_settings =
             settings.bind_primary_account_provider(&provider_id, first_custom_name.as_deref())?;
@@ -434,6 +446,11 @@ pub async fn add_provider_account(
         registered_runtimes.push(added_runtime);
     }
 
+    let _ = crate::analytics::timeline::reconcile_active_accounts(
+        &storage,
+        &registry,
+        chrono::Utc::now().timestamp_millis(),
+    );
     let usage = service.state();
     let settings_view = settings_view_state(&app, &settings);
     tray_presentation::update(&app, &usage, &updated_settings, settings.registry());
@@ -579,6 +596,11 @@ pub async fn remove_provider_account(
             }
         }
         notifications.prune(&updated_settings);
+        let _ = crate::analytics::timeline::reconcile_active_accounts(
+            &storage,
+            &registry,
+            chrono::Utc::now().timestamp_millis(),
+        );
 
         let usage = service.state();
         let settings_view = settings_view_state(&app, &settings);
@@ -746,6 +768,11 @@ pub async fn sync_dynamic_provider_accounts(app: &AppHandle) {
     }
 
     if any_registered {
+        let _ = crate::analytics::timeline::reconcile_active_accounts(
+            &storage,
+            &registry,
+            chrono::Utc::now().timestamp_millis(),
+        );
         if let Some(catalog) = latest_catalog {
             let _ = app.emit("catalog-state", &catalog);
         }
