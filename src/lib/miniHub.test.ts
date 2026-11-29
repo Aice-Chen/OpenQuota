@@ -1100,8 +1100,12 @@ describe('miniHub Scheme 1 projection, bottleneck takeover, and terse tokens', (
       // 5) Explicit click toggles immediately at 0ms without waiting for dwell
       await fireEvent.click(codexDial);
       expect(codexDial.classList.contains('is-open')).toBe(true);
-      await fireEvent.click(codexDial);
+
+      // 6) Right-clicking the pod collapses open drawer and invokes native context menu
+      const pod = container.querySelector('.minihub-pod') as HTMLElement;
+      await fireEvent.contextMenu(pod);
       expect(codexDial.classList.contains('is-open')).toBe(false);
+      expect(invokeMock).toHaveBeenCalledWith('show_minihub_context_menu');
     } finally {
       vi.useRealTimers();
     }

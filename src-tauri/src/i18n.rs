@@ -26,6 +26,9 @@ struct LocalizedTrayMenu {
 #[serde(rename_all = "camelCase")]
 pub struct TrayMenuLabels {
     pub open: String,
+    pub mini_hub: String,
+    pub mini_hub_reset_position: String,
+    pub mini_hub_hide: String,
     pub customize: String,
     pub settings: String,
     pub settings_mac: String,
@@ -199,7 +202,16 @@ mod tests {
         assert_eq!(translate_unit("requests", true), "次请求");
         assert_eq!(translate_unit("requests", false), "requests");
         assert_eq!(tray_menu_labels(true).quit, "退出 OpenQuota");
+        assert_eq!(tray_menu_labels(true).mini_hub, "悬浮 MiniHub");
+        assert_eq!(tray_menu_labels(true).mini_hub_hide, "隐藏 MiniHub");
+        assert_eq!(tray_menu_labels(true).mini_hub_reset_position, "重置位置");
         assert_eq!(tray_menu_labels(false).quit, "Quit OpenQuota");
+        assert_eq!(tray_menu_labels(false).mini_hub, "Floating MiniHub");
+        assert_eq!(tray_menu_labels(false).mini_hub_hide, "Hide MiniHub");
+        assert_eq!(
+            tray_menu_labels(false).mini_hub_reset_position,
+            "Reset Position"
+        );
         assert_eq!(tray_usage_word(true, true), "已用");
         assert_eq!(tray_usage_word(false, true), "剩余");
         assert_eq!(tray_usage_word(false, false), "left");

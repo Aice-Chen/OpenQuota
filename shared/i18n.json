@@ -53,6 +53,9 @@
   "trayMenu": {
     "en": {
       "open": "Open OpenQuota",
+      "miniHub": "Floating MiniHub",
+      "miniHubResetPosition": "Reset Position",
+      "miniHubHide": "Hide MiniHub",
       "customize": "Customize…",
       "settings": "Settings…",
       "settingsMac": "Settings",
@@ -60,6 +63,9 @@
     },
     "zh-CN": {
       "open": "打开 OpenQuota",
+      "miniHub": "悬浮 MiniHub",
+      "miniHubResetPosition": "重置位置",
+      "miniHubHide": "隐藏 MiniHub",
       "customize": "自定义…",
       "settings": "设置…",
       "settingsMac": "设置",

@@ -9,6 +9,7 @@
     onMiniHubLayoutState,
     onSettingsState,
     onUsageState,
+    showMiniHubContextMenu,
     syncMiniHubLayout,
     toggleMainWindowVisibility,
     type MiniHubAnchorEdge,
@@ -562,6 +563,15 @@
     startPodWindowDrag();
   }
 
+  function handlePodContextMenu(event: MouseEvent) {
+    event.preventDefault();
+    event.stopPropagation();
+    clearPendingDrag();
+    resetPodExpansionState();
+    if (!('__TAURI_INTERNALS__' in window)) return;
+    void showMiniHubContextMenu().catch(() => undefined);
+  }
+
   function handlePodPointerDown(event: PointerEvent) {
     if (event.button !== 0) return;
     clearHoverOpenTimer();
@@ -739,6 +749,7 @@
     onmouseenter={handlePodMouseEnter}
     onmouseleave={handlePodMouseLeave}
     onpointerdown={handlePodPointerDown}
+    oncontextmenu={handlePodContextMenu}
   >
     <div
       class="mh-drag-grip"

@@ -719,6 +719,72 @@ pub(crate) fn settle_minihub_after_reset(app: &AppHandle) {
     });
 }
 
+pub fn reset_minihub_position(app: &AppHandle) -> Result<(), String> {
+    if !minihub_supported() {
+        return Ok(());
+    }
+    let session = app
+        .try_state::<Arc<MiniHubSession>>()
+        .ok_or_else(|| "OpenQuota MiniHub state is unavailable.".to_owned())?;
+    let _token = session.begin_position_reset()?;
+    session.commit_position_reset();
+    settle_minihub_after_reset(app);
+    Ok(())
+}
+
+pub async fn show_minihub_context_menu(app: AppHandle) -> Result<(), String> {
+    if !minihub_supported() {
+        return Ok(());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let window = app
+            .get_webview_window(MINIHUB_WINDOW)
+            .ok_or_else(|| "OpenQuota MiniHub window is unavailable.".to_owned())?;
+        let language = app
+            .try_state::<Arc<crate::settings::SettingsService>>()
+            .map(|settings| settings.get().language)
+            .unwrap_or_default();
+        let labels = crate::i18n::tray_menu_labels(crate::i18n::is_zh(language));
+        let open =
+            tauri::menu::MenuItem::with_id(&app, "minihub-open", &labels.open, true, None::<&str>)
+                .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
+        let reset = tauri::menu::MenuItem::with_id(
+            &app,
+            "minihub-reset-position",
+            &labels.mini_hub_reset_position,
+            true,
+            None::<&str>,
+        )
+        .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
+        let separator = tauri::menu::PredefinedMenuItem::separator(&app)
+            .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
+        let hide = tauri::menu::MenuItem::with_id(
+            &app,
+            "minihub-hide",
+            &labels.mini_hub_hide,
+            true,
+            None::<&str>,
+        )
+        .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
+        let menu = tauri::menu::Menu::with_items(&app, &[&open, &reset, &separator, &hide])
+            .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
+        let _ = window.emit("minihub-cursor-left", ());
+        window
+            .popup_menu(&menu)
+            .map_err(|err| format!("OpenQuota MiniHub menu could not be shown: {err}"))?;
+        #[cfg(target_os = "windows")]
+        if let Ok(hwnd) = window.hwnd() {
+            unsafe {
+                let _ =
+                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd.0 as _, 0, 0, 0);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "OpenQuota MiniHub menu could not be completed.".to_owned())?
+}
+
 const MINIHUB_UNAVAILABLE_ERROR: &str = "OpenQuota MiniHub window is currently unavailable.";
 const MINIHUB_HIDE_ERROR: &str = "OpenQuota MiniHub window could not be hidden.";
 

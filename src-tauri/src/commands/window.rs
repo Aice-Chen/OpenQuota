@@ -3,8 +3,9 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::{
     desktop_integration::DesktopIntegration,
     minihub::{
-        begin_minihub_drag as start_minihub_drag, sync_minihub_layout_async, MiniHubAnchorEdge,
-        MiniHubLayoutState,
+        begin_minihub_drag as start_minihub_drag,
+        show_minihub_context_menu as open_minihub_context_menu, sync_minihub_layout_async,
+        MiniHubAnchorEdge, MiniHubLayoutState,
     },
     window::{
         finish_native_panel_resize, fit_panel_to_content as fit_native_panel_to_content,
@@ -115,6 +116,11 @@ pub async fn sync_minihub_layout(
 #[tauri::command]
 pub async fn begin_minihub_drag(app: AppHandle) -> Result<(), String> {
     start_minihub_drag(app).await
+}
+
+#[tauri::command]
+pub async fn show_minihub_context_menu(app: AppHandle) -> Result<(), String> {
+    open_minihub_context_menu(app).await
 }
 
 #[tauri::command]

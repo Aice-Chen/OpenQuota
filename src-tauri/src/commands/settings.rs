@@ -335,8 +335,10 @@ async fn save_app_settings_inner(
             }
         }
     }
-    if previous.language != updated.language {
-        crate::update_tray_menu(&app, updated.language);
+    if previous.language != updated.language
+        || previous.mini_hub_enabled != updated.mini_hub_enabled
+    {
+        crate::update_tray_menu(&app, updated.language, updated.mini_hub_enabled);
     }
     crate::app_debug!("config", "application settings persisted");
     tray_presentation::update(
@@ -369,6 +371,48 @@ async fn save_app_settings_inner(
         newly_enabled,
         credential_detection_plan,
     ))
+}
+
+pub(crate) async fn apply_minihub_enabled_from_menu(app: AppHandle, target_enabled: Option<bool>) {
+    let Some(settings_service) = app
+        .try_state::<Arc<SettingsService>>()
+        .map(|s| s.inner().clone())
+    else {
+        return;
+    };
+    let Some(service) = app
+        .try_state::<Arc<ProviderService>>()
+        .map(|s| s.inner().clone())
+    else {
+        return;
+    };
+    let _command_guard = settings_service.lock_command_mutation().await;
+    let desired = target_enabled.unwrap_or_else(|| !settings_service.get().mini_hub_enabled);
+    let updated = match settings_service.set_mini_hub_enabled(desired) {
+        Ok((updated, _)) => updated,
+        Err(error) => {
+            crate::app_error!("config", "minihub setting could not be persisted: {error}");
+            let current = settings_service.get();
+            crate::update_tray_menu(&app, current.language, current.mini_hub_enabled);
+            return;
+        }
+    };
+    if let Err(error) =
+        crate::minihub::sync_minihub_enabled(&app, updated.mini_hub_enabled, updated.theme).await
+    {
+        crate::app_warn!("window", "{error}");
+    }
+    crate::update_tray_menu(&app, updated.language, updated.mini_hub_enabled);
+    tray_presentation::update(
+        &app,
+        &service.state(),
+        &updated,
+        settings_service.registry(),
+    );
+    let _ = app.emit(
+        "settings-state",
+        settings_view_state(&app, &settings_service),
+    );
 }
 
 #[tauri::command]

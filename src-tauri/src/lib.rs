@@ -38,7 +38,7 @@ pub(crate) struct AppDataDir(pub PathBuf);
 #[cfg(not(target_os = "linux"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
     App, AppHandle, Emitter, Manager,
 };
@@ -77,10 +77,12 @@ use crate::{
 fn build_tray_menu(
     app: &AppHandle,
     language: models::LanguagePreference,
+    mini_hub_enabled: bool,
 ) -> Result<Menu<tauri::Wry>, tauri::Error> {
     let labels = i18n::tray_menu_labels(i18n::is_zh(language));
     #[cfg(target_os = "macos")]
     {
+        let _ = mini_hub_enabled;
         let settings = MenuItem::with_id(
             app,
             "settings",
@@ -99,15 +101,42 @@ fn build_tray_menu(
         let settings = MenuItem::with_id(app, "settings", &labels.settings, true, None::<&str>)?;
         let separator = PredefinedMenuItem::separator(app)?;
         let quit = MenuItem::with_id(app, "quit", &labels.quit, true, None::<&str>)?;
-        Menu::with_items(app, &[&open, &customize, &settings, &separator, &quit])
+        if minihub::minihub_supported() {
+            let toggle_minihub = CheckMenuItem::with_id(
+                app,
+                "toggle-minihub",
+                &labels.mini_hub,
+                true,
+                mini_hub_enabled,
+                None::<&str>,
+            )?;
+            let top_separator = PredefinedMenuItem::separator(app)?;
+            let items: [&dyn IsMenuItem<tauri::Wry>; 7] = [
+                &open,
+                &toggle_minihub,
+                &top_separator,
+                &customize,
+                &settings,
+                &separator,
+                &quit,
+            ];
+            Menu::with_items(app, &items)
+        } else {
+            let _ = mini_hub_enabled;
+            Menu::with_items(app, &[&open, &customize, &settings, &separator, &quit])
+        }
     }
 }
 
-pub(crate) fn update_tray_menu(app: &AppHandle, language: models::LanguagePreference) {
+pub(crate) fn update_tray_menu(
+    app: &AppHandle,
+    language: models::LanguagePreference,
+    mini_hub_enabled: bool,
+) {
     let Some(tray) = app.tray_by_id("openquota-tray") else {
         return;
     };
-    match build_tray_menu(app, language) {
+    match build_tray_menu(app, language, mini_hub_enabled) {
         Ok(menu) => {
             if let Err(error) = tray.set_menu(Some(menu)) {
                 app_warn!("tray", "tray menu language update failed: {error}");
@@ -119,11 +148,35 @@ pub(crate) fn update_tray_menu(app: &AppHandle, language: models::LanguagePrefer
     }
 }
 
+fn handle_app_menu_event(app: &AppHandle, event: MenuEvent) {
+    match event.id.as_ref() {
+        "minihub-open" => {
+            app.state::<PopupDismissGuard>().cancel_pending();
+            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                show_main_window(&window);
+            }
+        }
+        "minihub-reset-position" => {
+            if let Err(error) = minihub::reset_minihub_position(app) {
+                app_warn!("minihub", "position reset failed: {error}");
+            }
+        }
+        "minihub-hide" => {
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                commands::settings::apply_minihub_enabled_from_menu(app_clone, Some(false)).await;
+            });
+        }
+        _ => {}
+    }
+}
+
 fn install_tray(
     app: &mut App,
     language: models::LanguagePreference,
+    mini_hub_enabled: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let menu = build_tray_menu(app.handle(), language)?;
+    let menu = build_tray_menu(app.handle(), language, mini_hub_enabled)?;
 
     let icon = app
         .default_window_icon()
@@ -140,6 +193,12 @@ fn install_tray(
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 show_main_window(&window);
             }
+        }
+        "toggle-minihub" => {
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                commands::settings::apply_minihub_enabled_from_menu(app_clone, None).await;
+            });
         }
         "customize" => open_screen(app, "customize"),
         "settings" => open_screen(app, "settings"),
@@ -500,7 +559,12 @@ pub fn run() {
             }
 
             let tray_installed = if desktop_integration.tray_available() {
-                match install_tray(app, settings.get().language) {
+                let initial_settings = settings.get();
+                match install_tray(
+                    app,
+                    initial_settings.language,
+                    initial_settings.mini_hub_enabled,
+                ) {
                     Ok(()) => {
                         app_info!("lifecycle", "system tray integration ready");
                         true
@@ -595,12 +659,14 @@ pub fn run() {
             commands::window::lock_panel_resize_axis,
             commands::window::sync_minihub_layout,
             commands::window::begin_minihub_drag,
+            commands::window::show_minihub_context_menu,
             commands::window::toggle_main_window_visibility,
             commands::window::quit_app,
             updates::check_for_updates,
             updates::install_update,
             updates::open_update_page
         ])
+        .on_menu_event(handle_app_menu_event)
         .on_window_event(handle_window_event)
         .run(tauri::generate_context!())
         .expect("error while running OpenQuota");

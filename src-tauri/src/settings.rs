@@ -337,6 +337,28 @@ impl SettingsService {
         self.update_internal(&mut settings, None, None, false)
     }
 
+    pub fn set_mini_hub_enabled(&self, enabled: bool) -> Result<(AppSettings, bool), String> {
+        let mut current = self
+            .settings
+            .write()
+            .map_err(|_| "OpenQuota settings are temporarily unavailable.".to_owned())?;
+        let effective = crate::minihub::minihub_supported() && enabled;
+        if current.mini_hub_enabled == effective {
+            return Ok((current.clone(), false));
+        }
+        let mut next = current.clone();
+        next.mini_hub_enabled = effective;
+        let account_updates = self
+            .active_account_name_updates(&next)
+            .map_err(|_| "OpenQuota account names could not be saved.".to_owned())?;
+        self.storage
+            .save_settings_with_account_updates(&next, &account_updates)
+            .map_err(|_| "OpenQuota settings could not be saved.".to_owned())?;
+        current.clone_from(&next);
+        self.settings_revision.fetch_add(1, Ordering::SeqCst);
+        Ok((next, true))
+    }
+
     pub fn update_from_view(
         &self,
         mut settings: AppSettings,
@@ -2788,5 +2810,32 @@ mod tests {
             rebound.account_names.get("antigravity").map(String::as_str),
             Some("新账号")
         );
+    }
+
+    #[test]
+    fn set_mini_hub_enabled_persists_state_and_advances_settings_revision() {
+        let directory = tempdir().unwrap();
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let registry = catalog();
+        let service =
+            SettingsService::new_for_test(storage.clone(), registry, &HashSet::new()).unwrap();
+        let rev_before = service.settings_revision();
+
+        let (enabled_state, changed_on) = service.set_mini_hub_enabled(true).unwrap();
+        let expected_on = crate::minihub::minihub_supported();
+        assert_eq!(enabled_state.mini_hub_enabled, expected_on);
+        if expected_on {
+            assert!(changed_on);
+            assert!(service.settings_revision() > rev_before);
+        }
+
+        let rev_mid = service.settings_revision();
+        let (disabled_state, changed_off) = service.set_mini_hub_enabled(false).unwrap();
+        assert!(!disabled_state.mini_hub_enabled);
+        if expected_on {
+            assert!(changed_off);
+            assert!(service.settings_revision() > rev_mid);
+        }
+        assert!(!storage.load_settings().unwrap().unwrap().mini_hub_enabled);
     }
 }

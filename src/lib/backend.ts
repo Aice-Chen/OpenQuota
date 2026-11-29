@@ -199,6 +199,10 @@ export function beginMiniHubDrag() {
   return invoke<void>('begin_minihub_drag');
 }
 
+export function showMiniHubContextMenu() {
+  return invoke<void>('show_minihub_context_menu');
+}
+
 export function toggleMainWindowVisibility() {
   return invoke<void>('toggle_main_window_visibility');
 }
