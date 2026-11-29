@@ -98,13 +98,6 @@ fn build_tray_menu(
     #[cfg(not(target_os = "macos"))]
     {
         let open = MenuItem::with_id(app, "open", &labels.open, true, None::<&str>)?;
-        let open_dashboard = MenuItem::with_id(
-            app,
-            "open-dashboard",
-            &labels.open_dashboard,
-            true,
-            None::<&str>,
-        )?;
         let customize = MenuItem::with_id(app, "customize", &labels.customize, true, None::<&str>)?;
         let settings = MenuItem::with_id(app, "settings", &labels.settings, true, None::<&str>)?;
         let separator = PredefinedMenuItem::separator(app)?;
@@ -119,9 +112,8 @@ fn build_tray_menu(
                 None::<&str>,
             )?;
             let top_separator = PredefinedMenuItem::separator(app)?;
-            let items: [&dyn IsMenuItem<tauri::Wry>; 8] = [
+            let items: [&dyn IsMenuItem<tauri::Wry>; 7] = [
                 &open,
-                &open_dashboard,
                 &toggle_minihub,
                 &top_separator,
                 &customize,
@@ -132,17 +124,7 @@ fn build_tray_menu(
             Menu::with_items(app, &items)
         } else {
             let _ = mini_hub_enabled;
-            Menu::with_items(
-                app,
-                &[
-                    &open,
-                    &open_dashboard,
-                    &customize,
-                    &settings,
-                    &separator,
-                    &quit,
-                ],
-            )
+            Menu::with_items(app, &[&open, &customize, &settings, &separator, &quit])
         }
     }
 }
@@ -174,9 +156,6 @@ fn handle_app_menu_event(app: &AppHandle, event: MenuEvent) {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 show_main_window(&window);
             }
-        }
-        "minihub-open-dashboard" => {
-            window::spawn_open_dashboard_window(app.clone(), Some("overview".into()));
         }
         "minihub-reset-position" => {
             if let Err(error) = minihub::reset_minihub_position(app) {
@@ -215,9 +194,6 @@ fn install_tray(
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 show_main_window(&window);
             }
-        }
-        "open-dashboard" => {
-            window::spawn_open_dashboard_window(app.clone(), Some("overview".into()));
         }
         "toggle-minihub" => {
             let app_clone = app.clone();

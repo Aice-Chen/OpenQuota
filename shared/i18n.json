@@ -52,8 +52,7 @@
   },
   "trayMenu": {
     "en": {
-      "open": "Open Quick Popup",
-      "openDashboard": "Open Dashboard",
+      "open": "Open OpenQuota",
       "miniHub": "Floating MiniHub",
       "miniHubResetPosition": "Reset Position",
       "miniHubHide": "Hide MiniHub",
@@ -63,8 +62,7 @@
       "quit": "Quit OpenQuota"
     },
     "zh-CN": {
-      "open": "打开速览弹窗",
-      "openDashboard": "打开主界面",
+      "open": "打开 OpenQuota",
       "miniHub": "悬浮 MiniHub",
       "miniHubResetPosition": "重置位置",
       "miniHubHide": "隐藏 MiniHub",

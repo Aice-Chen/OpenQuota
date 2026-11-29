@@ -958,6 +958,7 @@ pub fn open_dashboard_window_blocking(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn spawn_open_dashboard_window(app: AppHandle, section: Option<String>) {
     tauri::async_runtime::spawn_blocking(move || {
         if let Err(error) = open_dashboard_window_blocking(&app, section.as_deref()) {
@@ -967,17 +968,10 @@ pub fn spawn_open_dashboard_window(app: AppHandle, section: Option<String>) {
 }
 
 pub fn open_screen(app: &AppHandle, screen: &str) {
-    match screen {
-        "settings" | "customize" | "overview" | "tokens" | "capacity" => {
-            spawn_open_dashboard_window(app.clone(), Some(screen.to_owned()));
-        }
-        _ => {
-            app.state::<PopupDismissGuard>().cancel_pending();
-            if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-                show_main_window(&window);
-                let _ = app.emit("open-screen", screen);
-            }
-        }
+    app.state::<PopupDismissGuard>().cancel_pending();
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+        show_main_window(&window);
+        let _ = app.emit("open-screen", screen);
     }
 }
 

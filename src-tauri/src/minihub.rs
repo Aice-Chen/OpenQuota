@@ -748,14 +748,6 @@ pub async fn show_minihub_context_menu(app: AppHandle) -> Result<(), String> {
         let open =
             tauri::menu::MenuItem::with_id(&app, "minihub-open", &labels.open, true, None::<&str>)
                 .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
-        let open_dashboard = tauri::menu::MenuItem::with_id(
-            &app,
-            "minihub-open-dashboard",
-            &labels.open_dashboard,
-            true,
-            None::<&str>,
-        )
-        .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
         let reset = tauri::menu::MenuItem::with_id(
             &app,
             "minihub-reset-position",
@@ -774,11 +766,8 @@ pub async fn show_minihub_context_menu(app: AppHandle) -> Result<(), String> {
             None::<&str>,
         )
         .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
-        let menu = tauri::menu::Menu::with_items(
-            &app,
-            &[&open, &open_dashboard, &reset, &separator, &hide],
-        )
-        .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
+        let menu = tauri::menu::Menu::with_items(&app, &[&open, &reset, &separator, &hide])
+            .map_err(|err| format!("OpenQuota MiniHub menu could not be created: {err}"))?;
         let _ = window.emit("minihub-cursor-left", ());
         window
             .popup_menu(&menu)
