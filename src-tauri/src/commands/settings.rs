@@ -314,6 +314,11 @@ async fn save_app_settings_inner(
                 crate::app_warn!("window", "panel surface theme could not be applied");
             }
         }
+        if let Some(dashboard) = app.get_webview_window(crate::window::DASHBOARD_WINDOW) {
+            if crate::window::apply_dashboard_surface(&dashboard, updated.theme).is_err() {
+                crate::app_warn!("window", "dashboard surface theme could not be applied");
+            }
+        }
     }
     let minihub_toggled = previous.mini_hub_enabled != updated.mini_hub_enabled;
     let minihub_needs_retry =

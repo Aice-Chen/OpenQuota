@@ -2,6 +2,7 @@
   type IconName =
     | 'about'
     | 'alert-circle'
+    | 'app-window'
     | 'auto-height'
     | 'back'
     | 'check'
@@ -11,6 +12,7 @@
     | 'chevron-left'
     | 'chevron-up'
     | 'chevron-right'
+    | 'download'
     | 'folder'
     | 'gear'
     | 'flame-filled'
@@ -18,9 +20,13 @@
     | 'grip-lines'
     | 'lock'
     | 'minihub'
+    | 'nav-capacity'
+    | 'nav-quotas'
+    | 'nav-usage'
     | 'expand-panel'
     | 'pin'
     | 'pin-filled'
+    | 'plus'
     | 'external-link'
     | 'eye'
     | 'eye-off'
@@ -32,7 +38,14 @@
     | 'sliders'
     | 'star'
     | 'star-filled'
-    | 'warning';
+    | 'trash'
+    | 'trend-down'
+    | 'trend-flat'
+    | 'trend-up'
+    | 'warning'
+    | 'win-max'
+    | 'win-min'
+    | 'win-restore';
 
   interface Props {
     name: IconName;
@@ -107,6 +120,50 @@
       cy="12"
       r="2.2"
     /><circle cx="15.5" cy="12" r="2.2" />
+  {:else if name === 'app-window'}
+    <rect x="3" y="4" width="18" height="16" rx="3" /><path d="M3 9.5h18" /><path
+      d="M7 6.8h.01M10 6.8h.01"
+    />
+  {:else if name === 'nav-quotas'}
+    <rect x="3.5" y="3.5" width="7" height="7" rx="1.8" /><rect
+      x="13.5"
+      y="3.5"
+      width="7"
+      height="7"
+      rx="1.8"
+    /><rect x="3.5" y="13.5" width="7" height="7" rx="1.8" /><rect
+      x="13.5"
+      y="13.5"
+      width="7"
+      height="7"
+      rx="1.8"
+    />
+  {:else if name === 'nav-usage'}
+    <path d="M4 19h16M8 15v-4M12 15V7M16 15v-6" />
+  {:else if name === 'nav-capacity'}
+    <path d="M4.2 17.5a9 9 0 1 1 15.6 0" /><circle cx="12" cy="14" r="2" /><path
+      d="m13.5 12.5 3.3-3.3"
+    />
+  {:else if name === 'download'}
+    <path d="M12 3.5v11M7.5 10.5 12 15l4.5-4.5M4.5 19.5h15" />
+  {:else if name === 'plus'}
+    <path d="M12 5v14M5 12h14" />
+  {:else if name === 'trash'}
+    <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13" />
+  {:else if name === 'trend-down'}
+    <path d="m6 7 12 10M18 9v8h-8" />
+  {:else if name === 'trend-up'}
+    <path d="m6 17 12-10M10 7h8v8" />
+  {:else if name === 'trend-flat'}
+    <path d="M5 12h14" />
+  {:else if name === 'win-min'}
+    <path d="M4 12h16" />
+  {:else if name === 'win-max'}
+    <rect x="4.5" y="4.5" width="15" height="15" rx="2" />
+  {:else if name === 'win-restore'}
+    <rect x="4" y="7" width="13" height="13" rx="1.8" /><path
+      d="M7 7V5.5A1.5 1.5 0 0 1 8.5 4h10A1.5 1.5 0 0 1 20 5.5v10a1.5 1.5 0 0 1-1.5 1.5H17"
+    />
   {:else if name === 'expand-panel'}
     <path d="M15 4h5v5M9 20H4v-5M20 4l-6.2 6.2M4 20l6.2-6.2" />
   {:else if name === 'pin'}

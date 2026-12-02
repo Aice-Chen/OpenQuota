@@ -168,6 +168,10 @@ pub fn execute_capacity_analytics_query(
     let zh = i18n::is_zh(settings.language);
     let usage_providers = service.state().providers;
 
+    let cleared_before_ms = super::schema::load_cleared_before_ms(storage)?;
+    let retention_cutoff_ms = (settings.analytics_retention_days > 0).then(|| {
+        now_ms.saturating_sub(i64::from(settings.analytics_retention_days).saturating_mul(DAY_MS))
+    });
     let all_events =
         load_resolved_usage_events(storage, registry, settings.analytics_retention_days, now_ms)?;
     let timeline_by_family = load_timeline_by_family(storage)?;
@@ -350,6 +354,86 @@ pub fn execute_capacity_analytics_query(
         let median_high_confidence_cap_100_tokens =
             median_f64(trend_series.iter().map(|s| s.implied_cap_100_tokens));
         let latest_estimate = pool_samples.last().cloned();
+        let current_cycle_cost_usd = match current_used_percent {
+            Some(pct) if pct <= 0.01 => Some(0.0),
+            Some(pct) => segments_by_pool
+                .get(&(provider_id.clone(), quota_id.clone()))
+                .and_then(|segments| segments.last())
+                .and_then(|seg| {
+                    let cur_reset_secs = parse_rfc3339_secs(current_resets_at.as_deref())?;
+                    let seg_resets_at = seg
+                        .iter()
+                        .rev()
+                        .find_map(|o| o.resets_at.clone())
+                        .filter(|r| !r.trim().is_empty())?;
+                    let seg_reset_secs = parse_rfc3339_secs(Some(seg_resets_at.as_str()))?;
+                    if (seg_reset_secs - cur_reset_secs).abs() > RESETS_JITTER_SECONDS {
+                        return None;
+                    }
+                    let first = seg.first()?;
+                    let last = seg.last()?;
+                    let cycle_start_ms = (period_seconds > 0)
+                        .then(|| cur_reset_secs.saturating_sub(period_seconds as i64) * 1000);
+                    let span_start_ms = if first.used_percent <= 0.01 {
+                        first.observed_at_ms
+                    } else {
+                        let cs = cycle_start_ms?;
+                        if first.observed_at_ms > cs + 900_000
+                            || first.used_percent > pool_step.max(2.0)
+                        {
+                            return None;
+                        }
+                        cs.min(first.observed_at_ms)
+                    };
+                    if (last.used_percent - pct).abs() > 0.5 {
+                        return None;
+                    }
+                    if cleared_before_ms.is_some_and(|clear_ms| clear_ms >= span_start_ms)
+                        || retention_cutoff_ms.is_some_and(|cutoff_ms| cutoff_ms > span_start_ms)
+                    {
+                        return None;
+                    }
+                    let span_end_ms = snapshot
+                        .as_ref()
+                        .map(|s| s.refreshed_at.timestamp_millis())
+                        .unwrap_or(last.observed_at_ms)
+                        .max(last.observed_at_ms);
+                    let check = build_estimate_sample(
+                        0,
+                        &provider_id,
+                        &family_id,
+                        &display_name,
+                        &quota_id,
+                        &quota_label,
+                        plan.clone(),
+                        current_resets_at.clone(),
+                        true,
+                        period_seconds,
+                        span_start_ms,
+                        span_end_ms,
+                        0.0,
+                        pct,
+                        pct.max(1.0),
+                        pool_step,
+                        &all_events,
+                        &timeline_by_family,
+                        registry,
+                    );
+                    let has_coverage_defect = check.low_confidence_reasons.iter().any(|reason| {
+                        matches!(
+                            reason.as_str(),
+                            "missing_reset_anchor"
+                                | "ambiguous_quota_scope"
+                                | "coarse_daily_log"
+                                | "inferred_time_span"
+                                | "unattributed_gap"
+                                | "no_local_usage"
+                        )
+                    });
+                    (!has_coverage_defect).then_some(check.attributed_cost_usd)
+                }),
+            None => None,
+        };
 
         all_samples.extend(pool_samples);
 
@@ -361,6 +445,7 @@ pub fn execute_capacity_analytics_query(
             quota_label,
             plan,
             current_used_percent,
+            current_cycle_cost_usd,
             current_resets_at,
             period_seconds,
             quantization_step_percent: pool_step,

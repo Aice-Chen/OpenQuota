@@ -5,95 +5,61 @@
     beginPanelResize,
     dismissMainWindow,
     getBootstrapState,
-    getLogPath,
     getPanelHeightMode,
     getPanelResizeEdge,
     lockPanelResizeAxis,
     onCatalogState,
-    onOpenScreen,
     onMainWindowHidden,
     onMainWindowMoved,
+    onOpenScreen,
     onPanelHeightModeChanged,
     onSettingsState,
     onUpdateProgress,
     onUsageState,
+    openDashboardWindow,
     openProviderLink as openProviderLinkCommand,
-    openNotificationSettings as openSystemNotificationSettings,
-    openLogFolder as openSystemLogFolder,
     quitApplication,
     refreshProviderUsage,
     refreshUsage,
-    requestNotificationPermission,
-    resetAllSettings as resetAllSettingsCommand,
-    resetCustomization as resetCustomizationCommand,
-    resetProviderCustomization as resetProviderCustomizationCommand,
     setPanelHeightAutomatic,
     setPanelHeightManual,
     type PanelHeightMode,
     type PanelResizeEdge,
   } from './lib/backend';
-  import CustomizeProviderDetail from './lib/CustomizeProviderDetail.svelte';
-  import CustomizeProviderList from './lib/CustomizeProviderList.svelte';
-  import ConfirmationSheet from './lib/ConfirmationSheet.svelte';
   import { restoreCustomization } from './lib/customizationHistory';
   import Dashboard from './lib/Dashboard.svelte';
   import Icon from './lib/Icon.svelte';
   import { i18n, t } from './lib/i18n.svelte';
   import { createListenerRegistry } from './lib/listenerRegistry';
   import { emptyProviderCatalog, ProviderCatalogIndex } from './lib/metrics';
-  import { springMotion } from './lib/motion';
   import OpenQuotaMark from './lib/OpenQuotaMark.svelte';
-  import { horizontalPageTransition, shouldSlideBetweenScreens } from './lib/pageTransition';
-  import { desktopPlatform, shortcutLabels } from './lib/platform';
+  import { desktopPlatform } from './lib/platform';
   import { accountCustomName, withAccountName, withProviderName } from './lib/providerNames';
   import RenameProviderSheet from './lib/RenameProviderSheet.svelte';
-  import {
-    buildProviderShareRows,
-    renderProviderShareCard,
-    renderTotalSpendShareCard,
-  } from './lib/shareCard';
-  import SettingsScreen from './lib/SettingsScreen.svelte';
   import { SettingsController } from './lib/settingsController.svelte';
-  import type { SpendProjection } from './lib/totalSpend';
-  import type { AppSettings, BootstrapState, UsageViewState } from './lib/types';
+  import type { AppSettings, DashboardSection, UsageViewState } from './lib/types';
   import { nextUpdateLabel, UpdateController } from './lib/updateController.svelte';
   import { automaticUpdateDelay, UPDATE_CHECK_INTERVAL_MS } from './lib/updateSchedule';
-  import { createWindowController, type AppScreen } from './lib/windowController';
+  import { createWindowController } from './lib/windowController';
 
-  type Screen = AppScreen;
-  const appVersion = import.meta.env.APP_VERSION;
   const emptyView: UsageViewState = { providers: {} };
 
   let viewState = $state<UsageViewState>(emptyView);
   let catalog = $state<ProviderCatalogIndex>(emptyProviderCatalog);
-  let screen = $state<Screen>('dashboard');
   let now = $state(Date.now());
   let settingsError = $state<string | null>(null);
   let automaticUpdatesReady = $state(false);
   let systemReducedMotion = $state(false);
-  let slideDirection = $state(1);
-  let slidePageTransition = $state(true);
   let customizationHistory = $state<AppSettings[]>([]);
   let customizationGestureStart: AppSettings | null = null;
   let reordering = $state(false);
   let confirmationMessage = $state<string | null>(null);
-  let resetConfirmationOpen = $state(false);
-  let settingsResetConfirmationOpen = $state(false);
-  let resettingCustomization = $state(false);
-  let resettingAllSettings = $state(false);
-  let resettingProviderId = $state<string | null>(null);
-  let showAbout = $state(false);
-  let aboutTrigger: HTMLElement | null = null;
-  let aboutCloseButton = $state<HTMLButtonElement>();
-  let shareMenuOpen = $state(false);
-  let optionsMenuElement = $state<HTMLDetailsElement>();
-  let shareMenuElement = $state<HTMLDetailsElement>();
-  let shareTimer: ReturnType<typeof setTimeout> | undefined;
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
   const providerStates = $derived(Object.values(viewState.providers));
   const anyRefreshing = $derived(providerStates.some((state) => state.refreshing));
   const lastFullRefresh = $derived(viewState.lastFullRefreshAt ?? undefined);
   const platform = desktopPlatform();
-  const shortcuts = shortcutLabels(platform);
   const settingsController = new SettingsController((message) => (settingsError = message));
   const settingsState = $derived(settingsController.state);
   const reducedMotion = $derived(
@@ -126,8 +92,9 @@
   let lastResizeGripPointerAt = Number.NEGATIVE_INFINITY;
   let lastResizeGripHeight = 0;
   let panelResizeOperation: Promise<void> | null = null;
+
   const windowController = createWindowController({
-    screen: () => screen,
+    screen: () => 'dashboard',
     refreshing: () => anyRefreshing,
     reordering: () => reordering,
     automatic: () => panelHeightMode === 'automatic',
@@ -184,48 +151,27 @@
 
   function closeMainWindow() {
     resetTransientUi();
-    navigate('dashboard', false);
     void dismissMainWindow();
   }
+
   function resetTransientUi() {
-    closeOptionsMenu();
-    showAbout = false;
-    resetConfirmationOpen = false;
-    settingsResetConfirmationOpen = false;
     renameCard = null;
-    resettingCustomization = false;
-    resettingAllSettings = false;
-    resettingProviderId = null;
     confirmationMessage = null;
     const content = document.querySelector<HTMLElement>('.content');
     if (content && typeof content.scrollTo === 'function') content.scrollTo({ top: 0 });
     else if (content) content.scrollTop = 0;
   }
+
   function quitApp() {
     void quitApplication();
   }
-  function screenRank(value: Screen) {
-    if (value.startsWith('provider:')) return 2;
-    return value === 'dashboard' ? 0 : 1;
+
+  function openDesktopDashboard(section: DashboardSection = 'quotas') {
+    void openDashboardWindow(section).catch(() => {
+      settingsError = t('error.backendUnavailable');
+    });
   }
-  function navigate(next: Screen, animate = true) {
-    if (next === screen) return;
-    slidePageTransition = animate && shouldSlideBetweenScreens(screen, next);
-    slideDirection = screenRank(next) >= screenRank(screen) ? 1 : -1;
-    screen = next;
-    requestImmediateWindowFit();
-  }
-  async function openProviderCustomization(providerId: string, focusBack = false) {
-    navigate(`provider:${providerId}`);
-    if (!focusBack) return;
-    await tick();
-    document.querySelector<HTMLButtonElement>('.screen-header > button:first-child')?.focus();
-  }
-  function back() {
-    if (screen.startsWith('provider:')) navigate('customize');
-    else if (screen !== 'dashboard') navigate('dashboard');
-    else closeMainWindow();
-  }
+
   function saveSettings(next: AppSettings) {
     settingsError = null;
     const current = settingsState?.settings;
@@ -250,8 +196,7 @@
       providerStructureChanged;
     if (dashboardLayoutChanged) {
       windowController.invalidateDashboardHeight();
-      if (screen === 'dashboard') beginContentMorph();
-      else requestImmediateWindowFit();
+      beginContentMorph();
     }
     const standaloneChanged = !settingsState?.trayAvailable && windowModeChanged;
     if (standaloneChanged || panelWidthChanged) beginContentMorph();
@@ -283,27 +228,13 @@
   function cloneSettings(value: AppSettings): AppSettings {
     return JSON.parse(JSON.stringify(value)) as AppSettings;
   }
+
   function showConfirmation(message: string) {
     confirmationMessage = message;
-    if (shareTimer) clearTimeout(shareTimer);
-    shareTimer = setTimeout(() => (confirmationMessage = null), 1800);
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (confirmationMessage = null), 1800);
   }
-  function applyAccountBootstrap(bootstrap: BootstrapState) {
-    catalog = new ProviderCatalogIndex(bootstrap.catalog);
-    viewState = bootstrap.usage;
-    settingsController.acceptExternalState(bootstrap.settings);
-    scheduleWindowFit();
-  }
-  function handleAccountAdded(bootstrap: BootstrapState) {
-    applyAccountBootstrap(bootstrap);
-    showConfirmation(t('accounts.addedToast'));
-  }
-  function handleAccountRemoved(bootstrap: BootstrapState, removedId: string) {
-    applyAccountBootstrap(bootstrap);
-    const stillExists = bootstrap.catalog.providers.some((item) => item.id === removedId);
-    if (screen === `provider:${removedId}` && !stillExists) navigate('customize');
-    showConfirmation(t('accounts.removedToast'));
-  }
+
   function saveCustomization(next: AppSettings) {
     const current = settingsState;
     if (!current) return;
@@ -315,6 +246,7 @@
     customizationHistory = [...customizationHistory.slice(-19), cloneSettings(current.settings)];
     saveSettings(next);
   }
+
   function openRenameProvider(providerId: string) {
     const current = settingsState;
     if (!current) return;
@@ -324,6 +256,7 @@
       initialValue: current.settings.providerNames[providerId] ?? '',
     };
   }
+
   function openRenameAccount(accountId: string) {
     const current = settingsState;
     if (!current) return;
@@ -333,6 +266,7 @@
       initialValue: accountCustomName(current.settings, accountId),
     };
   }
+
   async function closeRenameProvider() {
     const target = renameCard;
     renameCard = null;
@@ -343,6 +277,7 @@
     );
     provider?.querySelector<HTMLElement>('[data-reorder-touch-handle]')?.focus();
   }
+
   function renameProvider(name: string) {
     const current = settingsState;
     if (!current || !renameCard) return;
@@ -353,6 +288,7 @@
     if (changed !== current.settings) saveSettings(changed);
     void closeRenameProvider();
   }
+
   function beginCustomizationGesture() {
     if (!settingsState) return;
     if (!customizationGestureStart) {
@@ -362,6 +298,7 @@
     reordering = true;
     scheduleWindowFit();
   }
+
   function endCustomizationGesture(moved: boolean, cancelled = false) {
     const current = settingsState;
     if (!current) {
@@ -380,6 +317,7 @@
     settingsController.endDraft();
     queueMicrotask(scheduleWindowFit);
   }
+
   function undoCustomization() {
     const current = settingsState;
     const previous = customizationHistory.at(-1);
@@ -387,6 +325,7 @@
     customizationHistory = customizationHistory.slice(0, -1);
     saveSettings(restoreCustomization(current.settings, previous));
   }
+
   async function refresh() {
     if (anyRefreshing) return;
     viewState = {
@@ -413,6 +352,7 @@
       settingsError = t('error.refreshFailed');
     }
   }
+
   async function refreshProvider(providerId: string) {
     const current = viewState.providers[providerId];
     if (!current || current.refreshing) return;
@@ -439,181 +379,11 @@
       settingsError = t('error.providerRefreshFailed', { name: providerDisplayName(providerId) });
     }
   }
+
   function openProviderLink(providerId: string, linkIndex: number) {
     void openProviderLinkCommand(providerId, linkIndex).catch(() => {});
   }
-  function requestCustomizationReset() {
-    resetConfirmationOpen = true;
-  }
-  async function confirmCustomizationReset() {
-    const current = settingsState;
-    if (!current || resettingCustomization) return;
-    resettingCustomization = true;
-    const previous = cloneSettings(current.settings);
-    try {
-      await settingsController.runMutation((expectedSettingsRevision, expectedAccountRevision) =>
-        resetCustomizationCommand(expectedSettingsRevision, expectedAccountRevision),
-      );
-      customizationHistory = [...customizationHistory.slice(-19), previous];
-    } catch {
-      settingsError = t('error.customizationResetFailed');
-    } finally {
-      resettingCustomization = false;
-      resetConfirmationOpen = false;
-    }
-  }
-  async function resetProviderCustomization(providerId: string) {
-    const current = settingsState;
-    if (!current || resettingProviderId) return;
-    const provider = current.settings.providers.find((item) => item.id === providerId);
-    if (!provider) return;
-    const previous = cloneSettings(current.settings);
-    resettingProviderId = providerId;
-    try {
-      await settingsController.runMutation((expectedSettingsRevision, expectedAccountRevision) =>
-        resetProviderCustomizationCommand(
-          providerId,
-          expectedSettingsRevision,
-          expectedAccountRevision,
-        ),
-      );
-      customizationHistory = [...customizationHistory.slice(-19), previous];
-    } catch {
-      settingsError = t('error.providerResetFailed', { name: providerDisplayName(providerId) });
-    } finally {
-      resettingProviderId = null;
-    }
-  }
-  async function confirmAllSettingsReset() {
-    if (!settingsState || resettingAllSettings) return;
-    const windowModeChanged = settingsState.settings.windowMode !== 'popup';
-    if (windowModeChanged) beginContentMorph();
-    resettingAllSettings = true;
-    try {
-      await panelHeightModeMutation;
-      await settingsController.runMutation((expectedSettingsRevision, expectedAccountRevision) =>
-        resetAllSettingsCommand(expectedSettingsRevision, expectedAccountRevision),
-      );
-      customizationHistory = [];
-      updatePanelHeightMode();
-      updatePanelResizeEdge();
-      settingsError = null;
-      showConfirmation(t('toast.allSettingsRestored'));
-    } catch {
-      settingsError = t('error.settingsResetFailed');
-      updatePanelHeightMode();
-    } finally {
-      resettingAllSettings = false;
-      settingsResetConfirmationOpen = false;
-    }
-  }
-  async function copyCanvas(canvas: HTMLCanvasElement, fallback: string) {
-    const blob = await new Promise<Blob>((resolve, reject) =>
-      canvas.toBlob(
-        (value) => (value ? resolve(value) : reject(new Error('PNG unavailable'))),
-        'image/png',
-      ),
-    );
-    if (typeof ClipboardItem !== 'undefined' && navigator.clipboard.write) {
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-    } else {
-      await navigator.clipboard.writeText(fallback);
-    }
-    showConfirmation(t('toast.copiedToClipboard'));
-  }
-  async function shareProvider(providerId: string, accountProviderId?: string) {
-    const current = settingsState;
-    if (!current) return;
-    const card = document.querySelector<HTMLElement>(`[data-provider-id="${providerId}"]`);
-    if (!card) return;
-    const targetId = accountProviderId ?? providerId;
-    const rawSnapshot = viewState.providers[targetId]?.snapshot;
-    const canonicalSnapshot = viewState.providers[providerId]?.snapshot;
-    const provider =
-      rawSnapshot && targetId !== providerId && canonicalSnapshot
-        ? {
-            ...rawSnapshot,
-            usage:
-              rawSnapshot.usage.today ||
-              rawSnapshot.usage.yesterday ||
-              rawSnapshot.usage.last30Days ||
-              rawSnapshot.usage.daily.length > 0
-                ? rawSnapshot.usage
-                : canonicalSnapshot.usage,
-          }
-        : rawSnapshot;
-    const layout = current.settings.providers.find((item) => item.id === providerId);
-    if (!provider || !layout) return;
-    const snapshot = [providerDisplayName(providerId), card.innerText.trim()].join('\n');
-    try {
-      const rows = buildProviderShareRows(catalog, provider, layout, current.settings, now);
-      const canvas = renderProviderShareCard(catalog, {
-        providerId,
-        providerNames: current.settings.providerNames,
-        plan: provider.plan,
-        rows,
-      });
-      await copyCanvas(canvas, snapshot);
-    } catch {
-      settingsError = t('error.providerScreenshotFailed');
-    }
-  }
-  async function shareTotalSpend(projection: SpendProjection) {
-    const current = settingsState;
-    if (!current) return false;
-    const card = document.querySelector<HTMLElement>('[data-total-spend]');
-    if (!card) return false;
-    try {
-      const canvas = renderTotalSpendShareCard(catalog, {
-        projection,
-        providerNames: current.settings.providerNames,
-        metric: current.settings.totalSpendMetric,
-        period: current.settings.totalSpendPeriod,
-      });
-      await copyCanvas(canvas, card.innerText.trim());
-      return true;
-    } catch {
-      settingsError = t('error.totalSpendScreenshotFailed');
-      return false;
-    }
-  }
-  async function copyLogPath() {
-    const path = await getLogPath();
-    await navigator.clipboard.writeText(path);
-    showConfirmation(t('toast.logPathCopied'));
-  }
-  async function openLogFolder() {
-    await openSystemLogFolder();
-  }
-  function topBarTitle() {
-    if (screen.startsWith('provider:')) return providerDisplayName(screen.slice(9));
-    return screen === 'settings' ? t('common.settings') : t('common.customize');
-  }
-  async function openAbout() {
-    aboutTrigger = optionsMenuElement?.querySelector<HTMLElement>(':scope > summary') ?? null;
-    showAbout = true;
-    await tick();
-    aboutCloseButton?.focus();
-  }
-  async function closeAbout() {
-    showAbout = false;
-    await tick();
-    aboutTrigger?.focus();
-    aboutTrigger = null;
-  }
-  function closeAboutFromBackdrop(event: MouseEvent) {
-    if (event.target === event.currentTarget) void closeAbout();
-  }
-  function handleAboutKeydown(event: KeyboardEvent) {
-    event.stopPropagation();
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      void closeAbout();
-    } else if (event.key === 'Tab') {
-      event.preventDefault();
-      aboutCloseButton?.focus();
-    }
-  }
+
   function ownsEnterKey(target: EventTarget | null) {
     if (!(target instanceof Element)) return false;
     return (
@@ -622,35 +392,21 @@
       ) !== null
     );
   }
-  function handleOptionsKey(event: KeyboardEvent) {
-    const menu = (event.currentTarget as HTMLElement).closest<HTMLDetailsElement>(
-      'details.options-menu',
-    );
-    if (!menu) return;
-    if (event.key !== 'Escape' || !menu.open) return;
-    event.preventDefault();
-    event.stopPropagation();
-    closeOptionsMenu(true);
-  }
-  function closeOptionsMenu(restoreFocus = false) {
-    if (shareMenuElement?.open) shareMenuElement.open = false;
-    shareMenuOpen = false;
-    if (!optionsMenuElement?.open) return;
-    optionsMenuElement.open = false;
-    if (restoreFocus) optionsMenuElement.querySelector<HTMLElement>('summary')?.focus();
-  }
+
   let pendingPinnedDragCleanup: (() => void) | null = null;
   function clearPendingPinnedDrag() {
     pendingPinnedDragCleanup?.();
     pendingPinnedDragCleanup = null;
   }
+
   function isInteractiveWindowDragTarget(target: Element) {
     return (
       target.closest(
-        'button, a, input, select, textarea, summary, label, [role="button"], [role="tab"], [role="combobox"], [role="option"], [role="menuitem"], [role="separator"], [data-reorder-handle], [data-reorder-touch-handle], .provider-header--expandable, .options-menu[open], .about-card, .sheet-card',
+        'button, a, input, select, textarea, summary, label, [role="button"], [role="tab"], [role="combobox"], [role="option"], [role="menuitem"], [role="separator"], [data-reorder-handle], [data-reorder-touch-handle], .provider-header--expandable, .sheet-card',
       ) !== null
     );
   }
+
   function startNativeWindowDrag(event?: Event) {
     if (!('__TAURI_INTERNALS__' in window)) return;
     event?.preventDefault();
@@ -662,6 +418,7 @@
       })
       .catch(() => (settingsError = t('error.windowMoveFailed')));
   }
+
   function handleWindowPointerDown(event: PointerEvent) {
     clearPendingPinnedDrag();
     if (
@@ -702,20 +459,15 @@
         };
       }
     }
-    if (
-      optionsMenuElement?.open &&
-      event.target instanceof Node &&
-      !optionsMenuElement.contains(event.target)
-    ) {
-      closeOptionsMenu();
-    }
   }
+
   function updatePanelResizeEdge() {
     if (!('__TAURI_INTERNALS__' in window)) return;
     void getPanelResizeEdge()
       .then((edge) => (resizeEdge = edge))
       .catch(() => undefined);
   }
+
   function updatePanelHeightMode(forceFitIfAutomatic = false) {
     if (!('__TAURI_INTERNALS__' in window)) return;
     const request = ++panelHeightModeRequest;
@@ -730,10 +482,12 @@
       })
       .catch(() => undefined);
   }
+
   function acceptPanelHeightMode(mode: PanelHeightMode) {
     panelHeightModeRequest += 1;
     panelHeightMode = mode;
   }
+
   function handlePanelResizePointerDown(event: PointerEvent) {
     if (event.button !== 0) return;
     event.preventDefault();
@@ -758,9 +512,6 @@
         await panelHeightModeMutation;
         const edge = await beginPanelResize();
         resizeEdge = edge;
-        // TODO(macOS): Tao 0.35 reports native resize dragging as unsupported and Tauri currently
-        // swallows that runtime error. Re-test after Tauri/Tao upgrades; add an AppKit fallback if
-        // upstream support is still unavailable.
         await getCurrentWindow().startResizeDragging(edge === 'top' ? 'North' : 'South');
       } catch {
         settingsError = t('error.panelResizeFailed');
@@ -774,10 +525,12 @@
       if (panelResizeOperation === operation) panelResizeOperation = null;
     });
   }
+
   function handleFloatingWindowPointerDown(event: PointerEvent) {
     if (event.button !== 0) return;
     startNativeWindowDrag(event);
   }
+
   async function changePanelHeightMode(mode: PanelHeightMode) {
     if (!('__TAURI_INTERNALS__' in window)) return;
     const request = ++panelHeightModeRequest;
@@ -794,22 +547,7 @@
       updatePanelHeightMode();
     }
   }
-  async function requestNotifications() {
-    if (!settingsState) return;
-    try {
-      const permissionState = await requestNotificationPermission();
-      settingsController.acceptExternalState(permissionState);
-    } catch {
-      settingsError = t('error.notificationPermissionFailed');
-    }
-  }
-  async function openNotificationSettings() {
-    try {
-      await openSystemNotificationSettings();
-    } catch {
-      settingsError = t('error.notificationSettingsFailed');
-    }
-  }
+
   async function checkForUpdates(manual = false) {
     if (!settingsState) return;
     await updates.check(
@@ -850,9 +588,7 @@
     const observePanelParts = () => {
       resizeObserver?.disconnect();
       document
-        .querySelectorAll<HTMLElement>(
-          '.floating-chrome, .screen-page, .screen-header, .footer, .notice',
-        )
+        .querySelectorAll<HTMLElement>('.floating-chrome, .screen-page, .footer, .notice')
         .forEach((element) => resizeObserver?.observe(element));
       scheduleWindowFit();
     };
@@ -861,21 +597,18 @@
       mutationObserver.observe(popover, { childList: true, subtree: true, characterData: true });
     }
     observePanelParts();
+
     const handleKeydown = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing) return;
       if (event.key === 'Escape') {
         event.preventDefault();
-        if (showAbout) {
-          void closeAbout();
-          return;
-        }
-        back();
-      } else if (event.key === 'Enter' && screen === 'dashboard' && !ownsEnterKey(event.target)) {
+        closeMainWindow();
+      } else if (event.key === 'Enter' && !ownsEnterKey(event.target)) {
         event.preventDefault();
-        navigate('customize');
+        openDesktopDashboard('services');
       } else if ((event.ctrlKey || event.metaKey) && event.key === ',') {
         event.preventDefault();
-        navigate(screen === 'settings' ? 'dashboard' : 'settings');
+        openDesktopDashboard('settings');
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'r') {
         event.preventDefault();
         void refresh();
@@ -911,19 +644,17 @@
     listeners.add(
       onCatalogState((nextCatalog) => {
         catalog = new ProviderCatalogIndex(nextCatalog);
-        if (screen.startsWith('provider:') && !catalog.provider(screen.slice(9))) {
-          navigate('customize');
-        }
         scheduleWindowFit();
       }),
     );
     listeners.add(
-      onOpenScreen((target) => navigate(target === 'settings' ? 'settings' : 'customize')),
+      onOpenScreen((target) => {
+        openDesktopDashboard(target === 'settings' ? 'settings' : 'services');
+      }),
     );
     listeners.add(
       onMainWindowHidden(() => {
         resetTransientUi();
-        navigate('dashboard', false);
       }),
     );
     listeners.add(
@@ -1010,42 +741,7 @@
     </header>
   {/if}
   {#if settingsState}
-    {#if screen !== 'dashboard'}
-      <header class="screen-header app-top-bar">
-        <button
-          type="button"
-          onclick={back}
-          aria-label={t('common.back')}
-          data-tooltip={t('common.back')}
-        >
-          <Icon name="back" size={16} strokeWidth={2.2} />
-        </button>
-        <h1>{topBarTitle()}</h1>
-        {#if screen === 'customize'}
-          <button
-            class="text-button"
-            type="button"
-            onclick={requestCustomizationReset}
-            aria-label={t('app.resetAllCustomizationAria')}
-            data-tooltip={t('app.resetAllCustomization')}
-            ><Icon name="reset" size={15} strokeWidth={2} /></button
-          >
-        {:else if screen.startsWith('provider:')}
-          <button
-            class="text-button"
-            type="button"
-            disabled={resettingProviderId !== null}
-            onclick={() => resetProviderCustomization(screen.slice(9))}
-            aria-label={t('app.resetProvider', { name: topBarTitle() })}
-            data-tooltip={t('app.resetProvider', { name: topBarTitle() })}
-            ><Icon name="reset" size={15} strokeWidth={2} /></button
-          >
-        {:else}
-          <span></span>
-        {/if}
-      </header>
-    {/if}
-    <div class="content" class:content--chrome={screen !== 'dashboard'}>
+    <div class="content">
       {#if settingsError}<div class="ui-callout ui-callout--error app-top-alert" role="alert">
           <span class="ui-callout__icon" aria-hidden="true"
             ><Icon name="alert-circle" size={14} strokeWidth={2} /></span
@@ -1053,261 +749,110 @@
           <span class="ui-callout__body"><strong>{settingsError}</strong></span>
         </div>{/if}
       <div class="screen-stage">
-        {#key screen}
-          <div
-            class="screen-page"
-            data-screen={screen}
-            in:horizontalPageTransition={{
-              direction: slideDirection,
-              ...springMotion(reducedMotion || !slidePageTransition),
-            }}
-            out:horizontalPageTransition={{
-              direction: -slideDirection,
-              ...springMotion(reducedMotion || !slidePageTransition),
-            }}
-          >
-            {#if screen === 'dashboard'}
-              <Dashboard
-                {viewState}
-                {catalog}
-                renamableProviderIds={settingsState.renamableProviderIds}
-                settings={settingsState.settings}
-                {now}
-                onSettingsChange={saveSettings}
-                onCustomizationChange={saveCustomization}
-                onReorderStart={beginCustomizationGesture}
-                onReorderEnd={endCustomizationGesture}
-                onCustomize={() => navigate('customize')}
-                onOpenProviderCustomize={(id) => void openProviderCustomization(id, true)}
-                onRenameProvider={openRenameProvider}
-                onRenameAccount={openRenameAccount}
-                onShare={shareProvider}
-                onShareTotal={shareTotalSpend}
-                onRefresh={refreshProvider}
-                onOpenProviderLink={openProviderLink}
-                onContentMorph={beginContentMorph}
-                {reducedMotion}
-                updateStatus={updates.status}
-                installingUpdate={updates.installing}
-                updateProgress={updates.progress}
-                updateError={updates.error}
-                onInstallUpdate={() => updates.install()}
-                onOpenUpdatePage={() => updates.openDownloadPage()}
-              />
-            {:else if screen === 'settings'}
-              <SettingsScreen
-                settingsView={settingsState}
-                {platform}
-                {panelHeightMode}
-                onChange={saveSettings}
-                onPanelHeightModeChange={(mode) => void changePanelHeightMode(mode)}
-                onRequestNotifications={requestNotifications}
-                onOpenNotificationSettings={openNotificationSettings}
-                updateError={updates.error}
-                checkingUpdate={updates.checking}
-                onCheckForUpdates={() => void checkForUpdates(true)}
-                onCustomize={() => navigate('customize')}
-                onCopyLogPath={copyLogPath}
-                onOpenLogFolder={openLogFolder}
-                onResetAllSettings={() => (settingsResetConfirmationOpen = true)}
-              />
-            {:else if screen === 'customize'}
-              <CustomizeProviderList
-                settings={settingsState.settings}
-                {catalog}
-                onOpen={(id) => void openProviderCustomization(id)}
-                onChange={saveCustomization}
-                onReorderStart={beginCustomizationGesture}
-                onReorderEnd={endCustomizationGesture}
-                onSettings={() => navigate('settings')}
-                {reducedMotion}
-              />
-            {:else if screen.startsWith('provider:')}
-              <CustomizeProviderDetail
-                settings={settingsState.settings}
-                providerId={screen.slice(9)}
-                {catalog}
-                {viewState}
-                renamableProviderIds={settingsState.renamableProviderIds}
-                onChange={saveCustomization}
-                onNameChange={saveSettings}
-                onRenameAccount={openRenameAccount}
-                onAccountAdded={handleAccountAdded}
-                onAccountRemoved={handleAccountRemoved}
-                onReorderStart={beginCustomizationGesture}
-                onReorderEnd={endCustomizationGesture}
-                {reducedMotion}
-              />
-            {/if}
-          </div>
-        {/key}
+        <div class="screen-page" data-screen="dashboard">
+          <Dashboard
+            {viewState}
+            {catalog}
+            renamableProviderIds={settingsState.renamableProviderIds}
+            settings={settingsState.settings}
+            {now}
+            onSettingsChange={saveSettings}
+            onCustomizationChange={saveCustomization}
+            onReorderStart={beginCustomizationGesture}
+            onReorderEnd={endCustomizationGesture}
+            onCustomize={() => openDesktopDashboard('services')}
+            onOpenProviderCustomize={(id) => openDesktopDashboard(`services:${id}`)}
+            onRenameProvider={openRenameProvider}
+            onRenameAccount={openRenameAccount}
+            onRefresh={refreshProvider}
+            onOpenProviderLink={openProviderLink}
+            onContentMorph={beginContentMorph}
+            {reducedMotion}
+            updateStatus={updates.status}
+            installingUpdate={updates.installing}
+            updateProgress={updates.progress}
+            updateError={updates.error}
+            onInstallUpdate={() => updates.install()}
+            onOpenUpdatePage={() => updates.openDownloadPage()}
+          />
+        </div>
       </div>
     </div>
 
-    {#if screen === 'dashboard' || screen === 'settings'}
-      <footer class="footer">
-        <button
-          class="identity"
-          type="button"
-          onclick={refresh}
-          disabled={anyRefreshing}
-          aria-label={t('app.refreshAllUsage')}
+    <footer class="footer">
+      <button
+        class="identity"
+        class:identity--refreshing={anyRefreshing}
+        type="button"
+        onclick={refresh}
+        disabled={anyRefreshing}
+        aria-label={t('app.refreshAllUsage')}
+      >
+        <Icon name="refresh" size={13} strokeWidth={2} />
+        <span
+          >{anyRefreshing
+            ? t('app.updating')
+            : nextUpdateLabel(
+                lastFullRefresh,
+                now,
+                settingsState.settings.refreshIntervalSeconds,
+              )}</span
         >
-          <span>OpenQuota {appVersion}</span><small
-            >{anyRefreshing
-              ? t('app.updating')
-              : nextUpdateLabel(
-                  lastFullRefresh,
-                  now,
-                  settingsState.settings.refreshIntervalSeconds,
-                )}</small
+      </button>
+      <div class="footer-actions">
+        {#if panelHeightMode === 'manual'}
+          <button
+            class="window-mode-toggle window-mode-toggle--auto-height"
+            type="button"
+            aria-label={t('app.restoreAutomaticHeight')}
+            data-tooltip={t('app.restoreAutomaticHeight')}
+            onclick={() => void changePanelHeightMode('automatic')}
           >
-        </button>
-        {#if screen === 'dashboard'}
-          <div class="footer-actions">
-            {#if panelHeightMode === 'manual'}
-              <button
-                class="window-mode-toggle window-mode-toggle--auto-height"
-                type="button"
-                aria-label={t('app.restoreAutomaticHeight')}
-                data-tooltip={t('app.restoreAutomaticHeight')}
-                onclick={() => void changePanelHeightMode('automatic')}
-              >
-                <Icon name="auto-height" size={14} strokeWidth={1.9} />
-              </button>
-            {/if}
-            {#if settingsState.trayAvailable}
-              {#if platform === 'windows'}
-                <button
-                  class="window-mode-toggle"
-                  class:window-mode-toggle--active={miniHubEnabled}
-                  type="button"
-                  aria-label={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
-                  aria-pressed={miniHubEnabled}
-                  data-tooltip={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
-                  onclick={toggleMiniHub}
-                >
-                  <Icon name="minihub" size={14} strokeWidth={1.9} />
-                </button>
-              {/if}
-              <button
-                class="window-mode-toggle"
-                class:window-mode-toggle--active={floatingWindow}
-                type="button"
-                aria-label={floatingWindow ? t('app.returnToTrayPopup') : t('app.keepWindowOpen')}
-                aria-pressed={floatingWindow}
-                data-tooltip={floatingWindow ? t('app.returnToTrayPopup') : t('app.keepWindowOpen')}
-                onclick={toggleFloatingWindow}
-              >
-                <Icon name={floatingWindow ? 'pin-filled' : 'pin'} size={14} strokeWidth={1.9} />
-              </button>
-            {/if}
-            <details class="options-menu" bind:this={optionsMenuElement}>
-              <summary aria-label={t('app.openOptions')} onkeydown={handleOptionsKey}
-                ><span>{t('common.options')}</span><Icon
-                  name="chevron-down"
-                  size={11}
-                  strokeWidth={2.2}
-                /></summary
-              >
-              <div
-                class="options-menu__panel"
-                role="menu"
-                aria-label={t('app.optionsMenu')}
-                tabindex="-1"
-                onkeydown={handleOptionsKey}
-                onclick={(event) => {
-                  if (event.target instanceof Element && event.target.closest('button')) {
-                    closeOptionsMenu();
-                  }
-                }}
-              >
-                <button
-                  class="menu-item"
-                  type="button"
-                  aria-label={t('common.customize')}
-                  onclick={() => navigate('customize')}
-                  ><Icon name="sliders" /><span>{t('common.customize')}</span><kbd>↩</kbd></button
-                >
-                <button
-                  class="menu-item"
-                  type="button"
-                  aria-label={t('common.settings')}
-                  onclick={() => navigate('settings')}
-                  ><Icon name="gear" /><span>{t('common.settings')}</span><kbd
-                    >{shortcuts.settings}</kbd
-                  ></button
-                >
-                <hr />
-                <details
-                  bind:this={shareMenuElement}
-                  class="share-menu"
-                  ontoggle={(event) => (shareMenuOpen = event.currentTarget.open)}
-                >
-                  <summary
-                    ><span class="share-menu__direction"
-                      ><Icon name="chevron-left" size={12} /></span
-                    ><span>{t('app.shareScreenshot')}</span></summary
-                  >
-                  <div>
-                    {#if shareMenuOpen}
-                      {#each settingsState.settings.providers.filter((provider) => provider.enabled && catalog.provider(provider.id)) as provider (provider.id)}
-                        <button type="button" onclick={() => shareProvider(provider.id)}
-                          >{providerDisplayName(provider.id)}</button
-                        >
-                      {/each}
-                    {/if}
-                  </div>
-                </details>
-                <button class="menu-item" type="button" onclick={() => void checkForUpdates(true)}
-                  ><Icon name="refresh" /><span>{t('app.checkForUpdates')}</span></button
-                >
-                <hr />
-                <button class="menu-item" type="button" onclick={openAbout}
-                  ><Icon name="about" /><span>{t('app.aboutOpenQuota')}</span></button
-                >
-                <button
-                  class="menu-item menu-item--danger"
-                  type="button"
-                  aria-label={t('app.quitOpenQuota')}
-                  onclick={quitApp}
-                  ><Icon name="power" /><span>{t('app.quitOpenQuota')}</span><kbd
-                    >{shortcuts.quit}</kbd
-                  ></button
-                >
-              </div>
-            </details>
-          </div>
+            <Icon name="auto-height" size={14} strokeWidth={1.9} />
+          </button>
         {/if}
-      </footer>
-    {/if}
+        {#if settingsState.trayAvailable}
+          <button
+            class="window-mode-toggle"
+            class:window-mode-toggle--active={floatingWindow}
+            type="button"
+            aria-label={floatingWindow ? t('app.returnToTrayPopup') : t('app.keepWindowOpen')}
+            aria-pressed={floatingWindow}
+            data-tooltip={floatingWindow ? t('app.returnToTrayPopup') : t('app.keepWindowOpen')}
+            onclick={toggleFloatingWindow}
+          >
+            <Icon name={floatingWindow ? 'pin-filled' : 'pin'} size={14} strokeWidth={1.9} />
+          </button>
+          {#if platform === 'windows'}
+            <button
+              class="window-mode-toggle"
+              class:window-mode-toggle--active={miniHubEnabled}
+              type="button"
+              aria-label={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
+              aria-pressed={miniHubEnabled}
+              data-tooltip={miniHubEnabled ? t('app.disableMiniHub') : t('app.enableMiniHub')}
+              onclick={toggleMiniHub}
+            >
+              <Icon name="minihub" size={14} strokeWidth={1.9} />
+            </button>
+          {/if}
+        {/if}
+        <button
+          class="window-mode-toggle"
+          type="button"
+          aria-label={t('app.openDashboard')}
+          data-tooltip={t('app.openDashboard')}
+          onclick={() => openDesktopDashboard('quotas')}
+        >
+          <Icon name="app-window" size={14} strokeWidth={1.9} />
+        </button>
+      </div>
+    </footer>
 
     {#if confirmationMessage}
       <div class="transient-pill" role="status">
         <Icon name="check" size={15} strokeWidth={2.4} />{confirmationMessage}
       </div>
-    {/if}
-
-    {#if resetConfirmationOpen}
-      <ConfirmationSheet
-        title={t('confirm.resetCustomizationTitle')}
-        message={t('confirm.resetCustomizationMessage')}
-        confirmLabel={t('common.resetAll')}
-        pending={resettingCustomization}
-        onConfirm={() => void confirmCustomizationReset()}
-        onCancel={() => (resetConfirmationOpen = false)}
-      />
-    {/if}
-
-    {#if settingsResetConfirmationOpen}
-      <ConfirmationSheet
-        title={t('confirm.resetSettingsTitle')}
-        message={t('confirm.resetSettingsMessage')}
-        confirmLabel={t('common.resetAll')}
-        pending={resettingAllSettings}
-        onConfirm={() => void confirmAllSettingsReset()}
-        onCancel={() => (settingsResetConfirmationOpen = false)}
-      />
     {/if}
 
     {#if renameCard}
@@ -1317,36 +862,6 @@
         onRename={renameProvider}
         onCancel={() => void closeRenameProvider()}
       />
-    {/if}
-
-    {#if showAbout}
-      <div
-        class="about-backdrop"
-        role="presentation"
-        onclick={closeAboutFromBackdrop}
-        onkeydown={handleAboutKeydown}
-      >
-        <div
-          class="about-card"
-          role="dialog"
-          tabindex="-1"
-          aria-modal="true"
-          aria-label={t('app.aboutOpenQuota')}
-        >
-          <button
-            bind:this={aboutCloseButton}
-            class="about-card__close"
-            type="button"
-            aria-label={t('app.closeAbout')}
-            onclick={() => void closeAbout()}
-            ><Icon name="close" size={11} strokeWidth={2.3} /></button
-          >
-          <OpenQuotaMark size={44} />
-          <h1>OpenQuota</h1>
-          <p>{t('app.version', { version: appVersion })}</p>
-          <small>{t('app.tagline')}</small>
-        </div>
-      </div>
     {/if}
   {:else}
     <div class="content">
@@ -1380,6 +895,8 @@
       display: flex;
       width: 100%;
       height: 100%;
+      min-width: 0;
+      max-width: var(--panel-width, 320px);
       flex-direction: column;
       overflow: hidden;
       color: var(--text);
@@ -1505,7 +1022,7 @@
     .content {
       flex: 1;
       min-height: 0;
-      padding: 14px 14px 12px;
+      padding: 8px 14px 12px;
       overflow-y: auto;
       scrollbar-width: none;
       overflow-x: hidden;
@@ -1516,138 +1033,8 @@
       height: 0;
     }
 
-    .footer {
-      display: flex;
-      flex: 0 0 auto;
-      min-height: 58px;
-      align-items: center;
-      gap: 12px;
-      padding: 10px 14px;
-      border-top: 1px solid var(--separator);
-      background: color-mix(in srgb, var(--tray) 92%, transparent);
-    }
-
-    .identity {
-      display: flex;
-      flex-direction: column;
-      color: var(--secondary);
-      font-size: 10px;
-      line-height: 14px;
-    }
-
-    .identity small {
-      color: var(--tertiary);
-      font: inherit;
-    }
-
-    .options-menu {
-      position: relative;
-    }
-
-    .options-menu > summary {
-      display: grid;
-      width: 30px;
-      height: 30px;
-      border-radius: 50%;
-      color: var(--secondary);
-      cursor: pointer;
-      font-size: 13px;
-      list-style: none;
-      place-items: center;
-    }
-
-    .options-menu > summary::-webkit-details-marker {
-      display: none;
-    }
-
-    .options-menu[open] > summary,
-    .options-menu > summary:hover {
-      color: var(--text);
-      background: var(--button-hover);
-    }
-
-    .options-menu > div {
-      position: absolute;
-      right: 0;
-      bottom: 36px;
-      z-index: 10;
-      width: 130px;
-      padding: 4px;
-      border: 1px solid var(--separator);
-      border-radius: 9px;
-      background: var(--tray);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
-    }
-
-    .options-menu button {
-      width: 100%;
-      padding: 6px 8px;
-      border: 0;
-      border-radius: 6px;
-      color: var(--text);
-      background: none;
-      font-size: 11px;
-      text-align: left;
-    }
-
-    .options-menu button:hover {
-      background: var(--button-hover);
-    }
-
-    .screen-header {
-      display: grid;
-      min-height: 30px;
-      align-items: center;
-      grid-template-columns: 54px 1fr 54px;
-      margin-bottom: 8px;
-    }
-
-    .screen-header h1 {
-      margin: 0;
-      font-size: 13.5px;
-      font-weight: 600;
-      line-height: 18px;
-      text-align: center;
-    }
-
-    .screen-header button {
-      display: inline-grid;
-      width: 28px;
-      height: 28px;
-      padding: 0;
-      border: 0;
-      border-radius: 7px;
-      color: var(--secondary);
-      background: transparent;
-      cursor: pointer;
-      place-items: center;
-    }
-
-    .screen-header .text-button {
-      justify-self: end;
-      color: var(--meter-fill);
-    }
-
-    .screen-header button:hover {
-      background: var(--button-hover);
-    }
-
     :root[data-density='compact'] .content {
       padding: 5px 12px 8px;
-    }
-
-    :root[data-density='compact'] .footer {
-      min-height: 40px;
-      padding: 6px 12px;
-    }
-
-    .content {
-      padding: 8px 14px 12px;
-      scrollbar-width: none;
-    }
-
-    .content--chrome {
-      padding-top: 12px;
     }
 
     .screen-stage {
@@ -1668,49 +1055,70 @@
       transform-origin: 50% 45%;
     }
 
+    .app-top-bar {
+      position: relative;
+      top: auto;
+      z-index: 10;
+      width: 100%;
+      min-height: 44px;
+      flex: 0 0 44px;
+      margin: 0;
+      padding: 0 14px;
+    }
+
     .footer {
+      display: flex;
+      flex: 0 0 auto;
       min-height: 48px;
+      align-items: center;
+      gap: 12px;
       padding: 10px 14px;
       border-top: 0;
       background: var(--tray);
       box-shadow: var(--chrome-edge-shadow-bottom);
     }
 
+    :root[data-density='compact'] .footer {
+      min-height: 40px;
+      padding: 6px 12px;
+    }
+
     .identity {
       display: inline-flex;
-      flex-direction: column;
-      gap: 2px;
-      padding: 0;
+      align-items: center;
+      gap: 6px;
+      margin-left: -5px;
+      padding: 4px 6px;
       border: 0;
+      border-radius: 7px;
       color: var(--secondary);
-      background: none;
+      background: transparent;
       font-size: 11px;
       line-height: 14px;
       text-align: left;
       cursor: pointer;
+      transition:
+        color 120ms ease,
+        background-color 120ms ease;
     }
 
-    .identity > span {
-      color: color-mix(in srgb, var(--text) 88%, var(--secondary));
-      font-size: 11.5px;
-      font-weight: 500;
-      line-height: 14px;
-    }
-
-    .identity__version {
-      color: var(--secondary);
-      font-style: normal;
-      font-weight: 400;
-    }
-
-    .identity > small {
-      font-size: 11px;
-      font-weight: 400;
-      line-height: 14px;
+    .identity:hover:not(:disabled) {
+      color: var(--text);
+      background: var(--button-hover);
     }
 
     .identity:disabled {
       cursor: default;
+    }
+
+    @keyframes tray-refresh-spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    .identity--refreshing .symbol-icon {
+      animation: tray-refresh-spin 720ms linear infinite;
     }
 
     .footer-actions {
@@ -1718,10 +1126,6 @@
       align-items: center;
       gap: 6px;
       margin-left: auto;
-    }
-
-    .footer-actions .options-menu {
-      margin-left: 0;
     }
 
     .window-mode-toggle {
@@ -1766,13 +1170,11 @@
       background: color-mix(in srgb, var(--meter-fill) 18%, transparent);
     }
 
-    .popover--pinned .footer,
-    .popover--pinned .screen-header {
+    .popover--pinned .footer {
       cursor: grab;
     }
 
-    .popover--pinned .footer:active,
-    .popover--pinned .screen-header:active {
+    .popover--pinned .footer:active {
       cursor: grabbing;
     }
 
@@ -1797,197 +1199,6 @@
       transform: translate(-50%, 0) scale(1);
     }
 
-    .options-menu {
-      margin-left: auto;
-    }
-
-    .options-menu > summary {
-      display: flex;
-      width: auto;
-      height: 26px;
-      align-items: center;
-      gap: 4px;
-      padding: 0 9px 0 10px;
-      border: 1px solid var(--separator);
-      border-radius: 8px;
-      color: var(--text);
-      background: color-mix(in srgb, var(--card) 72%, transparent);
-      font-size: 11.5px;
-      font-weight: 500;
-      line-height: 1;
-    }
-
-    .options-menu > summary > span {
-      display: inline-block;
-      line-height: 1;
-    }
-
-    .options-menu > summary i {
-      margin-top: -2px;
-      font-size: 11px;
-      font-style: normal;
-    }
-
-    .options-menu > summary .symbol-icon {
-      transition: transform 160ms ease;
-    }
-
-    .options-menu[open] > summary .symbol-icon {
-      transform: rotate(180deg);
-    }
-
-    .options-menu > div {
-      bottom: 34px;
-      width: 172px;
-      padding: 6px;
-      border: 0;
-      border-radius: 10px;
-      box-shadow: 0 10px 32px rgba(0, 0, 0, 0.28);
-      transform-origin: bottom right;
-      animation: menu-in 180ms ease-out both;
-    }
-
-    .options-menu button {
-      font-size: 11px;
-    }
-
-    .screen-header {
-      position: sticky;
-      top: 0;
-      z-index: 5;
-      min-height: 44px;
-      grid-template-columns: 44px 1fr 44px;
-      margin: 0 -14px 12px;
-      padding: 0 14px;
-      background: color-mix(in srgb, var(--tray) 94%, transparent);
-      box-shadow: var(--chrome-edge-shadow-top);
-      backdrop-filter: blur(18px);
-    }
-
-    .app-top-bar {
-      position: relative;
-      top: auto;
-      z-index: 10;
-      width: 100%;
-      min-height: 44px;
-      flex: 0 0 44px;
-      margin: 0;
-      padding: 0 14px;
-    }
-
-    .screen-header h1 {
-      font-size: 13px;
-      font-weight: 600;
-    }
-
-    .screen-header button:first-child {
-      display: grid;
-      width: 28px;
-      height: 28px;
-      padding: 0;
-      border-radius: 50%;
-      background: var(--button-hover);
-      place-items: center;
-    }
-
-    .screen-header .text-button {
-      width: 28px;
-      height: 28px;
-      overflow: hidden;
-      color: var(--secondary);
-      font-size: inherit;
-    }
-
-    .screen-header .text-button::after {
-      content: none;
-    }
-
-    .options-menu .menu-item,
-    .share-menu > summary {
-      display: flex;
-      width: 100%;
-      min-height: 32px;
-      align-items: center;
-      gap: 8px;
-      padding: 7px 9px;
-      border: 0;
-      border-radius: 6px;
-      color: var(--text);
-      background: transparent;
-      font-size: 11px;
-      text-align: left;
-    }
-
-    .options-menu .menu-item span,
-    .share-menu > summary span {
-      flex: 1;
-    }
-
-    .options-menu kbd {
-      color: var(--tertiary);
-      background: none;
-      font: 10px/1 inherit;
-    }
-
-    .options-menu .menu-item--danger {
-      color: var(--meter-critical);
-    }
-
-    .share-menu {
-      position: relative;
-    }
-
-    .share-menu > summary {
-      cursor: pointer;
-      list-style: none;
-    }
-
-    .share-menu > summary::-webkit-details-marker {
-      display: none;
-    }
-
-    .share-menu > summary .share-menu__direction {
-      display: grid;
-      width: 16px;
-      flex: 0 0 16px;
-      place-items: center;
-    }
-
-    .share-menu > summary .share-menu__direction .symbol-icon {
-      transition: transform 140ms ease;
-    }
-
-    .share-menu[open] > summary .share-menu__direction .symbol-icon {
-      transform: translateX(-2px);
-    }
-
-    .share-menu > div {
-      position: absolute;
-      right: calc(100% - 2px);
-      bottom: -5px;
-      width: 130px;
-      max-width: calc(100vw - 16px);
-      padding: 5px;
-      border: 1px solid var(--separator);
-      border-radius: 9px;
-      background: var(--tray);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
-      transform-origin: bottom right;
-      animation: menu-in 160ms ease-out both;
-    }
-
-    .share-menu button {
-      width: 100%;
-      min-height: 30px;
-      padding: 7px 9px;
-      border: 0;
-      border-radius: 5px;
-      color: var(--text);
-      background: transparent;
-      font-size: 11px;
-      text-align: left;
-    }
-
     .transient-pill {
       position: absolute;
       right: 14px;
@@ -2010,95 +1221,8 @@
       color: #34c759;
     }
 
-    .about-backdrop {
-      position: absolute;
-      z-index: 100;
-      display: grid;
-      border: 0;
-      background: rgba(0, 0, 0, 0.28);
-      inset: 0;
-      place-items: center;
-      backdrop-filter: blur(6px);
-    }
-
-    .about-card {
-      position: relative;
-      display: flex;
-      width: 230px;
-      align-items: center;
-      padding: 24px 20px 20px;
-      border: 1px solid var(--separator);
-      border-radius: 16px;
-      color: var(--text);
-      background: var(--tray);
-      box-shadow: 0 18px 55px rgba(0, 0, 0, 0.35);
-      flex-direction: column;
-      animation: detail-in var(--motion-spring) both;
-    }
-
-    .about-card h1 {
-      margin: 10px 0 2px;
-      font-size: 17px;
-    }
-
-    .about-card p,
-    .about-card small {
-      margin: 0;
-      color: var(--secondary);
-      font-size: 10px;
-      text-align: center;
-    }
-
-    .about-card__close {
-      position: absolute;
-      top: 8px;
-      right: 8px;
-      display: grid;
-      width: 24px;
-      height: 24px;
-      padding: 0;
-      border: 0;
-      border-radius: 50%;
-      color: var(--secondary);
-      background: var(--button-hover);
-      cursor: pointer;
-      place-items: center;
-      transition:
-        color var(--motion-switch),
-        background var(--motion-switch),
-        transform var(--motion-switch);
-    }
-
-    .about-card__close:hover {
-      color: var(--text);
-      background: color-mix(in srgb, var(--text) 14%, transparent);
-    }
-
-    .about-card__close:active {
-      transform: scale(0.92);
-    }
-
-    .about-card__close:focus-visible {
-      outline: 2px solid color-mix(in srgb, var(--meter-fill) 55%, transparent);
-      outline-offset: 1px;
-    }
-
-    :root[data-density='compact'] .content {
-      padding: 5px 12px 8px;
-    }
-
-    :root[data-density='compact'] .content--chrome {
-      padding-top: 10px;
-    }
-
     .app-top-alert {
       margin-bottom: 10px;
-    }
-
-    .popover {
-      width: 100%;
-      min-width: 0;
-      max-width: var(--panel-width, 320px);
     }
   }
 </style>

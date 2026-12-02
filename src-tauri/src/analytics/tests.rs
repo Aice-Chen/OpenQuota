@@ -754,6 +754,18 @@ fn token_analytics_filters_window_presets_metrics_multipliers_and_exports_work()
     assert_eq!(res_7d.summary.subscription_monthly_fee_usd, Some(170.0));
     let expected_mult = res_7d.summary.estimated_cost_usd / 170.0;
     assert!((res_7d.summary.subscription_multiplier.unwrap() - expected_mult).abs() < 1e-12);
+    assert!(res_7d
+        .daily_series
+        .iter()
+        .all(|pt| !pt.by_family.is_empty()));
+    assert!(res_7d
+        .by_account_model
+        .iter()
+        .any(|m| m.account_id == "codex" && m.model == "gpt-5.4"));
+    assert!(!res_7d
+        .by_account_model
+        .iter()
+        .any(|m| m.account_id == "codex" && m.model == "claude-opus-4-6-thinking"));
 
     // 3. Test CSV & JSON export (including RFC-4180 quote/comma escaping on custom account name!).
     let csv_payload = engine
@@ -1106,6 +1118,8 @@ fn capacity_estimator_computes_bounds_quantization_confidence_and_high_confidenc
         .find(|p| p.provider_id == "codex" && p.quota_id == "session")
         .expect("codex session pool");
     assert!((codex_pool.quantization_step_percent - 1.0).abs() < 1e-9);
+    // Codex Cycle 4 started observing at 20% > 0%, so full-cycle cumulative cost is not reported as exact.
+    assert_eq!(codex_pool.current_cycle_cost_usd, None);
     assert_eq!(codex_pool.high_confidence_count, 2);
     assert_eq!(codex_pool.low_confidence_count, 2);
     // Median of High samples ($50.0 and $60.0) = $55.0!
@@ -1144,6 +1158,8 @@ fn capacity_estimator_computes_bounds_quantization_confidence_and_high_confidenc
         .find(|p| p.provider_id == "antigravity" && p.quota_id == "claude")
         .expect("antigravity claude pool");
     assert!((agy_pool.quantization_step_percent - 20.0).abs() < 1e-9);
+    // Antigravity Cycle 2 observed 0% -> 20% -> 60% cleanly, so full-cycle cumulative cost is exact $30.0.
+    assert!((agy_pool.current_cycle_cost_usd.unwrap() - 30.0).abs() < 1e-9);
     assert_eq!(agy_pool.high_confidence_count, 1);
     assert_eq!(agy_pool.low_confidence_count, 1);
     assert_eq!(agy_pool.trend_series.len(), 1);
@@ -3346,4 +3362,116 @@ fn inferred_span_confidence_reset_crossing_endpoint_anchors_and_schema_v3_rebuil
     assert!(claude_sample
         .low_confidence_reasons
         .contains(&"missing_reset_anchor".to_owned()));
+}
+
+#[test]
+fn current_cycle_cost_rejects_post_cycle_start_history_clear_for_isolated_account() {
+    let claude_primary = MockAccountRuntime::new(
+        "claude",
+        "Claude",
+        Some("claude-main-00000000"),
+        false,
+        true,
+        false,
+    );
+    let claude = MockAccountRuntime::new(
+        "claude@abcd1234",
+        "Claude",
+        Some("claude-iso-abcd1234"),
+        true,
+        false,
+        true,
+    );
+    let harness = TestHarness::new(vec![claude_primary, claude]);
+    let engine = harness.engine(CollectorSources::default());
+
+    let t_1000 = Utc.with_ymd_and_hms(2026, 9, 10, 10, 0, 0).unwrap();
+    let t_1005 = t_1000 + Duration::minutes(5);
+    let t_1010 = t_1000 + Duration::minutes(10);
+    let t_1100 = t_1000 + Duration::hours(1);
+    let reset_1500 = t_1000 + Duration::hours(5);
+
+    // User clears analytics history at 10:05 after consuming 1% between 10:00 and 10:05.
+    engine
+        .clear_historical_data_at(t_1005.timestamp_millis())
+        .unwrap();
+
+    // First post-clear observation at 10:10 sees 1.0% (within 15m of 10:00 and <= pool_step),
+    // followed by post-clear isolated usage and 30.0% at 11:00.
+    let observe_iso = |at: chrono::DateTime<Utc>, pct: f64| {
+        let snap = ProviderSnapshot {
+            provider_id: "claude@abcd1234".to_owned(),
+            plan: Some("Max".to_owned()),
+            quotas: vec![QuotaWindow {
+                id: "session".to_owned(),
+                label: "Session".to_owned(),
+                used_percent: pct,
+                resets_at: Some(reset_1500),
+                period_seconds: 18_000,
+                format: QuotaFormat::Percent,
+                used_value: None,
+                limit_value: None,
+                unit: None,
+                estimated: false,
+                source_note: None,
+            }],
+            value_metrics: Vec::new(),
+            status_metrics: Vec::new(),
+            notices: Vec::new(),
+            usage: UsageHistory::default(),
+            warnings: Vec::new(),
+            refreshed_at: at,
+        };
+        record_snapshot_observations(
+            &harness.storage,
+            "claude@abcd1234",
+            Some("claude-iso-abcd1234"),
+            &snap,
+        )
+        .unwrap();
+        harness
+            .storage
+            .save_snapshot_for_identity(&snap, Some("claude-iso-abcd1234"))
+            .unwrap();
+    };
+
+    observe_iso(t_1010, 1.0);
+    harness
+        .storage
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO analytics_usage_events (
+                   event_uid, timestamp_ms, family_id, source_track,
+                   isolated_account_id, isolated_identity_key,
+                   source_key, quota_pool, model, reasoning_effort,
+                   uncached_input_tokens, cache_write_tokens, cache_read_tokens,
+                   output_tokens, reasoning_tokens, turn_count, estimated_cost_usd
+                 ) VALUES (
+                   'ev-post-clear', ?1, 'claude', 'isolated',
+                   'claude@abcd1234', 'claude-iso-abcd1234',
+                   'seed', 'session_weekly', 'claude-sonnet-4-5', 'standard',
+                   100000, 0, 0, 10000, 0, 1, 14.5
+                 )",
+                rusqlite::params![(t_1010 + Duration::minutes(15)).timestamp_millis()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    observe_iso(t_1100, 30.0);
+
+    let cap = engine
+        .query_capacity_analytics_at(
+            &CapacityAnalyticsQuery::default(),
+            t_1100 + Duration::minutes(1),
+        )
+        .unwrap();
+    let pool = cap
+        .pools
+        .iter()
+        .find(|p| p.provider_id == "claude@abcd1234" && p.quota_id == "session")
+        .expect("isolated claude session pool");
+    assert_eq!(
+        pool.current_cycle_cost_usd, None,
+        "post-cycle-start history clear with >0% first observation must not report truncated post-clear cost as full-cycle cost"
+    );
 }

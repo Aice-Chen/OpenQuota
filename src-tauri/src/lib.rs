@@ -70,8 +70,8 @@ use crate::{
     },
     storage::Storage,
     window::{
-        handle_window_event, open_screen, show_main_window, toggle_main_window, PanelResizeSession,
-        MAIN_WINDOW,
+        handle_window_event, show_main_window, spawn_open_dashboard_window, toggle_main_window,
+        PanelResizeSession, MAIN_WINDOW,
     },
 };
 
@@ -201,8 +201,8 @@ fn install_tray(
                 commands::settings::apply_minihub_enabled_from_menu(app_clone, None).await;
             });
         }
-        "customize" => open_screen(app, "customize"),
-        "settings" => open_screen(app, "settings"),
+        "customize" => spawn_open_dashboard_window(app.clone(), Some("services".to_owned())),
+        "settings" => spawn_open_dashboard_window(app.clone(), Some("settings".to_owned())),
         "quit" => {
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
                 window::finish_native_panel_resize(&window);

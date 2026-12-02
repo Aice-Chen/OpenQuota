@@ -1,150 +1,69 @@
 <script lang="ts">
-  import { exportTokenAnalytics, getTokenAnalytics } from '../backend';
+  import { getTokenAnalytics } from '../backend';
   import Icon from '../Icon.svelte';
-  import { t, translateBackendText } from '../i18n.svelte';
+  import { t, translateBackendText, translateMetricLabel } from '../i18n.svelte';
   import type { ProviderCatalogIndex } from '../metrics';
+  import { providerFamily } from '../multiAccount';
   import type {
-    AnalyticsExportFormat,
-    AnalyticsFilterOption,
     AnalyticsTimePreset,
     AppSettings,
     TokenAnalyticsQuery,
     TokenAnalyticsResult,
   } from '../types';
   import {
-    buildTokenChartGeometry,
     formatCompactTokens,
-    formatExactTokens,
-    formatQuotaPoolLabel,
     formatRatePercent,
-    formatReasoningEffortLabel,
     formatUsd,
-    isoDateOffset,
-    triggerExportDownload,
+    type DashboardTooltipData,
+    type DashboardTooltipRow,
   } from './dashboardHelpers';
 
   interface Props {
     catalog: ProviderCatalogIndex;
     settings: AppSettings;
+    preset: AnalyticsTimePreset;
     refreshRevision: number;
+    onHoverTip?: (event: MouseEvent, tip: DashboardTooltipData | null) => void;
+    onLeaveTip?: () => void;
   }
 
-  let { catalog, settings, refreshRevision }: Props = $props();
+  let { catalog, settings, preset, refreshRevision, onHoverTip, onLeaveTip }: Props = $props();
 
-  const PRESETS: AnalyticsTimePreset[] = [
-    'current5h',
-    'current7d',
-    'today',
-    '7d',
-    '30d',
-    '90d',
-    '365d',
-    'custom',
-  ];
+  type ChartMetric = 'cost' | 'tok' | 'mix';
+  type PivotKind = 'family' | 'model' | 'tier' | 'pool';
 
-  let preset = $state<AnalyticsTimePreset>('30d');
-  let customStartDate = $state('');
-  let customEndDate = $state('');
-  let selectedFamily = $state('');
-  let selectedAccount = $state('');
-  let selectedPool = $state('');
-  let selectedModel = $state('');
-  let selectedEffort = $state('');
-  let includeUnattributed = $state(true);
-
-  let granularity = $state<'hourly' | 'daily'>('daily');
-  let chartMetric = $state<'tokens' | 'cost'>('tokens');
-  let hoveredIndex = $state<number | null>(null);
+  let chartMetric = $state<ChartMetric>('cost');
+  let pivot = $state<PivotKind>('family');
+  let openRows = $state<Record<string, boolean>>({});
 
   let result = $state<TokenAnalyticsResult | null>(null);
-  let loading = $state(false);
   let error = $state<string | null>(null);
-  let exportingFormat = $state<AnalyticsExportFormat | null>(null);
-  let exportMessage = $state<string | null>(null);
-
   let fetchSequence = 0;
 
-  function presetLabel(value: AnalyticsTimePreset): string {
-    switch (value) {
-      case 'current5h':
-        return t('desk.tokens.preset.current5h');
-      case 'current7d':
-        return t('desk.tokens.preset.current7d');
-      case 'today':
-        return t('desk.tokens.preset.today');
-      case '7d':
-        return t('desk.tokens.preset.7d');
-      case '30d':
-        return t('desk.tokens.preset.30d');
-      case '90d':
-        return t('desk.tokens.preset.90d');
-      case '365d':
-        return t('desk.tokens.preset.365d');
-      case 'custom':
-        return t('desk.tokens.preset.custom');
-    }
-  }
-
-  function selectPreset(next: AnalyticsTimePreset) {
-    preset = next;
-    if (next === 'custom' && (!customStartDate || !customEndDate)) {
-      customStartDate = isoDateOffset(7);
-      customEndDate = isoDateOffset(0);
-    }
-    if (next === 'current5h' || next === 'today') {
-      granularity = 'hourly';
-    } else if (next !== 'custom') {
-      granularity = 'daily';
-    }
-  }
-
-  function resetFilters() {
-    preset = '30d';
-    customStartDate = '';
-    customEndDate = '';
-    selectedFamily = '';
-    selectedAccount = '';
-    selectedPool = '';
-    selectedModel = '';
-    selectedEffort = '';
-    includeUnattributed = true;
-    granularity = 'daily';
-  }
-
-  const currentQuery = $derived.by<TokenAnalyticsQuery>(() => {
-    const customStartMs =
-      preset === 'custom' && customStartDate ? Date.parse(`${customStartDate}T00:00:00`) : null;
-    const customEndMs =
-      preset === 'custom' && customEndDate ? Date.parse(`${customEndDate}T23:59:59.999`) : null;
-    return {
-      preset,
-      customStartMs: Number.isFinite(customStartMs) ? customStartMs : null,
-      customEndMs: Number.isFinite(customEndMs) ? customEndMs : null,
-      families: selectedFamily ? [selectedFamily] : [],
-      accountIds: selectedAccount ? [selectedAccount] : [],
-      quotaPools: selectedPool ? [selectedPool] : [],
-      models: selectedModel ? [selectedModel] : [],
-      reasoningEfforts: selectedEffort ? [selectedEffort] : [],
-      includeUnattributed,
-    };
+  const currentQuery = $derived<TokenAnalyticsQuery>({
+    preset,
+    customStartMs: null,
+    customEndMs: null,
+    families: [],
+    accountIds: [],
+    quotaPools: [],
+    models: [],
+    reasoningEfforts: [],
+    includeUnattributed: true,
   });
 
-  const subscriptionFeesSignature = $derived(
-    JSON.stringify(settings.subscriptionMonthlyCents ?? {}),
-  );
+  const feesSignature = $derived(JSON.stringify(settings.subscriptionMonthlyCents ?? {}));
 
   $effect(() => {
     const query = currentQuery;
     void refreshRevision;
-    void subscriptionFeesSignature;
+    void feesSignature;
     const seq = ++fetchSequence;
-    loading = true;
     error = null;
     void getTokenAnalytics(query)
       .then((next) => {
         if (seq !== fetchSequence) return;
         result = next;
-        hoveredIndex = null;
       })
       .catch((cause) => {
         if (seq !== fetchSequence) return;
@@ -154,1142 +73,1141 @@
             : cause instanceof Error && cause.message
               ? translateBackendText(cause.message)
               : t('desk.tokens.loadFailed');
-      })
-      .finally(() => {
-        if (seq === fetchSequence) loading = false;
       });
   });
 
-  function resolveFamilyName(familyId: string, fallback?: string): string {
-    if (catalog.provider(familyId)) {
-      return catalog.displayName(familyId, settings.providerNames);
+  function resolveFamilyName(familyId: string): string {
+    const clean = providerFamily(familyId);
+    if (catalog.provider(clean)) {
+      return catalog.displayName(clean, settings.providerNames);
     }
-    return fallback || familyId;
+    return clean;
   }
 
-  function formatAccountOptionLabel(option: AnalyticsFilterOption): string {
-    if (option.isUnattributed) {
-      const fam = option.familyId ? resolveFamilyName(option.familyId) : '';
-      return fam
-        ? `${fam} · ${t('desk.tokens.unattributedBucket')}`
-        : t('desk.tokens.unattributedBucket');
-    }
-    const custom = settings.accountNames?.[option.id]?.trim();
-    if (custom) return custom;
-    return option.label;
+  function familyCssColor(familyId: string): string {
+    const clean = providerFamily(familyId);
+    return `var(--provider-${clean}, var(--provider))`;
   }
 
-  const filteredAccountOptions = $derived.by(() => {
-    const all = result?.availableFilters.accounts ?? [];
-    if (!selectedFamily) return all;
-    return all.filter((opt) => !opt.familyId || opt.familyId === selectedFamily);
-  });
+  const summary = $derived(result?.summary ?? null);
 
-  const activeSeries = $derived(
-    granularity === 'hourly' ? (result?.hourlySeries ?? []) : (result?.dailySeries ?? []),
-  );
-
-  const chartGeometry = $derived(buildTokenChartGeometry(activeSeries));
-
-  const hasChartData = $derived(
-    activeSeries.some((p) => p.totalTokens > 0 || p.estimatedCostUsd > 0),
-  );
-
-  const compositionSegments = $derived.by(() => {
-    const s = result?.summary;
-    if (!s || s.totalTokens <= 0) {
-      return { uncached: 0, write: 0, read: 0, output: 0 };
-    }
-    const total = Math.max(
-      1,
-      s.uncachedInputTokens + s.cacheWriteTokens + s.cacheReadTokens + s.outputTokens,
-    );
+  const mixSegments = $derived.by(() => {
+    if (!summary) return { read: 0, write: 0, input: 0, output: 0 };
+    const total =
+      summary.cacheReadTokens +
+      summary.cacheWriteTokens +
+      summary.uncachedInputTokens +
+      summary.outputTokens;
+    if (total <= 0) return { read: 0, write: 0, input: 0, output: 0 };
     return {
-      uncached: (s.uncachedInputTokens / total) * 100,
-      write: (s.cacheWriteTokens / total) * 100,
-      read: (s.cacheReadTokens / total) * 100,
-      output: (s.outputTokens / total) * 100,
+      read: (summary.cacheReadTokens / total) * 100,
+      write: (summary.cacheWriteTokens / total) * 100,
+      input: (summary.uncachedInputTokens / total) * 100,
+      output: (summary.outputTokens / total) * 100,
     };
   });
 
-  const hoveredPoint = $derived(
-    hoveredIndex !== null && hoveredIndex >= 0 && hoveredIndex < activeSeries.length
-      ? activeSeries[hoveredIndex]
-      : null,
-  );
+  const activeSeries = $derived.by(() => {
+    if (!result) return [];
+    const useHourly = preset === 'current5h' || preset === 'today';
+    return useHourly ? result.hourlySeries : result.dailySeries;
+  });
 
-  async function handleExport(format: AnalyticsExportFormat) {
-    if (exportingFormat) return;
-    exportingFormat = format;
-    exportMessage = null;
-    error = null;
-    try {
-      const payload = await exportTokenAnalytics(currentQuery, format);
-      triggerExportDownload(payload);
-      exportMessage = t('desk.tokens.exportDone', { filename: payload.filename });
-    } catch (cause) {
-      error =
-        typeof cause === 'string'
-          ? translateBackendText(cause)
-          : cause instanceof Error && cause.message
-            ? translateBackendText(cause.message)
-            : t('desk.tokens.exportFailed');
-    } finally {
-      exportingFormat = null;
+  const familyShares = $derived.by(() => {
+    const rows = result?.byAccount ?? [];
+    if (rows.length === 0) return [];
+    const entries: Array<{ familyId: string; cost: number; tok: number }> = [];
+    const byFamily: Record<string, { familyId: string; cost: number; tok: number }> =
+      Object.create(null);
+    for (const r of rows) {
+      const fid = providerFamily(r.familyId);
+      let cur = byFamily[fid];
+      if (!cur) {
+        cur = { familyId: fid, cost: 0, tok: 0 };
+        byFamily[fid] = cur;
+        entries.push(cur);
+      }
+      cur.cost += r.estimatedCostUsd;
+      cur.tok += r.totalTokens;
     }
+    const list = entries.map((v) => ({
+      familyId: v.familyId,
+      name: resolveFamilyName(v.familyId),
+      color: familyCssColor(v.familyId),
+      cost: v.cost,
+      tok: v.tok,
+    }));
+    list.sort((a, b) => b.cost - a.cost || b.tok - a.tok);
+    const sumCost = list.reduce((s, x) => s + x.cost, 0);
+    const sumTok = list.reduce((s, x) => s + x.tok, 0);
+    return list.map((x) => ({
+      ...x,
+      costRatio: sumCost > 0 ? x.cost / sumCost : 0,
+      tokRatio: sumTok > 0 ? x.tok / sumTok : 0,
+    }));
+  });
+
+  const chartModel = $derived.by(() => {
+    const pts = activeSeries;
+    const H = 116;
+    if (pts.length === 0) {
+      return {
+        yTop: '0',
+        yMid: '0',
+        xLabels: [] as Array<{ left: string; text: string }>,
+        cols: [],
+      };
+    }
+
+    const vals = pts.map((p) => (chartMetric === 'cost' ? p.estimatedCostUsd : p.totalTokens));
+    const rawMax = Math.max(...vals, 0);
+    const maxVal = rawMax > 0 ? rawMax * 1.12 : 1;
+    const yTop =
+      chartMetric === 'cost'
+        ? formatUsd(maxVal, maxVal >= 10 ? 0 : 2)
+        : formatCompactTokens(maxVal);
+    const yMid =
+      chartMetric === 'cost'
+        ? formatUsd(maxVal / 2, maxVal >= 10 ? 0 : 2)
+        : formatCompactTokens(maxVal / 2);
+
+    const familyOrder = familyShares.map((f) => f.familyId);
+
+    const cols = pts.map((p) => {
+      const val = chartMetric === 'cost' ? p.estimatedCostUsd : p.totalTokens;
+      const totalPx = rawMax > 0 && val > 0 ? Math.max(2, Math.round((val / maxVal) * H)) : 0;
+      let segments: Array<{ height: number; color: string }> = [];
+      let tipRows: DashboardTooltipRow[] = [];
+
+      if (totalPx > 0) {
+        if (chartMetric === 'mix') {
+          const sum =
+            p.cacheReadTokens + p.cacheWriteTokens + p.uncachedInputTokens + p.outputTokens || 1;
+          const parts = [
+            {
+              r: p.cacheReadTokens / sum,
+              c: 'var(--desk-k1)',
+              lbl: t('desk.usage.cacheRead'),
+              v: p.cacheReadTokens,
+            },
+            {
+              r: p.cacheWriteTokens / sum,
+              c: 'var(--desk-k2)',
+              lbl: t('desk.usage.cacheWrite'),
+              v: p.cacheWriteTokens,
+            },
+            {
+              r: p.uncachedInputTokens / sum,
+              c: 'var(--desk-k3)',
+              lbl: t('desk.usage.input'),
+              v: p.uncachedInputTokens,
+            },
+            {
+              r: p.outputTokens / sum,
+              c: 'var(--desk-k4)',
+              lbl: t('desk.usage.output'),
+              v: p.outputTokens,
+            },
+          ].filter((x) => x.v > 0);
+          segments = parts.map((x) => ({
+            height: Math.max(2, Math.round(totalPx * x.r)),
+            color: x.c,
+          }));
+          tipRows = parts.map((x) => ({
+            label: x.lbl,
+            value: formatCompactTokens(x.v),
+          }));
+        } else {
+          const sliceList: Array<{ familyId: string; cost: number; tok: number }> = [];
+          const sliceByFam: Record<string, { familyId: string; cost: number; tok: number }> =
+            Object.create(null);
+          for (const rawSlice of p.byFamily ?? []) {
+            const fid = providerFamily(rawSlice.familyId);
+            let cur = sliceByFam[fid];
+            if (!cur) {
+              cur = { familyId: fid, cost: 0, tok: 0 };
+              sliceByFam[fid] = cur;
+              sliceList.push(cur);
+            }
+            cur.cost += rawSlice.estimatedCostUsd;
+            cur.tok += rawSlice.totalTokens;
+          }
+          const activeSlices = sliceList
+            .filter((s) => (chartMetric === 'cost' ? s.cost > 0 : s.tok > 0))
+            .sort((a, b) => {
+              const ia = familyOrder.indexOf(a.familyId);
+              const ib = familyOrder.indexOf(b.familyId);
+              const ra = ia === -1 ? 999 : ia;
+              const rb = ib === -1 ? 999 : ib;
+              return ra - rb || a.familyId.localeCompare(b.familyId);
+            });
+          const bucketSum = activeSlices.reduce(
+            (sum, s) => sum + (chartMetric === 'cost' ? s.cost : s.tok),
+            0,
+          );
+
+          if (activeSlices.length > 0 && bucketSum > 0) {
+            segments = activeSlices.map((s) => {
+              const ratio = (chartMetric === 'cost' ? s.cost : s.tok) / bucketSum;
+              return {
+                height: Math.max(2, Math.round(totalPx * ratio)),
+                color: familyCssColor(s.familyId),
+              };
+            });
+            tipRows = activeSlices.map((s) => ({
+              label: resolveFamilyName(s.familyId),
+              value: chartMetric === 'cost' ? formatUsd(s.cost) : formatCompactTokens(s.tok),
+            }));
+          } else {
+            segments = [{ height: totalPx, color: 'var(--meter-fill)' }];
+            tipRows = [
+              {
+                label: chartMetric === 'cost' ? t('desk.usage.cost') : 'Token',
+                value:
+                  chartMetric === 'cost'
+                    ? formatUsd(p.estimatedCostUsd)
+                    : formatCompactTokens(p.totalTokens),
+              },
+            ];
+          }
+        }
+      }
+
+      const tip: DashboardTooltipData | null =
+        totalPx > 0 ? { title: p.label, rows: tipRows } : null;
+
+      return { label: p.label, segments, tip };
+    });
+
+    const xLabels: Array<{ left: string; text: string }> = [];
+    if (pts.length === 1) {
+      xLabels.push({ left: '50%', text: pts[0].label });
+    } else if (pts.length >= 2) {
+      xLabels.push({ left: '3%', text: pts[0].label });
+      if (pts.length >= 5) {
+        const mid = Math.floor((pts.length - 1) / 2);
+        xLabels.push({ left: '50%', text: pts[mid].label });
+      }
+      xLabels.push({ left: '97%', text: pts[pts.length - 1].label });
+    }
+
+    return { yTop, yMid, xLabels, cols };
+  });
+
+  const familyTree = $derived.by(() => {
+    const accRows = result?.byAccount ?? [];
+    const accModRows = result?.byAccountModel ?? [];
+    if (accRows.length === 0) return [];
+
+    const totalCost = accRows.reduce((s, r) => s + r.estimatedCostUsd, 0);
+    const totalTok = accRows.reduce((s, r) => s + r.totalTokens, 0);
+
+    type FamBucket = {
+      familyId: string;
+      name: string;
+      color: string;
+      cost: number;
+      tok: number;
+      prompt: number;
+      read: number;
+      accounts: typeof accRows;
+    };
+    const famList: FamBucket[] = [];
+    const famById: Record<string, FamBucket> = Object.create(null);
+
+    for (const acc of accRows) {
+      const fid = providerFamily(acc.familyId);
+      let entry = famById[fid];
+      if (!entry) {
+        entry = {
+          familyId: fid,
+          name: resolveFamilyName(fid),
+          color: familyCssColor(fid),
+          cost: 0,
+          tok: 0,
+          prompt: 0,
+          read: 0,
+          accounts: [],
+        };
+        famById[fid] = entry;
+        famList.push(entry);
+      }
+      entry.cost += acc.estimatedCostUsd;
+      entry.tok += acc.totalTokens;
+      const pTok = acc.uncachedInputTokens + acc.cacheWriteTokens + acc.cacheReadTokens;
+      entry.prompt += pTok;
+      entry.read += acc.cacheReadTokens;
+      entry.accounts.push(acc);
+    }
+
+    return famList
+      .slice()
+      .sort((a, b) => b.cost - a.cost || b.tok - a.tok)
+      .map((f) => {
+        const pct =
+          totalCost > 0
+            ? Math.round((f.cost / totalCost) * 100)
+            : totalTok > 0
+              ? Math.round((f.tok / totalTok) * 100)
+              : 0;
+
+        return {
+          ...f,
+          hit: f.prompt > 0 ? `${Math.round((f.read / f.prompt) * 100)}%` : '0%',
+          pct: Math.min(100, Math.max(pct > 0 ? 2 : 0, pct)),
+          children: f.accounts
+            .slice()
+            .sort((a, b) => {
+              if (a.isUnattributed !== b.isUnattributed) return a.isUnattributed ? 1 : -1;
+              return b.estimatedCostUsd - a.estimatedCostUsd || b.totalTokens - a.totalTokens;
+            })
+            .map((a) => {
+              const aPct =
+                totalCost > 0
+                  ? Math.round((a.estimatedCostUsd / totalCost) * 100)
+                  : totalTok > 0
+                    ? Math.round((a.totalTokens / totalTok) * 100)
+                    : 0;
+              const customName = settings.accountNames?.[a.accountId]?.trim();
+              const displayName = a.isUnattributed
+                ? t('desk.usage.unattributed')
+                : customName || a.displayName;
+              const ownModels = accModRows
+                .filter((m) => m.accountId === a.accountId)
+                .slice()
+                .sort(
+                  (x, y) =>
+                    y.estimatedCostUsd - x.estimatedCostUsd || y.totalTokens - x.totalTokens,
+                );
+              return {
+                id: a.accountId,
+                name: displayName,
+                plan: a.plan,
+                active: a.isActiveAccount,
+                hatch: a.isUnattributed,
+                hit: `${Math.round(a.cacheHitRate * 100)}%`,
+                tok: formatCompactTokens(a.totalTokens),
+                cost: formatUsd(a.estimatedCostUsd),
+                pct: Math.min(100, Math.max(aPct > 0 ? 2 : 0, aPct)),
+                models: ownModels.map((m) => ({
+                  name: m.model,
+                  hit:
+                    m.promptTokens > 0
+                      ? `${Math.round((m.cacheReadTokens / m.promptTokens) * 100)}%`
+                      : '0%',
+                  tok: formatCompactTokens(m.totalTokens),
+                  cost: formatUsd(m.estimatedCostUsd),
+                })),
+              };
+            }),
+        };
+      });
+  });
+
+  const flatPivotRows = $derived.by(() => {
+    if (pivot === 'family' || !result) return [];
+    const modRows = result.byModel;
+    const accRows = result.byAccount;
+
+    type PivotBucket = {
+      key: string;
+      name: string;
+      color: string;
+      cost: number;
+      tok: number;
+      prompt: number;
+      read: number;
+    };
+    const bucketList: PivotBucket[] = [];
+    const bucketByKey: Record<string, PivotBucket> = Object.create(null);
+    const addBucket = (
+      key: string,
+      name: string,
+      color: string,
+      cost: number,
+      tok: number,
+      prompt: number,
+      read: number,
+    ) => {
+      let cur = bucketByKey[key];
+      if (!cur) {
+        cur = { key, name, color, cost: 0, tok: 0, prompt: 0, read: 0 };
+        bucketByKey[key] = cur;
+        bucketList.push(cur);
+      }
+      cur.cost += cost;
+      cur.tok += tok;
+      cur.prompt += prompt;
+      cur.read += read;
+    };
+
+    if (pivot === 'model') {
+      for (const m of modRows) {
+        const fid = providerFamily(m.familyId);
+        addBucket(
+          `${fid}::${m.model}`,
+          m.model,
+          familyCssColor(fid),
+          m.estimatedCostUsd,
+          m.totalTokens,
+          m.uncachedInputTokens + m.cacheWriteTokens + m.cacheReadTokens,
+          m.cacheReadTokens,
+        );
+      }
+    } else if (pivot === 'tier') {
+      const hasPlans = accRows.some((a) => Boolean(a.plan));
+      if (hasPlans) {
+        for (const a of accRows) {
+          if (a.isUnattributed) continue;
+          const fid = providerFamily(a.familyId);
+          const tierName = a.plan || 'Standard';
+          addBucket(
+            `${fid}::${tierName}`,
+            `${tierName} · ${resolveFamilyName(fid)}`,
+            familyCssColor(fid),
+            a.estimatedCostUsd,
+            a.totalTokens,
+            a.uncachedInputTokens + a.cacheWriteTokens + a.cacheReadTokens,
+            a.cacheReadTokens,
+          );
+        }
+      } else {
+        for (const m of modRows) {
+          const fid = providerFamily(m.familyId);
+          const effort = m.reasoningEffort || 'standard';
+          addBucket(
+            `${fid}::${effort}`,
+            `${effort} · ${resolveFamilyName(fid)}`,
+            familyCssColor(fid),
+            m.estimatedCostUsd,
+            m.totalTokens,
+            m.uncachedInputTokens + m.cacheWriteTokens + m.cacheReadTokens,
+            m.cacheReadTokens,
+          );
+        }
+      }
+    } else {
+      for (const m of modRows) {
+        const fid = providerFamily(m.familyId);
+        const poolLbl = translateMetricLabel(m.quotaPool || 'default');
+        addBucket(
+          `${fid}::${m.quotaPool}`,
+          `${resolveFamilyName(fid)} · ${poolLbl}`,
+          familyCssColor(fid),
+          m.estimatedCostUsd,
+          m.totalTokens,
+          m.uncachedInputTokens + m.cacheWriteTokens + m.cacheReadTokens,
+          m.cacheReadTokens,
+        );
+      }
+    }
+
+    const list = bucketList.sort((a, b) => b.cost - a.cost || b.tok - a.tok);
+    const sumCost = list.reduce((s, x) => s + x.cost, 0);
+    const sumTok = list.reduce((s, x) => s + x.tok, 0);
+
+    return list.map((x) => {
+      const pct =
+        sumCost > 0
+          ? Math.round((x.cost / sumCost) * 100)
+          : sumTok > 0
+            ? Math.round((x.tok / sumTok) * 100)
+            : 0;
+      return {
+        key: x.key,
+        name: x.name,
+        color: x.color,
+        hit: x.prompt > 0 ? `${Math.round((x.read / x.prompt) * 100)}%` : '0%',
+        tok: formatCompactTokens(x.tok),
+        cost: formatUsd(x.cost),
+        pct: Math.min(100, Math.max(pct > 0 ? 2 : 0, pct)),
+      };
+    });
+  });
+
+  function isRowOpen(key: string, defaultOpen = false): boolean {
+    if (key in openRows) return Boolean(openRows[key]);
+    return defaultOpen;
+  }
+
+  function toggleRow(key: string, defaultOpen = false) {
+    openRows = {
+      ...openRows,
+      [key]: !isRowOpen(key, defaultOpen),
+    };
   }
 </script>
 
-<section class="desk-pane" aria-label={t('desk.tokens.title')}>
-  <header class="desk-pane__header">
-    <div>
-      <h1>{t('desk.tokens.title')}</h1>
-      <p>{t('desk.tokens.subtitle')}</p>
-    </div>
-    <div class="desk-pane__actions">
-      <button
-        type="button"
-        class="desk-btn"
-        disabled={exportingFormat !== null}
-        onclick={() => void handleExport('csv')}
-      >
-        <Icon name="share" size={13} strokeWidth={2} />
-        <span>
-          {exportingFormat === 'csv' ? t('desk.tokens.exporting') : t('desk.tokens.exportCsv')}
-        </span>
-      </button>
-      <button
-        type="button"
-        class="desk-btn"
-        disabled={exportingFormat !== null}
-        onclick={() => void handleExport('json')}
-      >
-        <Icon name="share" size={13} strokeWidth={2} />
-        <span>
-          {exportingFormat === 'json' ? t('desk.tokens.exporting') : t('desk.tokens.exportJson')}
-        </span>
-      </button>
-    </div>
-  </header>
+{#if error}
+  <div class="du-err" role="alert">
+    <Icon name="alert-circle" size={13} strokeWidth={2} />
+    <span>{error}</span>
+  </div>
+{/if}
 
-  {#if exportMessage}
-    <div class="ui-inline-alert ui-inline-alert--info" role="status">
-      <Icon name="check" size={13} strokeWidth={2.2} />
-      <span>{exportMessage}</span>
-    </div>
-  {/if}
-
-  {#if error}
-    <div class="ui-inline-alert ui-inline-alert--error" role="alert">
-      <Icon name="alert-circle" size={13} strokeWidth={2} />
-      <span>{error}</span>
-    </div>
-  {/if}
-
-  <div class="filter-panel" data-testid="token-filter-bar">
-    <div class="preset-strip" role="group" aria-label={t('desk.tokens.presetAria')}>
-      {#each PRESETS as item (item)}
-        <button
-          type="button"
-          class="preset-pill"
-          class:preset-pill--active={preset === item}
-          aria-pressed={preset === item}
-          onclick={() => selectPreset(item)}
+<div class="du-stat-strip">
+  <button
+    type="button"
+    class="du-st-cell"
+    class:on={chartMetric === 'cost'}
+    onclick={() => (chartMetric = 'cost')}
+  >
+    <div class="du-st-lbl">{t('desk.usage.cost')}</div>
+    <div class="du-st-val">
+      <b>{summary ? formatUsd(summary.estimatedCostUsd) : '$0.00'}</b>
+      {#if summary?.subscriptionMultiplier !== null && summary?.subscriptionMultiplier !== undefined}
+        <span
+          class="du-mult"
+          role="presentation"
+          onmouseenter={(e) =>
+            summary.subscriptionMonthlyFeeUsd &&
+            onHoverTip?.(e, {
+              title: `$${Math.round(summary.subscriptionMonthlyFeeUsd)}/${t('desk.common.monthShort')}`,
+            })}
+          onmouseleave={() => onLeaveTip?.()}
         >
-          {presetLabel(item)}
-        </button>
-      {/each}
-
-      {#if preset === 'custom'}
-        <div class="custom-dates">
-          <input
-            type="date"
-            aria-label={t('desk.tokens.customStart')}
-            bind:value={customStartDate}
-          />
-          <span aria-hidden="true">–</span>
-          <input type="date" aria-label={t('desk.tokens.customEnd')} bind:value={customEndDate} />
-        </div>
+          {summary.subscriptionMultiplier.toFixed(1)}×
+        </span>
       {/if}
     </div>
+  </button>
 
-    <div class="dimension-row">
-      <label class="filter-field">
-        <span>{t('desk.tokens.filterFamily')}</span>
-        <select
-          aria-label={t('desk.tokens.filterFamily')}
-          bind:value={selectedFamily}
-          onchange={() => {
-            if (
-              selectedAccount &&
-              !filteredAccountOptions.some((item) => item.id === selectedAccount)
-            ) {
-              selectedAccount = '';
-            }
-          }}
-        >
-          <option value="">{t('desk.tokens.filterAllFamilies')}</option>
-          {#each result?.availableFilters.families ?? [] as opt (opt.id)}
-            <option value={opt.id}>{resolveFamilyName(opt.id, opt.label)}</option>
-          {/each}
-        </select>
-      </label>
+  <button
+    type="button"
+    class="du-st-cell"
+    class:on={chartMetric === 'tok'}
+    onclick={() => (chartMetric = 'tok')}
+  >
+    <div class="du-st-lbl">Token</div>
+    <div class="du-st-val">
+      <b>{summary ? formatCompactTokens(summary.totalTokens) : '0'}</b>
+    </div>
+  </button>
 
-      <label class="filter-field">
-        <span>{t('desk.tokens.filterAccount')}</span>
-        <select aria-label={t('desk.tokens.filterAccount')} bind:value={selectedAccount}>
-          <option value="">{t('desk.tokens.filterAllAccounts')}</option>
-          {#each filteredAccountOptions as opt (opt.id)}
-            <option value={opt.id}>{formatAccountOptionLabel(opt)}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="filter-field">
-        <span>{t('desk.tokens.filterPool')}</span>
-        <select aria-label={t('desk.tokens.filterPool')} bind:value={selectedPool}>
-          <option value="">{t('desk.tokens.filterAllPools')}</option>
-          {#each result?.availableFilters.quotaPools ?? [] as opt (opt.id)}
-            <option value={opt.id}>{formatQuotaPoolLabel(opt.id)}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="filter-field">
-        <span>{t('desk.tokens.filterModel')}</span>
-        <select aria-label={t('desk.tokens.filterModel')} bind:value={selectedModel}>
-          <option value="">{t('desk.tokens.filterAllModels')}</option>
-          {#each result?.availableFilters.models ?? [] as model (model)}
-            <option value={model}>{model}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="filter-field">
-        <span>{t('desk.tokens.filterEffort')}</span>
-        <select aria-label={t('desk.tokens.filterEffort')} bind:value={selectedEffort}>
-          <option value="">{t('desk.tokens.filterAllEfforts')}</option>
-          {#each result?.availableFilters.reasoningEfforts ?? [] as effort (effort)}
-            <option value={effort}>{formatReasoningEffortLabel(effort)}</option>
-          {/each}
-        </select>
-      </label>
-
-      <label class="unattributed-toggle">
-        <input type="checkbox" bind:checked={includeUnattributed} />
-        <span>{t('desk.tokens.includeUnattributed')}</span>
-      </label>
-
-      <button type="button" class="desk-btn desk-btn--compact" onclick={resetFilters}>
-        {t('desk.tokens.resetFilters')}
-      </button>
+  <div class="du-st-cell">
+    <div class="du-st-lbl">{t('desk.usage.cacheHit')}</div>
+    <div class="du-st-val">
+      <b>{summary ? formatRatePercent(summary.cacheHitRate, 1) : '0.0%'}</b>
     </div>
   </div>
 
-  {#if result}
-    {@const s = result.summary}
-    {#if s.hasUnattributedUsage}
-      <div class="ui-callout ui-callout--info" role="status" data-testid="unattributed-callout">
-        <span class="ui-callout__icon" aria-hidden="true">
-          <Icon name="about" size={14} strokeWidth={2} />
-        </span>
-        <span class="ui-callout__body">
-          <strong>
-            {t('desk.tokens.unattributedCalloutTitle', {
-              tokens: formatCompactTokens(s.unattributedTokens),
-            })}
-          </strong>
-          <small>{t('desk.tokens.unattributedCalloutBody')}</small>
-        </span>
-      </div>
-    {/if}
-
-    <div class="metrics-grid" class:metrics-grid--loading={loading}>
-      <article class="metric-card metric-card--wide" data-testid="token-composition-card">
-        <div class="metric-card__head">
-          <span class="metric-card__title">{t('desk.tokens.cardComposition')}</span>
-          <span class="metric-card__sub">
-            {t('desk.tokens.totalTokensLabel', {
-              tokens: formatCompactTokens(s.totalTokens),
-              prompt: formatCompactTokens(s.promptTokens),
-            })}
-          </span>
-        </div>
-
-        <div class="comp-bar" aria-hidden="true">
-          {#if compositionSegments.uncached > 0}
-            <span
-              class="comp-seg comp-seg--uncached"
-              style={`width: ${compositionSegments.uncached}%`}
-            ></span>
-          {/if}
-          {#if compositionSegments.write > 0}
-            <span class="comp-seg comp-seg--write" style={`width: ${compositionSegments.write}%`}
-            ></span>
-          {/if}
-          {#if compositionSegments.read > 0}
-            <span class="comp-seg comp-seg--read" style={`width: ${compositionSegments.read}%`}
-            ></span>
-          {/if}
-          {#if compositionSegments.output > 0}
-            <span class="comp-seg comp-seg--output" style={`width: ${compositionSegments.output}%`}
-            ></span>
-          {/if}
-        </div>
-
-        <div class="comp-legend">
-          <div class="comp-item">
-            <span class="comp-dot comp-seg--uncached"></span>
-            <div>
-              <small>{t('desk.tokens.uncachedInput')}</small>
-              <strong title={formatExactTokens(s.uncachedInputTokens)}>
-                {formatCompactTokens(s.uncachedInputTokens)}
-              </strong>
-            </div>
-          </div>
-          <div class="comp-item">
-            <span class="comp-dot comp-seg--write"></span>
-            <div>
-              <small>{t('desk.tokens.cacheWrite')}</small>
-              <strong title={formatExactTokens(s.cacheWriteTokens)}>
-                {formatCompactTokens(s.cacheWriteTokens)}
-              </strong>
-            </div>
-          </div>
-          <div class="comp-item">
-            <span class="comp-dot comp-seg--read"></span>
-            <div>
-              <small>{t('desk.tokens.cacheRead')}</small>
-              <strong title={formatExactTokens(s.cacheReadTokens)}>
-                {formatCompactTokens(s.cacheReadTokens)}
-              </strong>
-            </div>
-          </div>
-          <div class="comp-item">
-            <span class="comp-dot comp-seg--output"></span>
-            <div>
-              <small>{t('desk.tokens.output')}</small>
-              <strong title={formatExactTokens(s.outputTokens)}>
-                {formatCompactTokens(s.outputTokens)}
-              </strong>
-              {#if s.reasoningTokens > 0}
-                <em class="reasoning-sub">
-                  {t('desk.tokens.reasoningSub', {
-                    tokens: formatCompactTokens(s.reasoningTokens),
-                  })}
-                </em>
-              {/if}
-            </div>
-          </div>
-        </div>
-      </article>
-
-      <article class="metric-card" data-testid="token-efficiency-card">
-        <span class="metric-card__title">{t('desk.tokens.cardEfficiency')}</span>
-        <div class="dual-stat">
-          <div>
-            <small>{t('desk.tokens.cacheHitRate')}</small>
-            <strong>{formatRatePercent(s.cacheHitRate)}</strong>
-          </div>
-          <div>
-            <small>{t('desk.tokens.avgContext')}</small>
-            <strong>{formatCompactTokens(s.avgContextLength)}</strong>
-          </div>
-        </div>
-        <span class="metric-card__foot">
-          {t('desk.tokens.turnCount', { count: formatExactTokens(s.turnCount) })}
-        </span>
-      </article>
-
-      <article class="metric-card" data-testid="token-cost-card">
-        <span class="metric-card__title">{t('desk.tokens.cardCost')}</span>
-        <div class="cost-headline">
-          <strong>{formatUsd(s.estimatedCostUsd)}</strong>
-          {#if s.subscriptionMultiplier !== null}
-            <span class="multiplier-pill">
-              {t('desk.tokens.multiplierBadge', {
-                multiplier: s.subscriptionMultiplier.toFixed(2),
-              })}
-            </span>
-          {/if}
-        </div>
-        <span class="metric-card__foot">
-          {#if s.subscriptionMonthlyFeeUsd !== null}
-            {t('desk.tokens.vsMonthlyPlan', { fee: s.subscriptionMonthlyFeeUsd.toFixed(0) })}
-          {:else}
-            {t('desk.tokens.noMonthlyPlan')}
-          {/if}
-        </span>
-      </article>
+  <button
+    type="button"
+    class="du-st-cell"
+    class:on={chartMetric === 'mix'}
+    onclick={() => (chartMetric = 'mix')}
+  >
+    <div class="du-cbar">
+      <i style={`width:${mixSegments.read}%;background:var(--desk-k1)`}></i>
+      <i style={`width:${mixSegments.write}%;background:var(--desk-k2)`}></i>
+      <i style={`width:${mixSegments.input}%;background:var(--desk-k3)`}></i>
+      <i style={`width:${mixSegments.output}%;background:var(--desk-k4)`}></i>
     </div>
+    <div class="du-cleg">
+      <span>
+        <span>{t('desk.usage.cacheRead')}</span>
+        <b>{summary ? formatCompactTokens(summary.cacheReadTokens) : '0'}</b>
+      </span>
+      <span>
+        <span>{t('desk.usage.cacheWrite')}</span>
+        <b>{summary ? formatCompactTokens(summary.cacheWriteTokens) : '0'}</b>
+      </span>
+      <span>
+        <span>{t('desk.usage.input')}</span>
+        <b>{summary ? formatCompactTokens(summary.uncachedInputTokens) : '0'}</b>
+      </span>
+      <span>
+        <span>{t('desk.usage.output')}</span>
+        <b>{summary ? formatCompactTokens(summary.outputTokens) : '0'}</b>
+      </span>
+    </div>
+  </button>
+</div>
 
-    <section class="chart-card" aria-label={t('desk.tokens.trendTitle')}>
-      <header class="chart-card__header">
-        <div class="chart-card__title-group">
-          <h2>{t('desk.tokens.trendTitle')}</h2>
-          {#if hoveredPoint}
-            <span class="chart-readout">
-              <strong>{hoveredPoint.label}</strong>
-              · {formatCompactTokens(hoveredPoint.totalTokens)} tokens ·
-              {formatUsd(hoveredPoint.estimatedCostUsd)}
-            </span>
-          {/if}
-        </div>
-
-        <div class="chart-toggles">
-          <div class="seg-control" role="group">
-            <button
-              type="button"
-              class:active={granularity === 'hourly'}
-              onclick={() => (granularity = 'hourly')}
-            >
-              {t('desk.tokens.granularityHourly')}
-            </button>
-            <button
-              type="button"
-              class:active={granularity === 'daily'}
-              onclick={() => (granularity = 'daily')}
-            >
-              {t('desk.tokens.granularityDaily')}
-            </button>
-          </div>
-
-          <div class="seg-control" role="group">
-            <button
-              type="button"
-              class:active={chartMetric === 'tokens'}
-              onclick={() => (chartMetric = 'tokens')}
-            >
-              {t('desk.tokens.modeTokens')}
-            </button>
-            <button
-              type="button"
-              class:active={chartMetric === 'cost'}
-              onclick={() => (chartMetric = 'cost')}
-            >
-              {t('desk.tokens.modeCost')}
-            </button>
-          </div>
-        </div>
-      </header>
-
-      {#if !hasChartData}
-        <p class="chart-empty">{t('desk.tokens.trendEmpty')}</p>
-      {:else}
-        <div class="svg-wrap">
-          <svg
-            viewBox="0 0 760 220"
-            class="trend-svg"
-            role="img"
-            aria-label={t('desk.tokens.trendTitle')}
-            onmouseleave={() => (hoveredIndex = null)}
+<div class="du-chart-card">
+  <div class="du-chart-grid">
+    <div class="du-yax">
+      <span style="top:0">{chartModel.yTop}</span>
+      <span style="top:50%">{chartModel.yMid}</span>
+      <span style="top:100%">0</span>
+    </div>
+    <div class="du-plot">
+      <i class="du-gl" style="top:0"></i>
+      <i class="du-gl" style="top:50%"></i>
+      <i class="du-gl" style="top:calc(100% - 1px)"></i>
+      <div class="du-cols">
+        {#each chartModel.cols as col, idx (idx)}
+          <div
+            class="du-col"
+            role="presentation"
+            onmouseenter={(e) => col.tip && onHoverTip?.(e, col.tip)}
+            onmouseleave={() => onLeaveTip?.()}
           >
-            {#each [0, 0.5, 1] as ratio (ratio)}
-              {@const y = chartGeometry.plotBottom - ratio * chartGeometry.plotHeight}
-              <line
-                x1={chartGeometry.plotLeft}
-                x2={chartGeometry.plotRight}
-                y1={y}
-                y2={y}
-                class="grid-line"
-              />
-              <text x={chartGeometry.plotLeft - 8} y={y + 4} text-anchor="end" class="axis-label">
-                {chartMetric === 'tokens'
-                  ? formatCompactTokens(chartGeometry.maxTokens * ratio)
-                  : formatUsd(chartGeometry.maxCostUsd * ratio)}
-              </text>
-            {/each}
+            <div class="du-stk">
+              {#each col.segments as seg, sIdx (sIdx)}
+                <i
+                  class="du-seg-b"
+                  class:top={sIdx === col.segments.length - 1}
+                  style={`height:${seg.height}px;background:${seg.color}`}
+                ></i>
+              {/each}
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
+  </div>
+  <div class="du-xax">
+    {#each chartModel.xLabels as xl, idx (idx)}
+      <span style={`left:${xl.left}`}>{xl.text}</span>
+    {/each}
+  </div>
+</div>
 
-            {#each chartGeometry.columns as col (col.index)}
-              <g
-                class="bar-group"
-                class:bar-group--muted={hoveredIndex !== null && hoveredIndex !== col.index}
-                role="presentation"
-                onmouseenter={() => (hoveredIndex = col.index)}
-              >
-                <rect
-                  x={col.x - 2}
-                  y={chartGeometry.plotTop}
-                  width={col.barWidth + 4}
-                  height={chartGeometry.plotHeight}
-                  fill="transparent"
-                />
-                {#if chartMetric === 'tokens'}
-                  {#each col.segments as seg (seg.key)}
-                    <rect
-                      x={col.x}
-                      y={seg.y}
-                      width={col.barWidth}
-                      height={seg.height}
-                      rx="1.5"
-                      class="svg-seg svg-seg--{seg.key}"
-                    />
-                  {/each}
-                {:else if col.costRect.height > 0}
-                  <rect
-                    x={col.x}
-                    y={col.costRect.y}
-                    width={col.barWidth}
-                    height={col.costRect.height}
-                    rx="2"
-                    class="svg-seg svg-seg--cost"
-                  />
-                {/if}
-              </g>
-            {/each}
+<div class="du-list-card">
+  <div class="du-pivot-bar">
+    <div class="du-seg" role="tablist">
+      {#each [['family', t('desk.usage.pivotFamily')], ['model', t('desk.usage.pivotModel')], ['tier', t('desk.usage.pivotTier')], ['pool', t('desk.usage.pivotPool')]] as [k, lbl] (k)}
+        <button
+          type="button"
+          role="tab"
+          class:on={pivot === k}
+          aria-selected={pivot === k}
+          onclick={() => (pivot = k as PivotKind)}
+        >
+          {lbl}
+        </button>
+      {/each}
+    </div>
+  </div>
 
-            {#each chartGeometry.xTicks as tick, idx (`${idx}:${tick.label}`)}
-              <text
-                x={tick.x}
-                y={chartGeometry.plotBottom + 18}
-                text-anchor="middle"
-                class="axis-label"
-              >
-                {tick.label}
-              </text>
-            {/each}
-          </svg>
-        </div>
-      {/if}
-    </section>
+  <div class="du-head">
+    <span></span>
+    <span class="du-r">{t('desk.usage.colHit')}</span>
+    <span class="du-r">Token</span>
+    <span class="du-r">{t('desk.usage.cost')}</span>
+  </div>
 
-    <section class="table-card" aria-label={t('desk.tokens.byAccountTitle')}>
-      <h2>{t('desk.tokens.byAccountTitle')}</h2>
-      <div class="table-scroll">
-        <table class="desk-table">
-          <thead>
-            <tr>
-              <th>{t('desk.tokens.colAccount')}</th>
-              <th>{t('desk.tokens.colPlan')}</th>
-              <th class="num">{t('desk.tokens.colUncached')}</th>
-              <th class="num">{t('desk.tokens.colCacheWrite')}</th>
-              <th class="num">{t('desk.tokens.colCacheRead')}</th>
-              <th class="num">{t('desk.tokens.colOutput')}</th>
-              <th class="num">{t('desk.tokens.colCacheHit')}</th>
-              <th class="num">{t('desk.tokens.colAvgContext')}</th>
-              <th class="num">{t('desk.tokens.colCost')}</th>
-              <th class="num">{t('desk.tokens.colMultiplier')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#if result.byAccount.length === 0}
-              <tr>
-                <td colspan="10" class="empty-cell">{t('desk.tokens.tableEmpty')}</td>
-              </tr>
-            {:else}
-              {#each result.byAccount as row (row.accountId)}
-                <tr>
-                  <td>
-                    <div class="account-cell">
-                      <strong>
-                        {row.isUnattributed
-                          ? `${resolveFamilyName(row.familyId)} · ${t('desk.tokens.unattributedBucket')}`
-                          : settings.accountNames?.[row.accountId]?.trim() || row.displayName}
-                      </strong>
-                      {#if row.isActiveAccount}
-                        <span class="mini-badge mini-badge--info"
-                          >{t('desk.overview.activeBadge')}</span
-                        >
+  {#if pivot === 'family'}
+    {#if familyTree.length === 0}
+      <div class="du-empty">{t('desk.tokens.tableEmpty')}</div>
+    {:else}
+      {#each familyTree as f, fIdx (f.familyId)}
+        {@const fOpen = isRowOpen(`fam:${f.familyId}`, fIdx === 0)}
+        <div>
+          <div
+            class="du-row click"
+            role="button"
+            tabindex="0"
+            aria-expanded={fOpen}
+            onclick={() => toggleRow(`fam:${f.familyId}`, fIdx === 0)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                toggleRow(`fam:${f.familyId}`, fIdx === 0);
+              }
+            }}
+          >
+            <div class="du-row-id">
+              <span class="du-chev" class:open={fOpen}>
+                <Icon name="chevron-right" size={11} strokeWidth={2.2} />
+              </span>
+              <i class="du-dot" style={`background:${f.color}`}></i>
+              <strong>{f.name}</strong>
+            </div>
+            <span class="du-r du-sec">{f.hit}</span>
+            <span class="du-r du-sec">{formatCompactTokens(f.tok)}</span>
+            <strong class="du-r">{formatUsd(f.cost)}</strong>
+            <div class="du-bar"><i style={`width:${f.pct}%;background:${f.color}`}></i></div>
+          </div>
+
+          {#if fOpen}
+            <div class="du-children">
+              {#each f.children as c (c.id)}
+                {@const hasModels = c.models.length > 0}
+                {@const cOpen = hasModels && isRowOpen(`acc:${c.id}`, false)}
+                <div>
+                  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+                  <div
+                    class="du-row"
+                    class:click={hasModels}
+                    role={hasModels ? 'button' : undefined}
+                    tabindex={hasModels ? 0 : undefined}
+                    aria-expanded={hasModels ? cOpen : undefined}
+                    onclick={() => hasModels && toggleRow(`acc:${c.id}`, false)}
+                    onkeydown={(e) => {
+                      if (hasModels && (e.key === 'Enter' || e.key === ' ')) {
+                        e.preventDefault();
+                        toggleRow(`acc:${c.id}`, false);
+                      }
+                    }}
+                  >
+                    <div class="du-row-id">
+                      <span
+                        class="du-chev"
+                        class:open={cOpen}
+                        style={hasModels ? '' : 'visibility:hidden'}
+                      >
+                        <Icon name="chevron-right" size={10} strokeWidth={2.2} />
+                      </span>
+                      <strong class="du-acc-nm" class:muted={c.hatch}>{c.name}</strong>
+                      {#if c.plan}
+                        <span class="du-plan">{c.plan}</span>
                       {/if}
-                      {#if row.isUnattributed}
-                        <span class="mini-badge mini-badge--warn"
-                          >{t('desk.tokens.unattributedBucket')}</span
-                        >
+                      {#if c.active}
+                        <i class="du-act-dot" aria-hidden="true"></i>
                       {/if}
                     </div>
-                  </td>
-                  <td>{row.plan ?? '—'}</td>
-                  <td class="num">{formatCompactTokens(row.uncachedInputTokens)}</td>
-                  <td class="num">{formatCompactTokens(row.cacheWriteTokens)}</td>
-                  <td class="num">{formatCompactTokens(row.cacheReadTokens)}</td>
-                  <td class="num">{formatCompactTokens(row.outputTokens)}</td>
-                  <td class="num">{formatRatePercent(row.cacheHitRate)}</td>
-                  <td class="num">{formatCompactTokens(row.avgContextLength)}</td>
-                  <td class="num"><strong>{formatUsd(row.estimatedCostUsd)}</strong></td>
-                  <td class="num">
-                    {row.subscriptionMultiplier !== null
-                      ? `${row.subscriptionMultiplier.toFixed(2)}×`
-                      : '—'}
-                  </td>
-                </tr>
-              {/each}
-            {/if}
-          </tbody>
-        </table>
-      </div>
-    </section>
+                    <span class="du-r du-sec">{c.hit}</span>
+                    <span class="du-r du-sec">{c.tok}</span>
+                    <strong class="du-r">{c.cost}</strong>
+                    <div class="du-bar">
+                      <i
+                        class:hatch={c.hatch}
+                        style={`width:${c.pct}%;color:${f.color};background:${f.color}`}
+                      ></i>
+                    </div>
+                  </div>
 
-    <section class="table-card" aria-label={t('desk.tokens.byModelTitle')}>
-      <h2>{t('desk.tokens.byModelTitle')}</h2>
-      <div class="table-scroll">
-        <table class="desk-table">
-          <thead>
-            <tr>
-              <th>{t('desk.tokens.colModel')}</th>
-              <th>{t('desk.tokens.colFamily')}</th>
-              <th>{t('desk.tokens.colPool')}</th>
-              <th>{t('desk.tokens.colEffort')}</th>
-              <th class="num">{t('desk.tokens.colUncached')}</th>
-              <th class="num">{t('desk.tokens.colCacheWrite')}</th>
-              <th class="num">{t('desk.tokens.colCacheRead')}</th>
-              <th class="num">{t('desk.tokens.colOutput')}</th>
-              <th class="num">{t('desk.tokens.colTurns')}</th>
-              <th class="num">{t('desk.tokens.colCacheHit')}</th>
-              <th class="num">{t('desk.tokens.colCost')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#if result.byModel.length === 0}
-              <tr>
-                <td colspan="11" class="empty-cell">{t('desk.tokens.tableEmpty')}</td>
-              </tr>
-            {:else}
-              {#each result.byModel as row (`${row.familyId}:${row.quotaPool}:${row.model}:${row.reasoningEffort}`)}
-                <tr>
-                  <td><code class="model-code">{row.model}</code></td>
-                  <td>{resolveFamilyName(row.familyId)}</td>
-                  <td>{formatQuotaPoolLabel(row.quotaPool)}</td>
-                  <td>
-                    <span class="effort-pill effort-pill--{row.reasoningEffort}">
-                      {formatReasoningEffortLabel(row.reasoningEffort)}
-                    </span>
-                  </td>
-                  <td class="num">{formatCompactTokens(row.uncachedInputTokens)}</td>
-                  <td class="num">{formatCompactTokens(row.cacheWriteTokens)}</td>
-                  <td class="num">{formatCompactTokens(row.cacheReadTokens)}</td>
-                  <td class="num">{formatCompactTokens(row.outputTokens)}</td>
-                  <td class="num">{formatExactTokens(row.turnCount)}</td>
-                  <td class="num">{formatRatePercent(row.cacheHitRate)}</td>
-                  <td class="num"><strong>{formatUsd(row.estimatedCostUsd)}</strong></td>
-                </tr>
+                  {#if cOpen}
+                    <div class="du-children">
+                      {#each c.models as m (m.name)}
+                        <div class="du-row du-row--model">
+                          <span class="du-model-nm">{m.name}</span>
+                          <span class="du-r du-ter">{m.hit}</span>
+                          <span class="du-r du-sec">{m.tok}</span>
+                          <span class="du-r du-strong">{m.cost}</span>
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
               {/each}
-            {/if}
-          </tbody>
-        </table>
+            </div>
+          {/if}
+        </div>
+      {/each}
+    {/if}
+  {:else if flatPivotRows.length === 0}
+    <div class="du-empty">{t('desk.tokens.tableEmpty')}</div>
+  {:else}
+    {#each flatPivotRows as r (r.key)}
+      <div class="du-row">
+        <div class="du-row-id">
+          <i class="du-dot" style={`background:${r.color}`}></i>
+          <strong>{r.name}</strong>
+        </div>
+        <span class="du-r du-sec">{r.hit}</span>
+        <span class="du-r du-sec">{r.tok}</span>
+        <strong class="du-r">{r.cost}</strong>
+        <div class="du-bar du-bar--flat">
+          <i style={`width:${r.pct}%;background:${r.color}`}></i>
+        </div>
       </div>
-    </section>
+    {/each}
   {/if}
-</section>
+</div>
 
 <style>
-  .desk-pane {
+  .du-err {
     display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-
-  .desk-pane__header {
-    display: flex;
-    align-items: flex-start;
-    justify-content: space-between;
-    gap: 16px;
-  }
-
-  .desk-pane__header h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 650;
-    letter-spacing: -0.015em;
-  }
-
-  .desk-pane__header p {
-    margin: 4px 0 0;
-    color: var(--secondary);
-    font-size: 12.5px;
-    line-height: 18px;
-  }
-
-  .desk-pane__actions {
-    display: flex;
-    flex: 0 0 auto;
+    align-items: center;
     gap: 8px;
-  }
-
-  .desk-btn {
-    display: inline-flex;
-    min-height: 30px;
-    align-items: center;
-    gap: 6px;
-    padding: 5px 11px;
-    border: 1px solid var(--separator);
-    border-radius: 8px;
-    color: var(--text);
-    background: var(--card);
-    font-size: 12px;
-    font-weight: 550;
-    cursor: pointer;
-  }
-
-  .desk-btn:hover:not(:disabled) {
-    background: var(--card-hover);
-  }
-
-  .desk-btn:disabled {
-    opacity: 0.55;
-    cursor: default;
-  }
-
-  .desk-btn--compact {
-    min-height: 28px;
-    padding: 4px 9px;
+    padding: 8px 12px;
+    border: 1px solid var(--error-border);
+    border-radius: 9px;
+    color: var(--error);
+    background: var(--error-bg);
     font-size: 11.5px;
   }
 
-  .filter-panel {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 12px 14px;
-    border: 1px solid var(--separator);
-    border-radius: 12px;
-    background: var(--card);
-  }
-
-  .preset-strip {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .preset-pill {
-    min-height: 27px;
-    padding: 4px 10px;
-    border: 1px solid transparent;
-    border-radius: 7px;
-    color: var(--secondary);
-    background: var(--button-hover);
-    font-size: 11.5px;
-    font-weight: 550;
-    cursor: pointer;
-  }
-
-  .preset-pill:hover {
-    color: var(--text);
-  }
-
-  .preset-pill--active {
-    border-color: transparent;
-    color: #fff;
-    background: var(--meter-fill);
-  }
-
-  .custom-dates {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    margin-left: 4px;
-  }
-
-  .custom-dates input {
-    height: 27px;
-    padding: 2px 7px;
-    border: 1px solid var(--separator);
-    border-radius: 7px;
-    color: var(--text);
-    background: var(--tray);
-    font-size: 11.5px;
-  }
-
-  .dimension-row {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    gap: 10px;
-  }
-
-  .filter-field {
-    display: flex;
-    min-width: 116px;
-    flex: 1 1 116px;
-    flex-direction: column;
-    gap: 3px;
-  }
-
-  .filter-field > span {
-    color: var(--secondary);
-    font-size: 10.5px;
-    font-weight: 550;
-  }
-
-  .filter-field select {
-    height: 28px;
-    padding: 3px 8px;
-    border: 1px solid var(--separator);
-    border-radius: 7px;
-    color: var(--text);
-    background: var(--tray);
-    font-size: 11.5px;
-  }
-
-  .unattributed-toggle {
-    display: inline-flex;
-    min-height: 28px;
-    align-items: center;
-    gap: 6px;
-    font-size: 11.5px;
-    color: var(--secondary);
-    cursor: pointer;
-  }
-
-  .metrics-grid {
+  .du-stat-strip {
     display: grid;
-    grid-template-columns: 1.55fr 1fr 1fr;
-    gap: 12px;
-    transition: opacity 120ms ease;
+    grid-template-columns: 1fr 1fr 0.82fr 1.48fr;
+    gap: 6px;
+    padding: 6px;
+    border-radius: 11px;
+    background: var(--desk-card);
   }
 
-  .metrics-grid--loading {
-    opacity: 0.72;
-  }
-
-  .metric-card {
-    display: flex;
+  .du-st-cell {
+    position: relative;
     min-width: 0;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 14px;
-    border: 1px solid var(--separator);
-    border-radius: 12px;
-    background: var(--card);
+    padding: 9px 14px 10px;
+    border: 0;
+    border-radius: 8px;
+    color: inherit;
+    background: transparent;
+    text-align: left;
   }
 
-  .metric-card__head {
+  button.du-st-cell {
+    cursor: pointer;
+  }
+
+  button.du-st-cell:hover {
+    background: var(--desk-card-hover);
+  }
+
+  .du-st-cell.on {
+    background: var(--desk-subcard);
+    box-shadow: inset 0 0 0 1px var(--separator);
+  }
+
+  .du-st-cell.on::after {
+    position: absolute;
+    right: 14px;
+    bottom: 0;
+    left: 14px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--meter-fill);
+    content: '';
+  }
+
+  .du-st-lbl {
+    color: var(--secondary);
+    font-size: 11px;
+  }
+
+  .du-st-val {
     display: flex;
     align-items: baseline;
-    justify-content: space-between;
     gap: 8px;
+    margin-top: 3px;
   }
 
-  .metric-card__title {
-    color: var(--secondary);
-    font-size: 11.5px;
+  .du-st-val b {
+    font-size: 19px;
+    font-weight: 650;
+  }
+
+  .du-mult {
+    color: var(--desk-ok);
+    font-size: 11px;
     font-weight: 600;
   }
 
-  .metric-card__sub,
-  .metric-card__foot {
-    color: var(--secondary);
-    font-size: 11px;
-  }
-
-  .comp-bar {
+  .du-cbar {
     display: flex;
     height: 8px;
+    gap: 2px;
     overflow: hidden;
-    border-radius: 999px;
+    border-radius: 99px;
     background: var(--meter-track);
   }
 
-  .comp-seg--uncached,
-  :global(.svg-seg--uncached) {
-    background: #2997ff;
-    fill: #2997ff;
+  .du-cbar i {
+    display: block;
+    height: 100%;
   }
 
-  .comp-seg--write,
-  :global(.svg-seg--write) {
-    background: #a855f7;
-    fill: #a855f7;
-  }
-
-  .comp-seg--read,
-  :global(.svg-seg--read) {
-    background: #10a37f;
-    fill: #10a37f;
-  }
-
-  .comp-seg--output,
-  :global(.svg-seg--output) {
-    background: #de7356;
-    fill: #de7356;
-  }
-
-  :global(.svg-seg--cost) {
-    fill: var(--meter-fill);
-  }
-
-  .comp-legend {
+  .du-cleg {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 8px;
+    grid-template-columns: 1fr 1fr;
+    gap: 3px 14px;
+    margin-top: 7px;
+    color: var(--secondary);
+    font-size: 10.5px;
   }
 
-  .comp-item {
+  .du-cleg > span {
     display: flex;
-    min-width: 0;
-    align-items: flex-start;
+    align-items: center;
+    justify-content: space-between;
     gap: 6px;
   }
 
-  .comp-dot {
-    width: 8px;
-    height: 8px;
-    flex: 0 0 8px;
-    margin-top: 4px;
-    border-radius: 50%;
+  .du-cleg b {
+    color: var(--text);
+    font-weight: 600;
   }
 
-  .comp-item small {
-    display: block;
-    color: var(--secondary);
-    font-size: 10.5px;
+  .du-chart-card {
+    padding: 14px 16px 10px;
+    border-radius: 11px;
+    background: var(--desk-card);
   }
 
-  .comp-item strong {
-    display: block;
-    font-size: 13px;
-    font-weight: 650;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .reasoning-sub {
-    display: block;
-    color: var(--secondary);
-    font-size: 10px;
-    font-style: normal;
-  }
-
-  .dual-stat {
+  .du-chart-grid {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
+    grid-template-columns: 42px minmax(0, 1fr);
+    column-gap: 8px;
   }
 
-  .dual-stat small {
+  .du-yax {
+    position: relative;
+    height: 116px;
+    color: var(--tertiary);
+    font-size: 10px;
+    text-align: right;
+  }
+
+  .du-yax span {
+    position: absolute;
+    right: 0;
+    transform: translateY(-50%);
+  }
+
+  .du-plot {
+    position: relative;
+    height: 116px;
+  }
+
+  .du-gl {
+    position: absolute;
+    right: 0;
+    left: 0;
+    height: 1px;
+    background: var(--separator);
+  }
+
+  .du-cols {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: stretch;
+  }
+
+  .du-col {
+    position: relative;
+    display: flex;
+    flex: 1;
+    align-items: flex-end;
+    justify-content: center;
+  }
+
+  .du-col:hover {
+    border-radius: 4px;
+    background: var(--button-hover);
+  }
+
+  .du-stk {
+    display: flex;
+    width: min(20px, calc(100% - 3px));
+    flex-direction: column-reverse;
+    gap: 1.5px;
+  }
+
+  .du-seg-b {
     display: block;
-    color: var(--secondary);
-    font-size: 10.5px;
+    width: 100%;
   }
 
-  .dual-stat strong {
-    font-size: 19px;
-    font-weight: 680;
-    font-variant-numeric: tabular-nums;
+  .du-seg-b.top {
+    border-radius: 3px 3px 0 0;
   }
 
-  .cost-headline {
+  .du-xax {
+    position: relative;
+    height: 15px;
+    margin: 6px 0 0 50px;
+    color: var(--tertiary);
+    font-size: 10px;
+  }
+
+  .du-xax span {
+    position: absolute;
+    transform: translateX(-50%);
+    white-space: nowrap;
+  }
+
+  .du-list-card {
+    padding: 10px 10px 8px;
+    border-radius: 11px;
+    background: var(--desk-card);
+  }
+
+  .du-pivot-bar {
     display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .cost-headline strong {
-    font-size: 22px;
-    font-weight: 680;
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .multiplier-pill {
-    padding: 2px 8px;
-    border: 1px solid var(--info-border);
-    border-radius: 999px;
-    color: var(--info);
-    background: var(--info-bg);
-    font-size: 11px;
-    font-weight: 650;
-  }
-
-  .chart-card,
-  .table-card {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    padding: 14px;
-    border: 1px solid var(--separator);
-    border-radius: 12px;
-    background: var(--card);
-  }
-
-  .chart-card__header {
-    display: flex;
-    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
+    padding: 0 8px 6px;
   }
 
-  .chart-card__title-group {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-  }
-
-  .chart-card h2,
-  .table-card h2 {
-    margin: 0;
-    font-size: 13.5px;
-    font-weight: 650;
-  }
-
-  .chart-readout {
-    color: var(--secondary);
-    font-size: 11.5px;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .chart-readout strong {
-    color: var(--text);
-  }
-
-  .chart-toggles {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .seg-control {
+  .du-seg {
     display: inline-flex;
+    gap: 2px;
     padding: 2px;
     border-radius: 8px;
-    background: var(--tray);
+    background: var(--desk-seg-bg);
   }
 
-  .seg-control button {
-    padding: 3px 9px;
+  .du-seg button {
+    height: 22px;
+    padding: 0 9px;
     border: 0;
     border-radius: 6px;
     color: var(--secondary);
     background: transparent;
+    font-size: 11.5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .du-seg button:hover {
+    color: var(--text);
+  }
+
+  .du-seg button.on {
+    color: var(--text);
+    background: var(--desk-elevated);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+    font-weight: 600;
+  }
+
+  .du-head {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 56px 78px 84px;
+    column-gap: 16px;
+    align-items: center;
+    padding: 2px 10px 6px;
+    color: var(--tertiary);
     font-size: 11px;
-    font-weight: 550;
+  }
+
+  .du-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 56px 78px 84px;
+    column-gap: 16px;
+    align-items: center;
+    padding: 7.5px 10px;
+    border-radius: 8px;
+  }
+
+  .du-row.click {
     cursor: pointer;
   }
 
-  .seg-control button.active {
-    color: var(--text);
-    background: var(--card-hover);
+  .du-row.click:hover {
+    background: var(--desk-card-hover);
   }
 
-  .svg-wrap {
-    width: 100%;
-  }
-
-  .trend-svg {
-    display: block;
-    width: 100%;
-    height: auto;
-  }
-
-  .grid-line {
-    stroke: var(--separator);
-    stroke-width: 1;
-  }
-
-  .axis-label {
-    fill: var(--secondary);
-    font-size: 10.5px;
-  }
-
-  .bar-group {
-    transition: opacity 120ms ease;
-  }
-
-  .bar-group--muted {
-    opacity: 0.42;
-  }
-
-  .chart-empty {
-    margin: 0;
-    padding: 28px 0;
-    color: var(--secondary);
-    font-size: 12px;
-    text-align: center;
-  }
-
-  .table-scroll {
-    overflow-x: auto;
-  }
-
-  .desk-table {
-    width: 100%;
-    border-collapse: collapse;
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
-  }
-
-  .desk-table th {
-    padding: 7px 8px;
-    border-bottom: 1px solid var(--separator);
-    color: var(--secondary);
-    font-size: 11px;
-    font-weight: 600;
-    text-align: left;
-    white-space: nowrap;
-  }
-
-  .desk-table td {
-    padding: 8px;
-    border-bottom: 1px solid var(--separator);
-    vertical-align: middle;
-  }
-
-  .desk-table tbody tr:last-child td {
-    border-bottom: 0;
-  }
-
-  .desk-table .num {
-    text-align: right;
-    white-space: nowrap;
-  }
-
-  .empty-cell {
-    padding: 18px;
-    color: var(--secondary);
-    text-align: center;
-  }
-
-  .account-cell {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-
-  .mini-badge {
-    padding: 1px 6px;
-    border-radius: 999px;
-    font-size: 10px;
-    font-weight: 600;
-  }
-
-  .mini-badge--info {
-    color: var(--info);
-    background: var(--info-bg);
-  }
-
-  .mini-badge--warn {
-    color: var(--warning);
-    background: var(--warning-bg);
-  }
-
-  .model-code {
-    font-family: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  .du-row--model {
+    padding-top: 5px;
+    padding-bottom: 5px;
     font-size: 11.5px;
   }
 
-  .effort-pill {
-    display: inline-block;
-    padding: 1px 7px;
-    border-radius: 999px;
+  .du-row-id {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .du-chev {
+    display: inline-grid;
+    width: 11px;
+    color: var(--tertiary);
+    transition: transform 130ms ease;
+  }
+
+  .du-chev.open {
+    transform: rotate(90deg);
+  }
+
+  .du-dot {
+    width: 8px;
+    height: 8px;
+    flex-shrink: 0;
+    border-radius: 50%;
+  }
+
+  .du-acc-nm {
+    font-weight: 500;
+  }
+
+  .du-acc-nm.muted {
     color: var(--secondary);
-    background: var(--button-hover);
+  }
+
+  .du-model-nm {
+    overflow: hidden;
+    padding-left: 16px;
+    color: var(--secondary);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .du-plan {
+    display: inline-flex;
+    height: 17px;
+    flex-shrink: 0;
+    align-items: center;
+    padding: 0 6px;
+    border-radius: 99px;
+    color: var(--secondary);
+    background: rgba(128, 128, 136, 0.13);
     font-size: 10.5px;
+    font-weight: 500;
+  }
+
+  .du-act-dot {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
+    border-radius: 50%;
+    background: var(--meter-fill);
+  }
+
+  .du-r {
+    text-align: right;
+  }
+
+  .du-sec {
+    color: var(--secondary);
+  }
+
+  .du-ter {
+    color: var(--tertiary);
+  }
+
+  .du-strong {
     font-weight: 600;
   }
 
-  .effort-pill--xhigh,
-  .effort-pill--high,
-  .effort-pill--thinking {
-    color: var(--info);
-    background: var(--info-bg);
+  .du-bar {
+    grid-column: 1 / -1;
+    height: 4px;
+    margin: 5.5px 0 0 22px;
+    overflow: hidden;
+    border-radius: 99px;
+    background: var(--meter-track);
   }
 
-  .effort-pill--fast {
-    color: var(--warning);
-    background: var(--warning-bg);
+  .du-bar--flat {
+    margin-left: 15px;
+  }
+
+  .du-bar i {
+    display: block;
+    height: 100%;
+    border-radius: 99px;
+  }
+
+  .du-bar i.hatch {
+    background-color: transparent !important;
+    background-image: repeating-linear-gradient(
+      135deg,
+      currentColor 0 1.6px,
+      transparent 1.6px 3.8px
+    ) !important;
+  }
+
+  .du-children {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    margin-left: 16px;
+    padding-left: 10px;
+    border-left: 1px solid var(--separator);
+  }
+
+  .du-empty {
+    padding: 16px 10px;
+    color: var(--tertiary);
+    font-size: 12px;
+    text-align: center;
   }
 </style>

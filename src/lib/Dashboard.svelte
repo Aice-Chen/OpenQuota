@@ -57,8 +57,8 @@
     onOpenProviderCustomize: (providerId: string) => void;
     onRenameProvider: (providerId: string) => void;
     onRenameAccount?: (accountId: string) => void;
-    onShare: (providerId: string, accountProviderId?: string) => void;
-    onShareTotal: (projection: SpendProjection) => boolean | Promise<boolean>;
+    onShare?: (providerId: string, accountProviderId?: string) => void;
+    onShareTotal?: (projection: SpendProjection) => boolean | Promise<boolean>;
     onRefresh: (providerId: string) => void | Promise<void>;
     onOpenProviderLink: (providerId: string, linkIndex: number) => void;
     onContentMorph: () => void;
@@ -84,7 +84,6 @@
     onOpenProviderCustomize,
     onRenameProvider,
     onRenameAccount,
-    onShare,
     onShareTotal,
     onRefresh,
     onOpenProviderLink,
@@ -331,7 +330,7 @@
     metricMenu = null;
     const focusFirstItem = event.button !== 2;
     const provider = settings.providers.find((item) => item.id === providerId);
-    const menuHeight = provider && canRenameProvider(provider.id, renamableProviderIds) ? 204 : 174;
+    const menuHeight = provider && canRenameProvider(provider.id, renamableProviderIds) ? 168 : 138;
     providerMenu = {
       id: providerId,
       accountId,
@@ -916,13 +915,6 @@
       {/if}
       <button type="button" role="menuitem" onclick={() => onOpenProviderCustomize(menuProvider.id)}
         ><Icon name="sliders" size={15} />{t('common.customizeEllipsis')}</button
-      >
-      <hr />
-      <button
-        type="button"
-        role="menuitem"
-        onclick={() => onShare(menuProvider.id, providerMenu?.accountId)}
-        ><Icon name="share" size={15} />{t('app.shareScreenshot')}</button
       >
     </div>
   {/if}

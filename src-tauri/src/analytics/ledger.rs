@@ -10,9 +10,10 @@ use crate::{
             TRACK_UNATTRIBUTED,
         },
         models::{
-            AccountTokenAnalyticsRow, AnalyticsFilterOption, AnalyticsTimePreset,
-            ModelTokenAnalyticsRow, TokenAnalyticsFilterCatalog, TokenAnalyticsQuery,
-            TokenAnalyticsResult, TokenAnalyticsSummary, TokenTrendPoint,
+            AccountModelTokenAnalyticsRow, AccountTokenAnalyticsRow, AnalyticsFilterOption,
+            AnalyticsTimePreset, FamilyTrendSlice, ModelTokenAnalyticsRow,
+            TokenAnalyticsFilterCatalog, TokenAnalyticsQuery, TokenAnalyticsResult,
+            TokenAnalyticsSummary, TokenTrendPoint,
         },
         timeline::{
             archived_slot_id, is_shared_log_multi_account_family, load_timeline_by_family,
@@ -617,6 +618,8 @@ pub fn execute_token_analytics_query(
     let mut daily_buckets = BTreeMap::<i64, TokenTrendPoint>::new();
     let mut account_accumulators = HashMap::<String, AccountAccum>::new();
     let mut model_accumulators = HashMap::<(String, String, String, String), ModelAccum>::new();
+    let mut account_model_accumulators =
+        HashMap::<(String, String, String, bool), ModelAccum>::new();
 
     for event in &filtered {
         let total = event.total_tokens();
@@ -675,6 +678,17 @@ pub fn execute_token_analytics_query(
             event.reasoning_effort.clone(),
         );
         model_accumulators.entry(model_key).or_default().add(event);
+
+        let account_model_key = (
+            event.resolved_account_id.clone(),
+            event.family_id.clone(),
+            event.model.clone(),
+            event.is_unattributed,
+        );
+        account_model_accumulators
+            .entry(account_model_key)
+            .or_default()
+            .add(event);
     }
 
     let mut by_account = Vec::with_capacity(account_accumulators.len());
@@ -828,6 +842,36 @@ pub fn execute_token_analytics_query(
             .then_with(|| a.reasoning_effort.cmp(&b.reasoning_effort))
     });
 
+    let mut by_account_model = account_model_accumulators
+        .into_iter()
+        .map(|((account_id, family_id, model, is_unattributed), acc)| {
+            let prompt_tokens = acc.prompt_tokens();
+            let total_tokens = prompt_tokens.saturating_add(acc.output_tokens);
+            AccountModelTokenAnalyticsRow {
+                account_id,
+                family_id,
+                model,
+                is_unattributed,
+                prompt_tokens,
+                cache_read_tokens: acc.cache_read_tokens,
+                total_tokens,
+                estimated_cost_usd: acc.estimated_cost_usd,
+            }
+        })
+        .collect::<Vec<_>>();
+
+    by_account_model.sort_by(|a, b| {
+        a.account_id
+            .cmp(&b.account_id)
+            .then_with(|| {
+                b.estimated_cost_usd
+                    .partial_cmp(&a.estimated_cost_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.total_tokens.cmp(&a.total_tokens))
+            .then_with(|| a.model.cmp(&b.model))
+    });
+
     let prompt_tokens = summary_uncached
         .saturating_add(summary_cache_write)
         .saturating_add(summary_cache_read);
@@ -868,12 +912,28 @@ pub fn execute_token_analytics_query(
         has_unattributed_usage: unattributed_tokens > 0,
     };
 
+    let hourly_series = hourly_buckets
+        .into_values()
+        .map(|mut p| {
+            p.by_family.sort_by(|a, b| a.family_id.cmp(&b.family_id));
+            p
+        })
+        .collect();
+    let daily_series = daily_buckets
+        .into_values()
+        .map(|mut p| {
+            p.by_family.sort_by(|a, b| a.family_id.cmp(&b.family_id));
+            p
+        })
+        .collect();
+
     Ok(TokenAnalyticsResult {
         summary,
-        hourly_series: hourly_buckets.into_values().collect(),
-        daily_series: daily_buckets.into_values().collect(),
+        hourly_series,
+        daily_series,
         by_account,
         by_model,
+        by_account_model,
         available_filters,
     })
 }
@@ -1187,6 +1247,20 @@ fn accumulate_trend(point: &mut TokenTrendPoint, event: &ResolvedUsageEvent) {
     point.total_tokens = point.total_tokens.saturating_add(event.total_tokens());
     point.turn_count = point.turn_count.saturating_add(event.turn_count);
     point.estimated_cost_usd += event.estimated_cost_usd;
+    if let Some(slice) = point
+        .by_family
+        .iter_mut()
+        .find(|s| s.family_id == event.family_id)
+    {
+        slice.total_tokens = slice.total_tokens.saturating_add(event.total_tokens());
+        slice.estimated_cost_usd += event.estimated_cost_usd;
+    } else {
+        point.by_family.push(FamilyTrendSlice {
+            family_id: event.family_id.clone(),
+            total_tokens: event.total_tokens(),
+            estimated_cost_usd: event.estimated_cost_usd,
+        });
+    }
 }
 
 #[derive(Default)]

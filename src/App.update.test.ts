@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.svelte';
+import SettingsScreen from './lib/SettingsScreen.svelte';
 import type { SettingsViewState, UpdateProgress } from './lib/types';
 import { liveState, providerCatalog, settingsState } from './test/appFixtures';
 
@@ -18,9 +19,28 @@ vi.mock('@tauri-apps/api/window', () => ({
     innerSize: () => Promise.resolve({ width: 320, height: 600 }),
   }),
 }));
+vi.mock('./lib/updateSchedule', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/updateSchedule')>();
+  return {
+    ...actual,
+    automaticUpdateDelay: (lastSuccessfulCheck: string | null, now?: number) => {
+      const delay = actual.automaticUpdateDelay(lastSuccessfulCheck, now);
+      return delay === actual.UPDATE_STARTUP_DELAY_MS ? 0 : delay;
+    },
+  };
+});
 
 type InvokeArgs = { settings?: SettingsViewState['settings'] };
 type InvokeImplementation = (command: string, args?: InvokeArgs) => unknown;
+
+const dueUpdateSettings: SettingsViewState = {
+  ...settingsState,
+  settings: {
+    ...settingsState.settings,
+    autoCheckUpdates: true,
+    lastUpdateCheckAt: '2020-01-01T00:00:00.000Z',
+  },
+};
 
 function mockInvoke(implementation: InvokeImplementation) {
   mocks.invoke.mockImplementation((command: string, args?: InvokeArgs) => {
@@ -44,11 +64,11 @@ describe('OpenQuota update lifecycle', () => {
     mocks.invoke.mockReset();
     mockInvoke((command: string, args?: InvokeArgs) => {
       if (command === 'get_usage_state') return Promise.resolve(liveState);
-      if (command === 'get_app_settings') return Promise.resolve(settingsState);
+      if (command === 'get_app_settings') return Promise.resolve(dueUpdateSettings);
       if (command === 'save_app_settings')
         return Promise.resolve({
-          ...settingsState,
-          settings: args?.settings ?? settingsState.settings,
+          ...dueUpdateSettings,
+          settings: args?.settings ?? dueUpdateSettings.settings,
         });
       if (command === 'check_for_updates')
         return Promise.resolve({
@@ -67,53 +87,59 @@ describe('OpenQuota update lifecycle', () => {
     vi.restoreAllMocks();
   });
 
-  it('checks for updates manually and persists the macOS menu bar style', async () => {
-    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)',
-    );
-    render(App);
-    await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+  it('persists the macOS menu bar style in SettingsScreen and hides it on Windows', async () => {
+    const onChange = vi.fn();
+    const onCheckForUpdates = vi.fn();
+    render(SettingsScreen, {
+      settingsView: settingsState,
+      platform: 'macos',
+      panelHeightMode: 'automatic',
+      onChange,
+      onPanelHeightModeChange: vi.fn(),
+      onRequestNotifications: vi.fn(),
+      onOpenNotificationSettings: vi.fn(),
+      updateError: null,
+      checkingUpdate: false,
+      onCheckForUpdates,
+      onCustomize: vi.fn(),
+      onCopyLogPath: vi.fn().mockResolvedValue(undefined),
+      onOpenLogFolder: vi.fn().mockResolvedValue(undefined),
+      onResetAllSettings: vi.fn(),
+    });
     await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
-    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith('check_for_updates'));
-    expect(await screen.findByText('OpenQuota 0.1.0 is up to date.')).toBeInTheDocument();
-    expect(document.querySelector('.settings-update-status')).toBeNull();
-    expect(mocks.invoke).toHaveBeenCalledWith(
-      'save_app_settings',
-      expect.objectContaining({
-        settings: expect.objectContaining({ lastUpdateCheckAt: expect.any(String) }),
-      }),
-    );
+    expect(onCheckForUpdates).toHaveBeenCalledTimes(1);
     await fireEvent.click(screen.getByRole('combobox', { name: 'Icon Style' }));
     await fireEvent.click(screen.getByRole('option', { name: 'Bars' }));
-    await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenCalledWith(
-        'save_app_settings',
-        expect.objectContaining({ settings: expect.objectContaining({ menuBarStyle: 'bars' }) }),
-      ),
-    );
-  });
+    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ menuBarStyle: 'bars' }));
 
-  it('hides the macOS-only icon style on other desktop platforms', async () => {
-    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(
-      'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-    );
-    render(App);
-    await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
+    cleanup();
+    render(SettingsScreen, {
+      settingsView: settingsState,
+      platform: 'windows',
+      panelHeightMode: 'automatic',
+      onChange,
+      onPanelHeightModeChange: vi.fn(),
+      onRequestNotifications: vi.fn(),
+      onOpenNotificationSettings: vi.fn(),
+      updateError: null,
+      checkingUpdate: false,
+      onCheckForUpdates,
+      onCustomize: vi.fn(),
+      onCopyLogPath: vi.fn().mockResolvedValue(undefined),
+      onOpenLogFolder: vi.fn().mockResolvedValue(undefined),
+      onResetAllSettings: vi.fn(),
+    });
     expect(screen.queryByRole('combobox', { name: 'Icon Style' })).not.toBeInTheDocument();
   });
 
   it('surfaces an available update on the dashboard and allows it to be dismissed', async () => {
     mockInvoke((command: string, args?: InvokeArgs) => {
       if (command === 'get_usage_state') return Promise.resolve(liveState);
-      if (command === 'get_app_settings') return Promise.resolve(settingsState);
+      if (command === 'get_app_settings') return Promise.resolve(dueUpdateSettings);
       if (command === 'save_app_settings')
         return Promise.resolve({
-          ...settingsState,
-          settings: args?.settings ?? settingsState.settings,
+          ...dueUpdateSettings,
+          settings: args?.settings ?? dueUpdateSettings.settings,
         });
       if (command === 'check_for_updates')
         return Promise.resolve({
@@ -127,28 +153,27 @@ describe('OpenQuota update lifecycle', () => {
       return Promise.resolve();
     });
     render(App);
-    await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
     expect(await screen.findByRole('region', { name: 'Update Available' })).toHaveTextContent(
       'OpenQuota 0.2.0 is ready to download.',
     );
     expect(screen.getByText('New release')).toBeInTheDocument();
     await fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(screen.queryByRole('region', { name: 'Update Available' })).not.toBeInTheDocument();
-    expect(mocks.invoke).toHaveBeenCalledWith(
-      'save_app_settings',
-      expect.objectContaining({
-        settings: expect.objectContaining({ dismissedUpdateVersion: '0.2.0' }),
-      }),
+    await waitFor(() =>
+      expect(mocks.invoke).toHaveBeenCalledWith(
+        'save_app_settings',
+        expect.objectContaining({
+          settings: expect.objectContaining({ dismissedUpdateVersion: '0.2.0' }),
+        }),
+      ),
     );
   });
 
   it('opens the package download page when in-app installation is unavailable', async () => {
     mockInvoke((command: string) => {
       if (command === 'get_usage_state') return Promise.resolve(liveState);
-      if (command === 'get_app_settings') return Promise.resolve(settingsState);
-      if (command === 'save_app_settings') return Promise.resolve(settingsState);
+      if (command === 'get_app_settings') return Promise.resolve(dueUpdateSettings);
+      if (command === 'save_app_settings') return Promise.resolve(dueUpdateSettings);
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: true,
@@ -162,9 +187,6 @@ describe('OpenQuota update lifecycle', () => {
       return Promise.resolve();
     });
     render(App);
-    await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
     await fireEvent.click(await screen.findByRole('button', { name: 'Download from GitHub' }));
     expect(mocks.invoke).toHaveBeenCalledWith('open_update_page');
   });
@@ -179,8 +201,8 @@ describe('OpenQuota update lifecycle', () => {
     );
     mockInvoke((command: string) => {
       if (command === 'get_usage_state') return Promise.resolve(liveState);
-      if (command === 'get_app_settings') return Promise.resolve(settingsState);
-      if (command === 'save_app_settings') return Promise.resolve(settingsState);
+      if (command === 'get_app_settings') return Promise.resolve(dueUpdateSettings);
+      if (command === 'save_app_settings') return Promise.resolve(dueUpdateSettings);
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: true,
@@ -195,9 +217,6 @@ describe('OpenQuota update lifecycle', () => {
     });
 
     render(App);
-    await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
     await fireEvent.click(await screen.findByRole('button', { name: 'Install Update' }));
     expect(mocks.invoke).toHaveBeenCalledWith('install_update');
 
@@ -224,8 +243,8 @@ describe('OpenQuota update lifecycle', () => {
   it('explains recoverable update failures and offers safe fallback actions', async () => {
     mockInvoke((command: string) => {
       if (command === 'get_usage_state') return Promise.resolve(liveState);
-      if (command === 'get_app_settings') return Promise.resolve(settingsState);
-      if (command === 'save_app_settings') return Promise.resolve(settingsState);
+      if (command === 'get_app_settings') return Promise.resolve(dueUpdateSettings);
+      if (command === 'save_app_settings') return Promise.resolve(dueUpdateSettings);
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: true,
@@ -247,16 +266,9 @@ describe('OpenQuota update lifecycle', () => {
     });
 
     render(App);
-    await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Check for Updates…' }));
     await fireEvent.click(await screen.findByRole('button', { name: 'Install Update' }));
-
     expect(await screen.findByRole('alert')).toHaveTextContent(
       'GitHub refused the update download.',
-    );
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      'Try again or download it from the release page.',
     );
     expect(screen.getByRole('button', { name: 'Try Again' })).toBeInTheDocument();
     await fireEvent.click(screen.getByRole('button', { name: 'View Release' }));

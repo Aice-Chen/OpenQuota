@@ -26,6 +26,9 @@
   let editorToggle = $state<HTMLButtonElement>();
   let removeTrigger = $state<HTMLButtonElement>();
   let removeCancelButton = $state<HTMLButtonElement>();
+  let mounted = true;
+  let requestEpoch = 0;
+  let loadedProviderId: string | null = null;
   const status = $derived<ApiKeyStatus>(credentialState?.status ?? 'notSet');
   const editable = $derived(status === 'notSet' || overrideExternal);
   const canClear = $derived(status === 'saved' || status === 'overrideActive');
@@ -73,41 +76,53 @@
   async function save() {
     const value = apiKey.trim();
     if (!value || saving) return;
+    const targetProviderId = providerId;
+    const epoch = ++requestEpoch;
     saving = true;
     error = null;
     notice = null;
     try {
-      const outcome = await saveProviderApiKey(providerId, value);
+      const outcome = await saveProviderApiKey(targetProviderId, value);
+      if (!mounted || epoch !== requestEpoch || providerId !== targetProviderId) return;
       credentialState = { providerId: outcome.providerId, status: outcome.status };
       availabilityError = null;
       resetEditor();
       notice = outcome.warning ?? null;
       await tick();
-      editorToggle?.focus();
+      if (mounted && providerId === targetProviderId) editorToggle?.focus();
     } catch (cause) {
+      if (!mounted || epoch !== requestEpoch || providerId !== targetProviderId) return;
       error = errorMessage(cause, t('apiKey.saveFailed'));
     } finally {
-      saving = false;
+      if (mounted && epoch === requestEpoch && providerId === targetProviderId) {
+        saving = false;
+      }
     }
   }
 
   async function remove() {
     if (saving) return;
+    const targetProviderId = providerId;
+    const epoch = ++requestEpoch;
     saving = true;
     error = null;
     notice = null;
     try {
-      const outcome = await deleteProviderApiKey(providerId);
+      const outcome = await deleteProviderApiKey(targetProviderId);
+      if (!mounted || epoch !== requestEpoch || providerId !== targetProviderId) return;
       credentialState = { providerId: outcome.providerId, status: outcome.status };
       availabilityError = null;
       resetEditor();
       notice = outcome.warning ?? null;
       await tick();
-      editorToggle?.focus();
+      if (mounted && providerId === targetProviderId) editorToggle?.focus();
     } catch (cause) {
+      if (!mounted || epoch !== requestEpoch || providerId !== targetProviderId) return;
       error = errorMessage(cause, t('apiKey.removeFailed'));
     } finally {
-      saving = false;
+      if (mounted && epoch === requestEpoch && providerId === targetProviderId) {
+        saving = false;
+      }
     }
   }
 
@@ -133,16 +148,39 @@
     void cancelRemoval();
   }
 
-  onMount(() => {
-    void getProviderApiKeyState(providerId)
+  function loadState(targetProviderId: string, epoch: number) {
+    credentialState = null;
+    supported = null;
+    availabilityError = null;
+    void getProviderApiKeyState(targetProviderId)
       .then((next) => {
+        if (!mounted || epoch !== requestEpoch || providerId !== targetProviderId) return;
         supported = next !== null;
         credentialState = next;
       })
       .catch((cause) => {
+        if (!mounted || epoch !== requestEpoch || providerId !== targetProviderId) return;
         supported = true;
         availabilityError = errorMessage(cause, t('apiKey.storeUnavailable'));
       });
+  }
+
+  $effect(() => {
+    const targetProviderId = providerId;
+    if (loadedProviderId === targetProviderId) return;
+    loadedProviderId = targetProviderId;
+    const epoch = ++requestEpoch;
+    saving = false;
+    open = false;
+    resetEditor();
+    loadState(targetProviderId, epoch);
+  });
+
+  onMount(() => {
+    return () => {
+      mounted = false;
+      requestEpoch += 1;
+    };
   });
 </script>
 

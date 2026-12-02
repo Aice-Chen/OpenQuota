@@ -19,7 +19,7 @@ vi.mock('@tauri-apps/api/window', () => ({
   }),
 }));
 
-type InvokeArgs = { settings?: SettingsViewState['settings'] };
+type InvokeArgs = { settings?: SettingsViewState['settings']; section?: string | null };
 type InvokeImplementation = (command: string, args?: InvokeArgs) => unknown;
 
 function mockInvoke(implementation: InvokeImplementation) {
@@ -55,7 +55,7 @@ describe('OpenQuota customization persistence and reorder', () => {
           ...settingsState,
           settings: args?.settings ?? settingsState.settings,
         });
-      if (command === 'reset_customization') return Promise.resolve(settingsState);
+      if (command === 'open_dashboard_window') return Promise.resolve();
       if (command === 'check_for_updates')
         return Promise.resolve({
           available: false,
@@ -70,40 +70,28 @@ describe('OpenQuota customization persistence and reorder', () => {
   });
   afterEach(cleanup);
 
-  it('uses an in-app confirmation sheet before resetting all customization', async () => {
-    const browserConfirm = vi.spyOn(window, 'confirm');
+  it('routes Customize… from a provider context menu to the Desktop Dashboard services pane', async () => {
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Reset all customization' }));
-
-    const dialog = screen.getByRole('alertdialog', { name: 'Reset All Customization?' });
-    expect(dialog).toHaveTextContent('restores every provider');
-    expect(browserConfirm).not.toHaveBeenCalled();
-    expect(mocks.invoke).not.toHaveBeenCalledWith('reset_customization');
-
-    await fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
-
-    await fireEvent.click(screen.getByRole('button', { name: 'Reset all customization' }));
-    await fireEvent.click(screen.getByRole('button', { name: 'Reset All' }));
-    await waitFor(() =>
-      expect(mocks.invoke).toHaveBeenCalledWith('reset_customization', {
-        expectedSettingsRevision: 0,
-        expectedAccountRevision: 0,
-      }),
-    );
-    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    await fireEvent.contextMenu(screen.getByRole('group', { name: 'Codex provider' }), {
+      clientX: 120,
+      clientY: 180,
+    });
+    expect(screen.queryByRole('menuitem', { name: 'Share Screenshot' })).not.toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Customize…' }));
+    expect(mocks.invoke).toHaveBeenCalledWith('open_dashboard_window', {
+      section: 'services:codex',
+    });
   });
 
-  it('undoes the latest customization with Ctrl+Z', async () => {
+  it('undoes the latest context-menu customization with Ctrl+Z', async () => {
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Customize' }));
-    const toggle = screen.getByRole('checkbox', { name: 'Enable codex' });
-    await fireEvent.click(toggle);
+    await fireEvent.contextMenu(screen.getByRole('group', { name: 'Codex provider' }), {
+      clientX: 120,
+      clientY: 180,
+    });
+    await fireEvent.click(screen.getByRole('menuitem', { name: 'Hide Codex' }));
     await waitFor(() =>
       expect(mocks.invoke).toHaveBeenCalledWith(
         'save_app_settings',
@@ -135,20 +123,20 @@ describe('OpenQuota customization persistence and reorder', () => {
     mockInvoke((command: string, args?: { settings?: SettingsViewState['settings'] }) => {
       if (command === 'get_usage_state') return Promise.resolve(liveState);
       if (command === 'get_app_settings') return Promise.resolve(settingsState);
-      if (command === 'save_app_settings') return Promise.reject('Launch at login is unavailable.');
+      if (command === 'save_app_settings') return Promise.reject('Window mode is unavailable.');
       return Promise.reject(new Error(`unexpected command ${command} ${String(args)}`));
     });
     render(App);
     await screen.findByText('Plus');
-    await fireEvent.click(screen.getByLabelText('Open options'));
-    await fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    const launchAtLogin = screen.getByRole('checkbox', { name: 'Launch at Login' });
+    const pin = screen.getByRole('button', { name: 'Pin on Top' });
+    await fireEvent.click(pin);
 
-    await fireEvent.click(launchAtLogin);
-
-    await waitFor(() => expect(launchAtLogin).not.toBeChecked());
-    expect(screen.getByRole('alert')).toHaveTextContent('Launch at login is unavailable.');
+    expect(await screen.findByRole('alert')).toHaveTextContent('Window mode is unavailable.');
     expect(mocks.invoke).toHaveBeenCalledWith('get_app_settings');
+    expect(screen.getByRole('button', { name: 'Pin on Top' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
   });
 
   it('reorders dashboard metrics directly with a custom drag lift', async () => {
@@ -274,12 +262,11 @@ describe('OpenQuota customization persistence and reorder', () => {
 
     handle.focus();
     await fireEvent.keyDown(handle, { key: 'Enter' });
-    expect(screen.queryByRole('heading', { name: 'Customize' })).not.toBeInTheDocument();
-    expect(screen.getByText('Plus')).toBeInTheDocument();
+    expect(mocks.invoke).not.toHaveBeenCalledWith('open_dashboard_window', expect.anything());
 
     handle.blur();
     await fireEvent.keyDown(document, { key: 'Enter' });
-    expect(await screen.findByRole('heading', { name: 'Customize' })).toBeInTheDocument();
+    expect(mocks.invoke).toHaveBeenCalledWith('open_dashboard_window', { section: 'services' });
   });
 
   it('restores the pre-drag layout when a reorder is cancelled', async () => {

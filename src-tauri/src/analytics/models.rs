@@ -92,6 +92,14 @@ pub struct TokenAnalyticsSummary {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FamilyTrendSlice {
+    pub family_id: String,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenTrendPoint {
     pub bucket_start_ms: i64,
     pub label: String,
@@ -103,6 +111,8 @@ pub struct TokenTrendPoint {
     pub total_tokens: u64,
     pub turn_count: u64,
     pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub by_family: Vec<FamilyTrendSlice>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,12 +159,27 @@ pub struct ModelTokenAnalyticsRow {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AccountModelTokenAnalyticsRow {
+    pub account_id: String,
+    pub family_id: String,
+    pub model: String,
+    pub is_unattributed: bool,
+    pub prompt_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub total_tokens: u64,
+    pub estimated_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenAnalyticsResult {
     pub summary: TokenAnalyticsSummary,
     pub hourly_series: Vec<TokenTrendPoint>,
     pub daily_series: Vec<TokenTrendPoint>,
     pub by_account: Vec<AccountTokenAnalyticsRow>,
     pub by_model: Vec<ModelTokenAnalyticsRow>,
+    #[serde(default)]
+    pub by_account_model: Vec<AccountModelTokenAnalyticsRow>,
     pub available_filters: TokenAnalyticsFilterCatalog,
 }
 
@@ -215,6 +240,8 @@ pub struct CapacityPoolSummary {
     pub quota_label: String,
     pub plan: Option<String>,
     pub current_used_percent: Option<f64>,
+    #[serde(default)]
+    pub current_cycle_cost_usd: Option<f64>,
     pub current_resets_at: Option<String>,
     pub period_seconds: u64,
     pub quantization_step_percent: f64,

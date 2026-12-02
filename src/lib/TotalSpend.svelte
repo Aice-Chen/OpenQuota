@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
   import Icon from './Icon.svelte';
   import { t } from './i18n.svelte';
   import { formatSpendValue, totalSpendRingCenter } from './metricFormat';
@@ -16,9 +15,9 @@
     settings: AppSettings;
     catalog: ProviderCatalogIndex;
     onChange: (settings: AppSettings) => void;
-    onShare: (projection: SpendProjection) => boolean | Promise<boolean>;
+    onShare?: (projection: SpendProjection) => boolean | Promise<boolean>;
   }
-  let { providers, settings, catalog, onChange, onShare }: Props = $props();
+  let { providers, settings, catalog, onChange }: Props = $props();
   const providerDisplayName = (id: string) => catalog.displayName(id, settings.providerNames);
   const projection = $derived(
     projectSpend(providers, settings.totalSpendPeriod, settings.totalSpendMetric),
@@ -28,12 +27,6 @@
   const periodIndex = $derived(
     settings.totalSpendPeriod === 'today' ? 0 : settings.totalSpendPeriod === 'yesterday' ? 1 : 2,
   );
-  let shareCopied = $state(false);
-  let shareTimer: ReturnType<typeof setTimeout> | undefined;
-
-  onDestroy(() => {
-    if (shareTimer) clearTimeout(shareTimer);
-  });
 
   function display(value: number | null) {
     if (value === null) return '—';
@@ -51,19 +44,8 @@
     }
     return exact;
   }
-  function metricTitle() {
-    if (settings.totalSpendMetric === 'tokens') return t('spend.tokens');
-    if (settings.totalSpendMetric === 'costPerMillion') return t('spend.costPerMillion');
-    return t('spend.cost');
-  }
   function patch(patch: Partial<AppSettings>) {
     onChange({ ...settings, ...patch });
-  }
-  async function share() {
-    if (!(await onShare(projection))) return;
-    shareCopied = true;
-    if (shareTimer) clearTimeout(shareTimer);
-    shareTimer = setTimeout(() => (shareCopied = false), 1400);
   }
 </script>
 
@@ -96,14 +78,6 @@
         role="img"><Icon name="about" size={13} strokeWidth={1.9} /></span
       >
     </div>
-    <button
-      class="icon-button icon-button--plain total-card__share"
-      type="button"
-      aria-label={t('spend.shareMetric', { metric: metricTitle() })}
-      data-tooltip={t('app.shareScreenshot')}
-      onclick={share}
-      ><Icon name={shareCopied ? 'check' : 'share'} size={14} strokeWidth={1.8} /></button
-    >
   </div>
   <div class="total-card">
     <div class="period-switcher" aria-label={t('spend.periodAria')}>

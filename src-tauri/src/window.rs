@@ -27,8 +27,8 @@ pub const MAIN_WINDOW: &str = "main";
 pub const DASHBOARD_WINDOW: &str = "dashboard";
 pub const DASHBOARD_DEFAULT_WIDTH: f64 = 1000.0;
 pub const DASHBOARD_DEFAULT_HEIGHT: f64 = 680.0;
-pub const DASHBOARD_MIN_WIDTH: f64 = 840.0;
-pub const DASHBOARD_MIN_HEIGHT: f64 = 580.0;
+pub const DASHBOARD_MIN_WIDTH: f64 = 860.0;
+pub const DASHBOARD_MIN_HEIGHT: f64 = 560.0;
 pub const PANEL_WIDTH: f64 = 320.0;
 
 #[derive(Default)]
@@ -65,6 +65,7 @@ const PANEL_SCREEN_FRACTION: f64 = 0.85;
 const PANEL_RESIZE_SAVE_DELAY: Duration = Duration::from_millis(120);
 const LIGHT_PANEL_SURFACE: Color = Color(0xff, 0xff, 0xff, 0xff);
 const DARK_PANEL_SURFACE: Color = Color(0x1d, 0x1d, 0x1f, 0xff);
+const DARK_DASHBOARD_SURFACE: Color = Color(0x14, 0x14, 0x17, 0xff);
 
 #[derive(Clone, Copy)]
 struct PendingPanelHeight {
@@ -535,12 +536,29 @@ fn panel_surface_color(preference: ThemePreference, system_theme: Theme) -> Colo
     }
 }
 
+fn dashboard_surface_color(preference: ThemePreference, system_theme: Theme) -> Color {
+    match preference {
+        ThemePreference::Dark => DARK_DASHBOARD_SURFACE,
+        ThemePreference::Light => LIGHT_PANEL_SURFACE,
+        ThemePreference::System if system_theme == Theme::Dark => DARK_DASHBOARD_SURFACE,
+        ThemePreference::System => LIGHT_PANEL_SURFACE,
+    }
+}
+
 fn apply_panel_surface_for_theme(
     window: &WebviewWindow,
     preference: ThemePreference,
     system_theme: Theme,
 ) -> tauri::Result<()> {
     window.set_background_color(Some(panel_surface_color(preference, system_theme)))
+}
+
+fn apply_dashboard_surface_for_theme(
+    window: &WebviewWindow,
+    preference: ThemePreference,
+    system_theme: Theme,
+) -> tauri::Result<()> {
+    window.set_background_color(Some(dashboard_surface_color(preference, system_theme)))
 }
 
 pub fn apply_panel_surface(
@@ -555,6 +573,19 @@ pub fn apply_panel_surface(
     };
     window.set_theme(native_theme)?;
     apply_panel_surface_for_theme(window, preference, window.theme().unwrap_or(Theme::Light))
+}
+
+pub fn apply_dashboard_surface(
+    window: &WebviewWindow,
+    preference: ThemePreference,
+) -> tauri::Result<()> {
+    let native_theme = match preference {
+        ThemePreference::Dark => Some(Theme::Dark),
+        ThemePreference::Light => Some(Theme::Light),
+        ThemePreference::System => None,
+    };
+    window.set_theme(native_theme)?;
+    apply_dashboard_surface_for_theme(window, preference, window.theme().unwrap_or(Theme::Light))
 }
 
 /// Brings the already-running application forward when a later launch is redirected to it by the
@@ -854,13 +885,32 @@ pub fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-pub fn normalize_dashboard_section(section: Option<&str>) -> &'static str {
-    match section.map(str::trim) {
-        Some("tokens") => "tokens",
-        Some("capacity") => "capacity",
-        Some("settings") => "settings",
-        Some("customize") => "customize",
-        _ => "overview",
+pub fn normalize_dashboard_section(section: Option<&str>) -> String {
+    let Some(trimmed) = section.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "quotas".to_owned();
+    };
+    if let Some(raw_id) = trimmed
+        .strip_prefix("services:")
+        .or_else(|| trimmed.strip_prefix("provider:"))
+    {
+        let clean_id: String = raw_id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '@' | '_' | '-' | '.'))
+            .collect();
+        return if clean_id.is_empty() {
+            "services".to_owned()
+        } else {
+            format!("services:{clean_id}")
+        };
+    }
+    match trimmed {
+        "quotas" | "overview" => "quotas".to_owned(),
+        "usage" | "tokens" => "usage".to_owned(),
+        "capacity" => "capacity".to_owned(),
+        "services" | "customize" => "services".to_owned(),
+        "settings" => "settings".to_owned(),
+        _ => "quotas".to_owned(),
     }
 }
 
@@ -886,7 +936,7 @@ pub fn open_dashboard_window_blocking(
         .lifecycle_lock
         .lock()
         .map_err(|_| "OpenQuota dashboard window state is unavailable.".to_owned())?;
-    coordinator.set_pending_section(target_section);
+    coordinator.set_pending_section(&target_section);
 
     if coordinator.is_closing() {
         for _ in 0..25 {
@@ -906,7 +956,7 @@ pub fn open_dashboard_window_blocking(
             && !coordinator.is_closing();
         if woke {
             let _ = existing.set_focus();
-            let _ = app.emit("dashboard-navigate", target_section);
+            let _ = app.emit("dashboard-navigate", &target_section);
             return Ok(());
         }
         for _ in 0..25 {
@@ -929,7 +979,7 @@ pub fn open_dashboard_window_blocking(
         ThemePreference::Light => Some(Theme::Light),
         ThemePreference::System => None,
     };
-    let surface = panel_surface_color(preference, Theme::Dark);
+    let surface = dashboard_surface_color(preference, Theme::Dark);
     let url = format!("index.html?view=dashboard&section={target_section}");
     let mut builder =
         tauri::WebviewWindowBuilder::new(app, DASHBOARD_WINDOW, tauri::WebviewUrl::App(url.into()))
@@ -937,7 +987,8 @@ pub fn open_dashboard_window_blocking(
             .inner_size(DASHBOARD_DEFAULT_WIDTH, DASHBOARD_DEFAULT_HEIGHT)
             .min_inner_size(DASHBOARD_MIN_WIDTH, DASHBOARD_MIN_HEIGHT)
             .resizable(true)
-            .decorations(true)
+            .decorations(false)
+            .shadow(true)
             .skip_taskbar(false)
             .always_on_top(false)
             .background_color(surface)
@@ -948,7 +999,7 @@ pub fn open_dashboard_window_blocking(
     let dashboard = builder
         .build()
         .map_err(|error| format!("OpenQuota dashboard window could not be opened: {error}"))?;
-    let _ = apply_panel_surface_for_theme(
+    let _ = apply_dashboard_surface_for_theme(
         &dashboard,
         preference,
         dashboard.theme().unwrap_or(Theme::Light),
@@ -967,6 +1018,7 @@ pub fn spawn_open_dashboard_window(app: AppHandle, section: Option<String>) {
     });
 }
 
+#[allow(dead_code)]
 pub fn open_screen(app: &AppHandle, screen: &str) {
     app.state::<PopupDismissGuard>().cancel_pending();
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
@@ -1614,7 +1666,7 @@ pub fn handle_window_event(window: &Window, event: &WindowEvent) {
                         .map(|settings| settings.get().theme);
                     if preference == Some(ThemePreference::System) {
                         if let Some(webview) = app.get_webview_window(DASHBOARD_WINDOW) {
-                            let _ = apply_panel_surface_for_theme(
+                            let _ = apply_dashboard_surface_for_theme(
                                 &webview,
                                 ThemePreference::System,
                                 *theme,
@@ -1734,8 +1786,9 @@ mod tests {
 
     use super::{
         anchored_vertical_frame, anchored_vertical_frame_for_edge, clamp_rect_to_work_area,
-        panel_resize_edge_for_context, panel_resize_edge_for_frames, panel_surface_color,
-        PanelHeightMode, PanelResizeEdge, PanelResizeSession, VerticalFrame, DARK_PANEL_SURFACE,
+        dashboard_surface_color, normalize_dashboard_section, panel_resize_edge_for_context,
+        panel_resize_edge_for_frames, panel_surface_color, PanelHeightMode, PanelResizeEdge,
+        PanelResizeSession, VerticalFrame, DARK_DASHBOARD_SURFACE, DARK_PANEL_SURFACE,
         LIGHT_PANEL_SURFACE,
     };
     use crate::models::ThemePreference;
@@ -1840,6 +1893,43 @@ mod tests {
             panel_surface_color(ThemePreference::System, Theme::Light),
             LIGHT_PANEL_SURFACE
         );
+        assert_eq!(
+            dashboard_surface_color(ThemePreference::Dark, Theme::Light),
+            DARK_DASHBOARD_SURFACE
+        );
+        assert_eq!(
+            dashboard_surface_color(ThemePreference::System, Theme::Dark),
+            DARK_DASHBOARD_SURFACE
+        );
+        assert_eq!(
+            dashboard_surface_color(ThemePreference::Light, Theme::Dark),
+            LIGHT_PANEL_SURFACE
+        );
+    }
+
+    #[test]
+    fn dashboard_section_normalization_maps_canonical_and_legacy_targets() {
+        assert_eq!(normalize_dashboard_section(None), "quotas");
+        assert_eq!(normalize_dashboard_section(Some("overview")), "quotas");
+        assert_eq!(normalize_dashboard_section(Some("quotas")), "quotas");
+        assert_eq!(normalize_dashboard_section(Some("tokens")), "usage");
+        assert_eq!(normalize_dashboard_section(Some("usage")), "usage");
+        assert_eq!(normalize_dashboard_section(Some("capacity")), "capacity");
+        assert_eq!(normalize_dashboard_section(Some("customize")), "services");
+        assert_eq!(normalize_dashboard_section(Some("services")), "services");
+        assert_eq!(
+            normalize_dashboard_section(Some("services:claude@1234abcd")),
+            "services:claude@1234abcd"
+        );
+        assert_eq!(
+            normalize_dashboard_section(Some("provider:codex")),
+            "services:codex"
+        );
+        assert_eq!(
+            normalize_dashboard_section(Some("services:   ")),
+            "services"
+        );
+        assert_eq!(normalize_dashboard_section(Some("settings")), "settings");
     }
 
     #[test]

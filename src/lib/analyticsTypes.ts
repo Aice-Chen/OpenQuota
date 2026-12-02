@@ -1,4 +1,13 @@
-export type DashboardSection = 'overview' | 'tokens' | 'capacity' | 'settings' | 'customize';
+export type DashboardSection =
+  | 'quotas'
+  | 'usage'
+  | 'capacity'
+  | 'services'
+  | 'settings'
+  | 'overview'
+  | 'tokens'
+  | 'customize'
+  | `services:${string}`;
 
 export type AnalyticsTimePreset =
   'current5h' | 'current7d' | 'today' | '7d' | '30d' | '90d' | '365d' | 'custom';
@@ -55,6 +64,12 @@ export interface TokenAnalyticsSummary {
   hasUnattributedUsage: boolean;
 }
 
+export interface FamilyTrendSlice {
+  familyId: string;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
 export interface TokenTrendPoint {
   bucketStartMs: number;
   label: string;
@@ -66,6 +81,7 @@ export interface TokenTrendPoint {
   totalTokens: number;
   turnCount: number;
   estimatedCostUsd: number;
+  byFamily?: FamilyTrendSlice[];
 }
 
 export interface AccountTokenAnalyticsRow {
@@ -106,12 +122,24 @@ export interface ModelTokenAnalyticsRow {
   estimatedCostUsd: number;
 }
 
+export interface AccountModelTokenAnalyticsRow {
+  accountId: string;
+  familyId: string;
+  model: string;
+  isUnattributed: boolean;
+  promptTokens: number;
+  cacheReadTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
 export interface TokenAnalyticsResult {
   summary: TokenAnalyticsSummary;
   hourlySeries: TokenTrendPoint[];
   dailySeries: TokenTrendPoint[];
   byAccount: AccountTokenAnalyticsRow[];
   byModel: ModelTokenAnalyticsRow[];
+  byAccountModel?: AccountModelTokenAnalyticsRow[];
   availableFilters: TokenAnalyticsFilterCatalog;
 }
 
@@ -164,6 +192,7 @@ export interface CapacityPoolSummary {
   quotaLabel: string;
   plan: string | null;
   currentUsedPercent: number | null;
+  currentCycleCostUsd?: number | null;
   currentResetsAt: string | null;
   periodSeconds: number;
   quantizationStepPercent: number;

@@ -15,6 +15,14 @@
     max-width: none;
   }
 
+  html.dashboard-window-root,
+  html.dashboard-window-root body,
+  html.dashboard-window-root #app {
+    max-width: none;
+    height: 100%;
+    overflow: hidden;
+  }
+
   .screen {
     min-height: 0;
   }
