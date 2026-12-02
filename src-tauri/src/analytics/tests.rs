@@ -3475,3 +3475,248 @@ fn current_cycle_cost_rejects_post_cycle_start_history_clear_for_isolated_accoun
         "post-cycle-start history clear with >0% first observation must not report truncated post-clear cost as full-cycle cost"
     );
 }
+
+#[test]
+fn schema_v4_migrates_persisted_antigravity_gemini4_pools_and_attributes_capacity() {
+    let raw_dir = tempdir().unwrap();
+    let db_path = raw_dir.path().join("upgrade-v3-to-v4.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        schema::initialize(&conn).unwrap();
+        conn.execute(
+            "UPDATE analytics_meta SET int_value = 3 WHERE key = 'analytics_schema_version'",
+            [],
+        )
+        .unwrap();
+
+        for (uid, source_key, model) in [
+            (
+                "agy-carbon",
+                "shared:antigravity:carbon.db",
+                "gemini-4-carbon",
+            ),
+            ("agy-neon", "shared:antigravity:neon.db", "gemini-4-neon"),
+            (
+                "agy-hydrogen",
+                "shared:antigravity:hydrogen.db",
+                "gemini-4-hydrogen-tiered-high",
+            ),
+            ("agy-argon", "shared:antigravity:argon.db", "gemini-4-argon"),
+            (
+                "agy-opaque",
+                "shared:antigravity:opaque.db",
+                "model_placeholder_m99",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO analytics_ingested_files (
+                   source_key, physical_path, size, modified_nanos, event_count, ingested_at_ms
+                 ) VALUES (?1, ?1, 1024, 9999, 1, 1000)",
+                rusqlite::params![source_key],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO analytics_usage_events (
+                   event_uid, timestamp_ms, family_id, source_track, isolated_account_id,
+                   source_key, quota_pool, model, reasoning_effort,
+                   uncached_input_tokens, cache_write_tokens, cache_read_tokens,
+                   output_tokens, reasoning_tokens, turn_count, estimated_cost_usd
+                 ) VALUES (?1, 2000, 'antigravity', 'shared', NULL, ?2, 'antigravity_other', ?3, 'standard', 1000, 0, 0, 500, 0, 1, 1.25)",
+                rusqlite::params![uid, source_key, model],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO analytics_usage_events (
+               event_uid, timestamp_ms, family_id, source_track, isolated_account_id,
+               source_key, quota_pool, model, reasoning_effort,
+               uncached_input_tokens, cache_write_tokens, cache_read_tokens,
+               output_tokens, reasoning_tokens, turn_count, estimated_cost_usd
+             ) VALUES ('claude-v3', 2000, 'claude', 'shared', NULL, 'claude:s', 'session_weekly', 'claude-opus-5-5', 'standard', 1000, 0, 0, 500, 0, 1, 2.0)",
+            [],
+        )
+        .unwrap();
+
+        schema::initialize(&conn).unwrap();
+
+        let version: i64 = conn
+            .query_row(
+                "SELECT int_value FROM analytics_meta WHERE key = 'analytics_schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, schema::ANALYTICS_SCHEMA_VERSION);
+
+        for uid in ["agy-carbon", "agy-neon", "agy-hydrogen", "agy-argon"] {
+            let pool: String = conn
+                .query_row(
+                    "SELECT quota_pool FROM analytics_usage_events WHERE event_uid = ?1",
+                    [uid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                pool, "gemini_pro",
+                "{uid} must migrate in-place to gemini_pro"
+            );
+        }
+
+        let carbon_wm_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM analytics_ingested_files WHERE source_key = 'shared:antigravity:carbon.db'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            carbon_wm_count, 1,
+            "already-reclassified Gemini 4 DB watermarks should remain intact"
+        );
+
+        let opaque_wm_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM analytics_ingested_files WHERE source_key = 'shared:antigravity:opaque.db'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            opaque_wm_count, 0,
+            "opaque Antigravity DB watermarks still in antigravity_other must be invalidated for display_name rescan"
+        );
+
+        let claude_pool: String = conn
+            .query_row(
+                "SELECT quota_pool FROM analytics_usage_events WHERE event_uid = 'claude-v3'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claude_pool, "session_weekly");
+    }
+
+    let agy = MockAccountRuntime::new(
+        "antigravity",
+        "Antigravity",
+        Some("agy-v4-11111111"),
+        true,
+        true,
+        false,
+    );
+    let harness = TestHarness::new(vec![agy]);
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 2, 0, 0, 0).unwrap();
+    let resets_week = t0 + Duration::days(6);
+    let resets_5h = t0 + Duration::hours(4);
+
+    crate::analytics::timeline::reconcile_active_accounts(
+        &harness.storage,
+        &harness.registry,
+        (t0 - Duration::hours(1)).timestamp_millis(),
+    )
+    .unwrap();
+
+    let observe_agy = |at: chrono::DateTime<Utc>, week_used: f64, session_used: f64| {
+        let snap = ProviderSnapshot {
+            provider_id: "antigravity".to_owned(),
+            plan: Some("AI Ultra".to_owned()),
+            quotas: vec![
+                QuotaWindow {
+                    id: "geminiWeekly".to_owned(),
+                    label: "Gemini · Week".to_owned(),
+                    used_percent: week_used,
+                    resets_at: Some(resets_week),
+                    period_seconds: 604_800,
+                    format: QuotaFormat::Percent,
+                    used_value: None,
+                    limit_value: None,
+                    unit: None,
+                    estimated: false,
+                    source_note: None,
+                },
+                QuotaWindow {
+                    id: "geminiPro".to_owned(),
+                    label: "Gemini · 5h".to_owned(),
+                    used_percent: session_used,
+                    resets_at: Some(resets_5h),
+                    period_seconds: 18_000,
+                    format: QuotaFormat::Percent,
+                    used_value: None,
+                    limit_value: None,
+                    unit: None,
+                    estimated: false,
+                    source_note: None,
+                },
+            ],
+            value_metrics: Vec::new(),
+            status_metrics: Vec::new(),
+            notices: Vec::new(),
+            usage: UsageHistory::default(),
+            warnings: Vec::new(),
+            refreshed_at: at,
+        };
+        record_snapshot_observations(
+            &harness.storage,
+            "antigravity",
+            Some("agy-v4-11111111"),
+            &snap,
+        )
+        .unwrap();
+        harness
+            .storage
+            .save_snapshot_for_identity(&snap, Some("agy-v4-11111111"))
+            .unwrap();
+    };
+
+    observe_agy(t0, 0.0, 0.0);
+    harness
+        .storage
+        .with_connection(|conn| {
+            conn.execute(
+                "UPDATE analytics_meta SET int_value = 3 WHERE key = 'analytics_schema_version'",
+                [],
+            )?;
+            conn.execute(
+                "INSERT INTO analytics_usage_events (
+                   event_uid, timestamp_ms, family_id, source_track, isolated_account_id,
+                   source_key, quota_pool, model, reasoning_effort,
+                   uncached_input_tokens, cache_write_tokens, cache_read_tokens,
+                   output_tokens, reasoning_tokens, turn_count, estimated_cost_usd
+                 ) VALUES (
+                   'ev-gemini4-carbon', ?1, 'antigravity', 'shared', NULL,
+                   'shared:antigravity:live.db', 'antigravity_other', 'gemini-4-carbon', 'high',
+                   200000, 0, 0, 50000, 0, 1, 25.0
+                 )",
+                rusqlite::params![(t0 + Duration::minutes(30)).timestamp_millis()],
+            )?;
+            schema::initialize(conn)?;
+            Ok(())
+        })
+        .unwrap();
+    observe_agy(t0 + Duration::hours(1), 25.0, 50.0);
+
+    let engine = harness.engine(CollectorSources::default());
+    let cap = engine
+        .query_capacity_analytics_at(
+            &CapacityAnalyticsQuery::default(),
+            t0 + Duration::hours(1) + Duration::minutes(5),
+        )
+        .unwrap();
+    let weekly_pool = cap
+        .pools
+        .iter()
+        .find(|p| p.provider_id == "antigravity" && p.quota_id == "geminiWeekly")
+        .expect("geminiWeekly pool");
+    assert_eq!(weekly_pool.high_confidence_count, 1);
+    assert!((weekly_pool.median_high_confidence_cap_100_usd.unwrap() - 100.0).abs() < 1e-6);
+    assert!((weekly_pool.current_cycle_cost_usd.unwrap() - 25.0).abs() < 1e-6);
+
+    let session_pool = cap
+        .pools
+        .iter()
+        .find(|p| p.provider_id == "antigravity" && p.quota_id == "geminiPro")
+        .expect("geminiPro pool");
+    assert_eq!(session_pool.high_confidence_count, 1);
+    assert!((session_pool.median_high_confidence_cap_100_usd.unwrap() - 50.0).abs() < 1e-6);
+    assert!((session_pool.current_cycle_cost_usd.unwrap() - 25.0).abs() < 1e-6);
+}

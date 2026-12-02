@@ -146,8 +146,9 @@ pub enum CloudOutcome {
 }
 
 #[derive(Clone, Copy)]
-pub enum CloudUserAgent {
+pub enum CloudUserAgent<'a> {
     Antigravity,
+    AntigravityHub(&'a str),
     Agy,
 }
 
@@ -262,10 +263,11 @@ impl AntigravityClient {
         path: &str,
         token: &str,
         body: Value,
-        user_agent: CloudUserAgent,
+        user_agent: CloudUserAgent<'_>,
     ) -> CloudOutcome {
         let ua = match user_agent {
             CloudUserAgent::Antigravity => self.hub_user_agent.as_str(),
+            CloudUserAgent::AntigravityHub(override_ua) => override_ua,
             CloudUserAgent::Agy => "agy",
         };
         for base in &self.cloud_bases {

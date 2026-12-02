@@ -1065,10 +1065,15 @@ pub fn antigravity_quota_pool(
         || combined.contains("openai")
     {
         "claude_gpt"
-    } else if combined.contains("gemini") && combined.contains("pro") {
-        "gemini_pro"
     } else if combined.contains("gemini") && combined.contains("flash") {
         "gemini_flash"
+    } else if combined.contains("gemini")
+        || combined.contains("neon")
+        || combined.contains("carbon")
+        || combined.contains("hydrogen")
+        || combined.contains("argon")
+    {
+        "gemini_pro"
     } else {
         "antigravity_other"
     }

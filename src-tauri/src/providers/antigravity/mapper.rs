@@ -938,6 +938,43 @@ pub fn debug_overage_signal(value: &Value) -> String {
     signals.join(", ")
 }
 
+pub fn debug_quota_summary_shape(value: &Value) -> String {
+    fn safe_val(v: &Value, depth: usize) -> Value {
+        if depth > 5 {
+            return Value::String("...".into());
+        }
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) => v.clone(),
+            Value::String(s) => {
+                if s.len() <= 80 && !s.contains('@') {
+                    Value::String(s.clone())
+                } else {
+                    Value::String("<redacted>".into())
+                }
+            }
+            Value::Array(arr) => {
+                Value::Array(arr.iter().map(|item| safe_val(item, depth + 1)).collect())
+            }
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, val) in map {
+                    let lower = k.to_ascii_lowercase();
+                    if lower.contains("email")
+                        || lower.contains("token")
+                        || lower.contains("project")
+                        || lower.contains("user") && !lower.contains("tier")
+                    {
+                        continue;
+                    }
+                    out.insert(k.clone(), safe_val(val, depth + 1));
+                }
+                Value::Object(out)
+            }
+        }
+    }
+    serde_json::to_string_pretty(&safe_val(value, 0)).unwrap_or_default()
+}
+
 pub fn build_credits_metric(sources: &[&Value], summary: Option<&Value>) -> Option<ValueMetric> {
     if summary.is_some_and(value_reports_overage_disabled)
         || sources.iter().copied().any(value_reports_overage_disabled)
@@ -1349,5 +1386,61 @@ mod tests {
             super::build_credits_metric(&[&ls_load_assist], Some(&summary_proto3_disabled))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parses_hub_3x_gemini4_and_claude_5h_and_weekly_summary() {
+        let value = json!({
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "description": "Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
+                    "buckets": [
+                        {
+                            "bucketId": "gemini-weekly",
+                            "displayName": "Weekly Limit Remaining",
+                            "remainingFraction": 0.60,
+                            "resetTime": "2026-12-08T06:17:50Z",
+                            "window": "weekly"
+                        },
+                        {
+                            "bucketId": "gemini-5h",
+                            "displayName": "Five Hour Limit Remaining",
+                            "remainingFraction": 0.54,
+                            "resetTime": "2026-12-02T09:11:22Z",
+                            "window": "5h"
+                        }
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "description": "Models within this group: Claude Opus 5.5, Claude Sonnet 5.5",
+                    "buckets": [
+                        {
+                            "bucketId": "3p-weekly",
+                            "displayName": "Weekly Limit Remaining",
+                            "remainingFraction": 1.0,
+                            "window": "weekly"
+                        },
+                        {
+                            "bucketId": "3p-5h",
+                            "displayName": "Five Hour Limit Remaining",
+                            "remainingFraction": 1.0,
+                            "window": "5h"
+                        }
+                    ]
+                }
+            ]
+        });
+        let quotas = parse_quota_summary(&value).unwrap();
+        assert_eq!(
+            quotas.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(),
+            ["geminiPro", "geminiWeekly", "claude", "claudeWeekly"]
+        );
+        assert_eq!(quotas[0].used_percent, 46.0);
+        assert_eq!(quotas[1].used_percent, 40.0);
+        assert_eq!(quotas[1].label, "Gemini · Week");
+        assert_eq!(quotas[2].used_percent, 0.0);
+        assert_eq!(quotas[3].used_percent, 0.0);
     }
 }

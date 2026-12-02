@@ -8,7 +8,8 @@ use crate::{
 };
 
 const DAY_MS: i64 = 86_400_000;
-pub const ANALYTICS_SCHEMA_VERSION: i64 = 3;
+const DISPOSABLE_REBUILD_MIN_VERSION: i64 = 3;
+pub const ANALYTICS_SCHEMA_VERSION: i64 = 4;
 const META_SCHEMA_VERSION: &str = "analytics_schema_version";
 const META_CLEARED_BEFORE_MS: &str = "cleared_before_ms";
 
@@ -42,7 +43,7 @@ pub fn initialize(connection: &Connection) -> Result<(), rusqlite::Error> {
         .optional()?
         .flatten();
 
-    let needs_disposable_rebuild = stored_version.unwrap_or(0) < ANALYTICS_SCHEMA_VERSION
+    let needs_disposable_rebuild = stored_version.unwrap_or(0) < DISPOSABLE_REBUILD_MIN_VERSION
         || (table_exists(connection, "analytics_ingested_files")?
             && (!has_column(connection, "analytics_ingested_files", "physical_path")?
                 || !has_column(connection, "analytics_ingested_files", "event_count")?));
@@ -135,11 +136,78 @@ pub fn initialize(connection: &Connection) -> Result<(), rusqlite::Error> {
            ON quota_observations(provider_id, quota_id, observed_at_ms);",
     )?;
 
+    if !needs_disposable_rebuild && stored_version.unwrap_or(0) < ANALYTICS_SCHEMA_VERSION {
+        connection.execute_batch("SAVEPOINT analytics_schema_upgrade;")?;
+        let migrate_result = (|| -> Result<(), rusqlite::Error> {
+            if stored_version.unwrap_or(0) < 4 {
+                migrate_v3_to_v4_antigravity_pools(connection)?;
+            }
+            upsert_schema_version(connection)?;
+            Ok(())
+        })();
+        match migrate_result {
+            Ok(()) => connection.execute_batch("RELEASE SAVEPOINT analytics_schema_upgrade;")?,
+            Err(err) => {
+                let _ = connection.execute_batch(
+                    "ROLLBACK TO SAVEPOINT analytics_schema_upgrade;
+                     RELEASE SAVEPOINT analytics_schema_upgrade;",
+                );
+                return Err(err);
+            }
+        }
+    } else {
+        upsert_schema_version(connection)?;
+    }
+
+    Ok(())
+}
+
+fn upsert_schema_version(connection: &Connection) -> Result<(), rusqlite::Error> {
     connection.execute(
         "INSERT INTO analytics_meta(key, int_value)
          VALUES (?1, ?2)
          ON CONFLICT(key) DO UPDATE SET int_value = excluded.int_value",
         params![META_SCHEMA_VERSION, ANALYTICS_SCHEMA_VERSION],
+    )?;
+    Ok(())
+}
+
+fn migrate_v3_to_v4_antigravity_pools(connection: &Connection) -> Result<(), rusqlite::Error> {
+    let distinct_models = {
+        let mut statement = connection.prepare(
+            "SELECT DISTINCT model
+             FROM analytics_usage_events
+             WHERE family_id = 'antigravity'
+               AND quota_pool = 'antigravity_other'",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+
+    let mut update_pool = connection.prepare(
+        "UPDATE analytics_usage_events
+         SET quota_pool = ?1
+         WHERE family_id = 'antigravity'
+           AND quota_pool = 'antigravity_other'
+           AND model = ?2",
+    )?;
+    for model in distinct_models {
+        let reclassified = crate::analytics::collector::antigravity_quota_pool("", "", &model);
+        if reclassified != "antigravity_other" {
+            update_pool.execute(params![reclassified, model])?;
+        }
+    }
+
+    connection.execute(
+        "DELETE FROM analytics_ingested_files
+         WHERE source_key LIKE 'shared:antigravity:%'
+           AND EXISTS (
+             SELECT 1 FROM analytics_usage_events e
+             WHERE e.source_key = analytics_ingested_files.source_key
+               AND e.family_id = 'antigravity'
+               AND e.quota_pool = 'antigravity_other'
+           )",
+        [],
     )?;
 
     Ok(())

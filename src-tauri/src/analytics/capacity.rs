@@ -775,13 +775,12 @@ pub fn quota_matches_pool(
             }
         }
         "antigravity" => {
-            let key = format!("{quota_id} {quota_label}").to_ascii_lowercase();
+            let qid = quota_id.trim().to_ascii_lowercase();
+            let key = format!("{qid} {}", quota_label.trim().to_ascii_lowercase());
             let matched = if key.contains("claude") || key.contains("gpt") {
                 event_pool == "claude_gpt"
-            } else if key.contains("flash") {
+            } else if qid.starts_with("dyn:") && key.contains("flash") {
                 event_pool == "gemini_flash"
-            } else if key.contains("pro") {
-                event_pool == "gemini_pro"
             } else if key.contains("gemini") {
                 matches!(event_pool, "gemini_pro" | "gemini_flash")
             } else {

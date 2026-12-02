@@ -64,7 +64,19 @@ impl AntigravityRules {
 
     pub fn hub_user_agent(&self) -> String {
         let version = self.hub_version.trim();
-        let version = if version.is_empty() { "2.9.1" } else { version };
+        let version = if version.is_empty() { "3.1.0" } else { version };
+        Self::format_hub_user_agent(version)
+    }
+
+    pub fn next_major_hub_user_agent(&self) -> Option<String> {
+        let major: u32 = self.hub_version.trim().split('.').next()?.parse().ok()?;
+        Some(Self::format_hub_user_agent(&format!(
+            "{}.0.0",
+            major.saturating_add(1)
+        )))
+    }
+
+    fn format_hub_user_agent(version: &str) -> String {
         let os = if cfg!(target_os = "windows") {
             "windows"
         } else if cfg!(target_os = "macos") {
@@ -159,14 +171,18 @@ mod tests {
     #[test]
     fn bundled_rules_load_and_build_platform_user_agent() {
         let rules = AntigravityRules::bundled();
-        assert_eq!(rules.hub_version, "2.9.1");
+        assert_eq!(rules.hub_version, "3.1.0");
         assert!(!rules.cloud_bases.is_empty());
         let has_gemini_25 = rules
             .model_blacklist
             .iter()
             .any(|id| id == "MODEL_GOOGLE_GEMINI_2_5_PRO");
         assert!(has_gemini_25);
-        assert!(rules.hub_user_agent().starts_with("antigravity/hub/2.9.1 "));
+        assert!(rules.hub_user_agent().starts_with("antigravity/hub/3.1.0 "));
+        assert!(rules
+            .next_major_hub_user_agent()
+            .unwrap()
+            .starts_with("antigravity/hub/4.0.0 "));
     }
 
     #[test]
@@ -176,7 +192,7 @@ mod tests {
         std::fs::write(
             &path,
             r#"{
-                "hubVersion": "3.1.0",
+                "hubVersion": "3.2.0",
                 "cloudBases": ["http://insecure.example", "https://custom.googleapis.com/"],
                 "modelBlacklist": ["MODEL_CUSTOM_IGNORE"]
             }"#,
@@ -184,7 +200,7 @@ mod tests {
         .unwrap();
 
         let rules = AntigravityRules::load(Some(&path));
-        assert_eq!(rules.hub_version, "3.1.0");
+        assert_eq!(rules.hub_version, "3.2.0");
         assert_eq!(rules.cloud_bases, vec!["https://custom.googleapis.com"]);
         assert_eq!(rules.model_blacklist, vec!["MODEL_CUSTOM_IGNORE"]);
         assert!(rules.session_aliases.iter().any(|alias| alias == "5h"));

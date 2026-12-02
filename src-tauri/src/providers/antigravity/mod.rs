@@ -46,8 +46,8 @@ use self::{
     local_usage::scan_local_usage,
     mapper::{
         build_credits_metric, build_legacy_quotas_with_rules, debug_overage_signal,
-        extract_credits_amount, merge_missing_quotas, parse_cloud_models,
-        parse_command_model_configs, parse_plan, parse_quota_buckets,
+        debug_quota_summary_shape, extract_credits_amount, merge_missing_quotas,
+        parse_cloud_models, parse_command_model_configs, parse_plan, parse_quota_buckets,
         parse_quota_summary_with_rules, parse_user_email_short, parse_user_status,
     },
     rules::AntigravityRules,
@@ -1063,8 +1063,36 @@ impl AntigravityProvider {
             project,
             CloudUserAgent::Antigravity,
         ) {
-            CloudOutcome::Ok(value) => {
-                if let Some(quotas) = parse_quota_summary_with_rules(&value, rules) {
+            CloudOutcome::Ok(mut value) => {
+                let mut parsed = parse_quota_summary_with_rules(&value, rules);
+                if parsed
+                    .as_ref()
+                    .is_none_or(|quotas| !has_gemini_session(quotas))
+                {
+                    if let Some(next_ua) = rules.next_major_hub_user_agent() {
+                        if let CloudOutcome::Ok(next_val) = self.cloud_code_with_project(
+                            QUOTA_SUMMARY_PATH,
+                            token,
+                            project,
+                            CloudUserAgent::AntigravityHub(&next_ua),
+                        ) {
+                            if let Some(next_quotas) =
+                                parse_quota_summary_with_rules(&next_val, rules)
+                            {
+                                if has_gemini_session(&next_quotas) {
+                                    value = next_val;
+                                    parsed = Some(next_quotas);
+                                }
+                            }
+                        }
+                    }
+                }
+                crate::app_debug!(
+                    "plugin:antigravity",
+                    "quota summary shape={}",
+                    debug_quota_summary_shape(&value),
+                );
+                if let Some(quotas) = parsed {
                     if has_gemini_session(&quotas) && has_claude_session(&quotas) {
                         if credit_sources
                             .iter()
@@ -1162,7 +1190,7 @@ impl AntigravityProvider {
         path: &str,
         token: &str,
         project: Option<&str>,
-        user_agent: CloudUserAgent,
+        user_agent: CloudUserAgent<'_>,
     ) -> CloudOutcome {
         let body = project
             .map(|project| json!({"project": project}))
