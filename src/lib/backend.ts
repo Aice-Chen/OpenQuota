@@ -49,8 +49,16 @@ export function refreshProviderUsage(providerId: string) {
   return invoke<UsageViewState>('refresh_provider_usage', { providerId });
 }
 
-export function claimCodexResetCredit(expiresAt: string, redeemRequestId: string) {
-  return invoke<ResetClaimOutcome>('claim_codex_reset_credit', { expiresAt, redeemRequestId });
+export function claimCodexResetCredit(
+  expiresAt: string,
+  redeemRequestId: string,
+  providerId?: string,
+) {
+  return invoke<ResetClaimOutcome>('claim_codex_reset_credit', {
+    expiresAt,
+    redeemRequestId,
+    ...(providerId ? { providerId } : {}),
+  });
 }
 
 export function openProviderLink(providerId: string, linkIndex: number) {

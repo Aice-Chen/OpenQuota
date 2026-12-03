@@ -36,6 +36,7 @@ pub struct CageAccountTarget {
     pub identity: String,
     pub analytics_identity: String,
     pub label: String,
+    pub email: Option<String>,
     pub is_primary_in_profile: bool,
     pub is_active_profile: bool,
 }
@@ -357,6 +358,10 @@ pub fn targets_from_dirs_detailed(dirs: &[(PathBuf, bool, bool)]) -> Vec<CageAcc
                 let analytics_identity =
                     cage_analytics_identity(config_dir, member_analytics_discriminator(account));
                 let is_active = profile_active && Some(account.id.as_str()) == active_id;
+                let email = {
+                    let trimmed = account.email.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
                 targets.push(CageAccountTarget {
                     config_dir: config_dir.clone(),
                     account_id: Some(account.id.clone()),
@@ -364,6 +369,7 @@ pub fn targets_from_dirs_detailed(dirs: &[(PathBuf, bool, bool)]) -> Vec<CageAcc
                     identity,
                     analytics_identity,
                     label,
+                    email,
                     is_primary_in_profile: index == 0,
                     is_active_profile: is_active,
                 });
@@ -384,6 +390,7 @@ pub fn targets_from_dirs_detailed(dirs: &[(PathBuf, bool, bool)]) -> Vec<CageAcc
                 identity,
                 analytics_identity,
                 label: env_name,
+                email: username_disc.filter(|u| u.contains('@')),
                 is_primary_in_profile: true,
                 is_active_profile: profile_active,
             });
@@ -499,7 +506,7 @@ pub fn refresh_cage_target(
         pricing,
         now,
     )
-    .map(|(snapshot, _, _)| snapshot)
+    .map(|(snapshot, _, _, _)| snapshot)
 }
 
 pub fn refresh_cage_target_in_context(
@@ -508,7 +515,7 @@ pub fn refresh_cage_target_in_context(
     known_dirs: &[PathBuf],
     pricing: &ModelPricing,
     now: DateTime<Utc>,
-) -> Result<(ProviderSnapshot, String, bool), String> {
+) -> Result<(ProviderSnapshot, String, Option<String>, bool), String> {
     if !is_cage_config_dir(&target.config_dir) {
         return Err("Cage configuration directory could not be found.".to_owned());
     }
@@ -545,6 +552,10 @@ pub fn refresh_cage_target_in_context(
         }
         None => env_name,
     };
+    let dynamic_email = matched_account
+        .map(|account| account.email.trim())
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned);
     let is_active = is_target_active_in_dirs(target, &ordered, known_dirs);
 
     let plan = matched_account.and_then(|account| normalize_plan(&account.plan));
@@ -633,6 +644,7 @@ pub fn refresh_cage_target_in_context(
             refreshed_at: now,
         },
         dynamic_label,
+        dynamic_email,
         is_active,
     ))
 }

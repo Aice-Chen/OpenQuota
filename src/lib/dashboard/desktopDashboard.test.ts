@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => {
     getBootstrapState: vi.fn(),
     refreshUsage: vi.fn(),
     refreshProviderUsage: vi.fn(),
+    claimCodexResetCredit: vi.fn(),
     saveAppSettings: vi.fn(),
     getAppSettings: vi.fn(),
     getTokenAnalytics: vi.fn(),
@@ -72,6 +73,7 @@ vi.mock('../backend', async () => {
     getBootstrapState: mocks.getBootstrapState,
     refreshUsage: mocks.refreshUsage,
     refreshProviderUsage: mocks.refreshProviderUsage,
+    claimCodexResetCredit: mocks.claimCodexResetCredit,
     saveAppSettings: mocks.saveAppSettings,
     getAppSettings: mocks.getAppSettings,
     getTokenAnalytics: mocks.getTokenAnalytics,
@@ -152,6 +154,16 @@ function makeCatalog(): ProviderCatalog {
             defaultPinned: false,
             tray: null,
           },
+          {
+            id: 'claude.today',
+            label: 'Today',
+            source: { kind: 'usage', period: 'today' },
+            pinnable: false,
+            defaultEnabled: true,
+            defaultSection: 'onDemand',
+            defaultPinned: false,
+            tray: null,
+          },
         ],
       },
       {
@@ -168,18 +180,58 @@ function makeCatalog(): ProviderCatalog {
         displayName: 'Codex',
         shortName: 'Cx',
         fallbackEnabled: true,
-        localUsageSourceNote: null,
+        localUsageSourceNote: 'From your Codex logs (estimated)',
         links: [],
         metrics: [
           {
             id: 'codex.weekly',
-            label: 'Weekly',
+            label: 'Codex · Week',
             source: { kind: 'quota', sourceId: 'weekly', sessionWindow: false },
             pinnable: true,
             defaultEnabled: true,
             defaultSection: 'alwaysVisible',
             defaultPinned: true,
             tray: { shortLabel: 'W', suffix: null },
+          },
+          {
+            id: 'codex.rateLimitResets',
+            label: 'Rate Limit Resets',
+            source: { kind: 'value', sourceId: 'rateLimitResets' },
+            pinnable: false,
+            defaultEnabled: true,
+            defaultSection: 'onDemand',
+            defaultPinned: false,
+            tray: null,
+          },
+          {
+            id: 'codex.today',
+            label: 'Today',
+            source: { kind: 'usage', period: 'today' },
+            pinnable: false,
+            defaultEnabled: true,
+            defaultSection: 'onDemand',
+            defaultPinned: false,
+            tray: null,
+          },
+        ],
+      },
+      {
+        id: 'copilot',
+        displayName: 'Copilot',
+        shortName: 'Co',
+        fallbackEnabled: false,
+        localUsageSourceNote: null,
+        links: [],
+        metrics: [
+          {
+            id: 'copilot.premium',
+            label: 'Credits',
+            source: { kind: 'quota', sourceId: 'premium', sessionWindow: false },
+            pinnable: true,
+            defaultEnabled: true,
+            defaultSection: 'alwaysVisible',
+            defaultPinned: true,
+            tray: { shortLabel: 'C', suffix: null },
           },
         ],
       },
@@ -347,6 +399,7 @@ function makeBootstrap(language: 'zhCn' | 'en' = 'zhCn'): BootstrapState {
         error: null,
         errorKind: null,
         lastAttemptAt: null,
+        accountEmail: 'chen.work@openai.com',
         activeAccount: true,
         snapshot: {
           providerId: 'codex',
@@ -356,10 +409,48 @@ function makeBootstrap(language: 'zhCn' | 'en' = 'zhCn'): BootstrapState {
           quotas: [
             {
               id: 'weekly',
-              label: 'Weekly',
+              label: 'Codex · Week',
               usedPercent: 29,
               resetsAt: weekResetIso,
               periodSeconds: 604_800,
+              format: 'percent',
+              usedValue: null,
+              limitValue: null,
+              estimated: false,
+            },
+          ],
+          valueMetrics: [],
+          statusMetrics: [],
+          notices: [],
+          usage: {
+            today: null,
+            yesterday: null,
+            last30Days: null,
+            daily: [],
+            unknownModels: [],
+          },
+        },
+      },
+      copilot: {
+        source: 'live',
+        refreshing: false,
+        stale: false,
+        error: null,
+        errorKind: null,
+        lastAttemptAt: null,
+        activeAccount: true,
+        snapshot: {
+          providerId: 'copilot',
+          plan: 'Pro',
+          refreshedAt: new Date(FIXED_NOW_MS - 60_000).toISOString(),
+          warnings: [],
+          quotas: [
+            {
+              id: 'premium',
+              label: 'Credits',
+              usedPercent: 45,
+              resetsAt: weekResetIso,
+              periodSeconds: 2_592_000,
               format: 'percent',
               usedValue: null,
               limitValue: null,
@@ -414,7 +505,19 @@ function makeBootstrap(language: 'zhCn' | 'en' = 'zhCn'): BootstrapState {
           enabled: true,
           detected: true,
           expanded: false,
-          metrics: [{ id: 'codex.weekly', enabled: true, section: 'alwaysVisible', pinned: true }],
+          metrics: [
+            { id: 'codex.weekly', enabled: true, section: 'alwaysVisible', pinned: true },
+            { id: 'codex.rateLimitResets', enabled: true, section: 'onDemand', pinned: false },
+          ],
+        },
+        {
+          id: 'copilot',
+          enabled: true,
+          detected: true,
+          expanded: false,
+          metrics: [
+            { id: 'copilot.premium', enabled: true, section: 'alwaysVisible', pinned: true },
+          ],
         },
         {
           id: 'openrouter',
@@ -752,6 +855,7 @@ describe('DesktopDashboardApp five-page UI', () => {
     mocks.getBootstrapState.mockReset().mockResolvedValue(bootstrap);
     mocks.refreshUsage.mockReset().mockResolvedValue(bootstrap.usage);
     mocks.refreshProviderUsage.mockReset().mockResolvedValue(bootstrap.usage);
+    mocks.claimCodexResetCredit.mockReset().mockResolvedValue('success');
     mocks.saveAppSettings.mockReset().mockImplementation((settings) =>
       Promise.resolve({
         ...bootstrap.settings,
@@ -827,24 +931,201 @@ describe('DesktopDashboardApp five-page UI', () => {
     );
   });
 
-  it('renders Quotas Scheme 1 with multi-account headers, inline extra usage tag, 50:50 bars, and expandable drawer', async () => {
-    render(DesktopDashboardApp);
+  it('renders Quotas Scheme B with unified inner account headers, default accountEmail, click-to-edit remark, and muted/interactive reset credits', async () => {
+    const { container } = render(DesktopDashboardApp);
 
     expect(await screen.findByText('Work')).toBeInTheDocument();
     expect(screen.getByText('Personal')).toBeInTheDocument();
+    // Single-account Codex displays its read accountEmail inside a unified inner account header + muted 0 reset voucher
+    expect(screen.getByText('chen.work@openai.com')).toBeInTheDocument();
     expect(screen.getByText('Max 5x')).toBeInTheDocument();
     expect(screen.getByText('$18.40 / $50')).toBeInTheDocument();
     expect(screen.queryByText('Opus · Week')).not.toBeInTheDocument();
 
-    // Expand Work's secondary quota drawer
-    await fireEvent.click(screen.getByText('Work'));
+    // Codex shows muted "限额重置券 0" with ticket outline icon while Claude does NOT show "限额重置券 0"
+    const resetButtons = container.querySelectorAll('.dq-kv-btn');
+    expect(resetButtons.length).toBe(1);
+    expect(resetButtons[0]?.textContent).toContain('0');
+
+    // Expand Work's secondary quota drawer by clicking the account header row (outside the name pill)
+    await fireEvent.click(screen.getByText('Max 5x'));
     expect(await screen.findByText('Opus · Week')).toBeInTheDocument();
+
+    // Single-clicking the account name switches it in-place to an auto-sizing input without toggling the drawer
+    const emailPill = screen.getByRole('button', { name: 'chen.work@openai.com' });
+    expect(emailPill).not.toHaveAttribute('title');
+    expect(emailPill).not.toHaveAttribute('data-tooltip');
+    await fireEvent.click(emailPill);
+    const remarkInput = await screen.findByPlaceholderText('chen.work@openai.com');
+    await fireEvent.input(remarkInput, { target: { value: '主力开发' } });
+    await fireEvent.keyDown(remarkInput, { key: 'Enter' });
+    await waitFor(() =>
+      expect(mocks.saveAppSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          accountNames: expect.objectContaining({ codex: '主力开发' }),
+        }),
+        expect.any(Number),
+        expect.any(Number),
+      ),
+    );
+    expect(await screen.findByRole('button', { name: '主力开发' })).toBeInTheDocument();
 
     // Click remaining percentage directly to toggle Left <-> Used
     await fireEvent.click(screen.getByRole('button', { name: '剩余 38%' }));
     await waitFor(() =>
       expect(mocks.saveAppSettings).toHaveBeenCalledWith(
         expect.objectContaining({ usageDisplay: 'used' }),
+        expect.any(Number),
+        expect.any(Number),
+      ),
+    );
+  });
+
+  it('opens opaque ResetCreditsDetail popover and redeems reset voucher with account-scoped providerId', async () => {
+    const bootstrap = makeBootstrap('zhCn');
+    const expiryIso = new Date(FIXED_NOW_MS + 3 * 86_400_000).toISOString();
+    bootstrap.catalog.providers.push({
+      id: 'codex@99887766',
+      displayName: 'Codex',
+      shortName: 'Cx',
+      fallbackEnabled: false,
+      localUsageSourceNote: null,
+      links: [],
+      metrics: [],
+    });
+    bootstrap.settings.settings.providers.push({
+      id: 'codex@99887766',
+      enabled: true,
+      detected: true,
+      expanded: false,
+      metrics: [],
+    });
+    bootstrap.usage.providers['codex@99887766'] = {
+      source: 'live',
+      refreshing: false,
+      stale: false,
+      error: null,
+      errorKind: null,
+      lastAttemptAt: null,
+      accountEmail: 'team.sec@openai.com',
+      activeAccount: false,
+      snapshot: {
+        providerId: 'codex@99887766',
+        plan: 'Pro',
+        refreshedAt: new Date(FIXED_NOW_MS - 30_000).toISOString(),
+        warnings: [],
+        quotas: [
+          {
+            id: 'weekly',
+            label: 'Codex · Week',
+            usedPercent: 80,
+            resetsAt: expiryIso,
+            periodSeconds: 604_800,
+            format: 'percent',
+            usedValue: null,
+            limitValue: null,
+            estimated: false,
+          },
+        ],
+        valueMetrics: [
+          {
+            id: 'rateLimitResets',
+            label: 'Rate Limit Resets',
+            values: [{ kind: 'count', number: 1, estimated: false }],
+            expiriesAt: [expiryIso],
+          },
+        ],
+        statusMetrics: [],
+        notices: [],
+        usage: {
+          today: null,
+          yesterday: null,
+          last30Days: null,
+          daily: [],
+          unknownModels: [],
+        },
+      },
+    };
+    mocks.getBootstrapState.mockResolvedValue(bootstrap);
+
+    const { container } = render(DesktopDashboardApp);
+    await screen.findByText('team.sec@openai.com');
+
+    const secondaryCard = container.querySelector('[data-account-id="codex@99887766"]');
+    expect(secondaryCard).not.toBeNull();
+    const voucherBtn = secondaryCard!.querySelector<HTMLButtonElement>('.dq-kv-btn');
+    expect(voucherBtn).not.toBeNull();
+    await fireEvent.click(voucherBtn!);
+
+    const dialog = await screen.findByRole('dialog');
+    // ResetCreditsDetail is portaled directly under .desk-win (outside .desk-scroll / .desk-mod-stack) so fixed viewport coordinates are never shifted or clipped
+    expect(dialog.closest('.desk-scroll')).toBeNull();
+    expect(dialog.closest('.desk-win')).not.toBeNull();
+
+    await fireEvent.click(within(dialog).getByRole('button', { name: /使用/ }));
+    await fireEvent.click(await within(dialog).findByRole('button', { name: '使用重置券' }));
+
+    await waitFor(() =>
+      expect(mocks.claimCodexResetCredit).toHaveBeenCalledWith(
+        expiryIso,
+        expect.any(String),
+        'codex@99887766',
+      ),
+    );
+    // Reordering sub-quotas via keyboard (Alt+ArrowDown) works even when primary slot is disabled and only secondary slot is enabled
+    cleanup();
+    const secOnly = makeBootstrap('zhCn');
+    secOnly.catalog.providers[1].metrics = [
+      {
+        id: 'claude@1234abcd.session',
+        label: 'Session',
+        source: { kind: 'quota', sourceId: 'session', sessionWindow: true },
+        pinnable: true,
+        defaultEnabled: true,
+        defaultSection: 'alwaysVisible',
+        defaultPinned: false,
+        tray: null,
+      },
+      {
+        id: 'claude@1234abcd.weekly',
+        label: 'Weekly',
+        source: { kind: 'quota', sourceId: 'weekly', sessionWindow: false },
+        pinnable: true,
+        defaultEnabled: true,
+        defaultSection: 'alwaysVisible',
+        defaultPinned: false,
+        tray: null,
+      },
+    ];
+    secOnly.settings.settings.providers[0].enabled = false;
+    secOnly.settings.settings.providers[1].enabled = true;
+    secOnly.settings.settings.providers[1].metrics = [
+      { id: 'claude@1234abcd.session', enabled: true, section: 'alwaysVisible', pinned: false },
+      { id: 'claude@1234abcd.weekly', enabled: true, section: 'alwaysVisible', pinned: false },
+    ];
+    mocks.getBootstrapState.mockResolvedValue(secOnly);
+    mocks.saveAppSettings.mockClear();
+
+    const secView = render(DesktopDashboardApp);
+    await screen.findByText('Personal');
+    const firstCell = secView.container.querySelector<HTMLElement>(
+      '[data-reorder-id="claude@1234abcd.session"] [data-reorder-handle]',
+    );
+    expect(firstCell).not.toBeNull();
+    await fireEvent.keyDown(firstCell!, { key: 'ArrowRight', altKey: true });
+    await waitFor(() =>
+      expect(mocks.saveAppSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          providers: expect.arrayContaining([
+            expect.objectContaining({
+              id: 'claude@1234abcd',
+              metrics: [
+                expect.objectContaining({ id: 'claude@1234abcd.weekly' }),
+                expect.objectContaining({ id: 'claude@1234abcd.session' }),
+              ],
+            }),
+          ]),
+        }),
         expect.any(Number),
         expect.any(Number),
       ),
@@ -879,7 +1160,7 @@ describe('DesktopDashboardApp five-page UI', () => {
     );
   });
 
-  it('renders Capacity Scheme C with symmetrical trend badges, Evaluating state, non-gradient chart, and idiomatic labels', async () => {
+  it('renders Capacity per-account cards, filters out non-spend Copilot, deduplicates pool labels, and filters via topbar service dropdown', async () => {
     const { container } = render(DesktopDashboardApp);
     await fireEvent.click(await screen.findByRole('button', { name: '容量' }));
 
@@ -887,6 +1168,15 @@ describe('DesktopDashboardApp five-page UI', () => {
     expect(await screen.findAllByText('14%')).not.toHaveLength(0);
     expect(screen.getAllByText('持平').length).toBeGreaterThan(0);
     expect(screen.getAllByText('评估中').length).toBeGreaterThan(0);
+
+    // Non-spend Copilot is excluded from Capacity even when enabled in Quotas
+    expect(container.querySelector('[data-capacity-family="copilot"]')).toBeNull();
+    // Separate account cards exist for claude, claude@1234abcd, and codex
+    expect(container.querySelector('[data-capacity-account="claude"]')).not.toBeNull();
+    expect(container.querySelector('[data-capacity-account="claude@1234abcd"]')).not.toBeNull();
+    const codexCard = container.querySelector<HTMLElement>('[data-capacity-account="codex"]');
+    expect(codexCard).not.toBeNull();
+    expect(codexCard).toHaveTextContent('chen.work@openai.com');
 
     // Right permanent detail panel shows idiomatic 4-char Chinese labels and zero SVG gradients
     expect(screen.getByText('当前容量')).toBeInTheDocument();
@@ -898,10 +1188,20 @@ describe('DesktopDashboardApp five-page UI', () => {
     expect(screen.getByText('历史记录')).toBeInTheDocument();
     expect(container.querySelector('linearGradient')).toBeNull();
 
-    // Selecting mid-cycle partial pool (40% -> 60% sample, window cost $12.9, live 29% used) shows ≈ $18.71 capacity estimate instead of partial $12.9, and 40→60% in history
-    await fireEvent.click(screen.getByRole('option', { name: /Main · Week/ }));
+    // Selecting mid-cycle partial pool inside Codex account card shows ≈ $18.71 capacity estimate and 40→60% in history
+    await fireEvent.click(within(codexCard!).getByRole('option', { name: /Week/ }));
     expect(await screen.findByText('≈ $18.71')).toBeInTheDocument();
     expect(screen.getByText('40→60%')).toBeInTheDocument();
+
+    // Position A Topbar dropdown filters Capacity to Codex only and excludes Claude cards
+    const ddTrigger = container.querySelector<HTMLButtonElement>('.desk-cap-trig');
+    expect(ddTrigger).not.toBeNull();
+    expect(ddTrigger).toHaveTextContent('全部服务');
+    await fireEvent.click(ddTrigger!);
+    const ddMenu = await screen.findByRole('listbox', { name: '全部服务' });
+    await fireEvent.click(within(ddMenu).getByRole('option', { name: /Codex/ }));
+    expect(container.querySelector('[data-capacity-family="claude"]')).toBeNull();
+    expect(container.querySelector('[data-capacity-family="codex"]')).not.toBeNull();
   });
 
   it('isolates API key drafts across services, suppresses hidden static quotas on dynamicQuotas providers, and escapes tooltip text', async () => {

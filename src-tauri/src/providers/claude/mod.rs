@@ -186,6 +186,7 @@ pub struct ClaudeProvider {
     cage_backed: AtomicBool,
     active_flag: AtomicBool,
     cached_label: Mutex<Option<String>>,
+    cached_email: Mutex<Option<String>>,
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
     client: ClaudeClient,
@@ -985,6 +986,13 @@ impl ClaudeProvider {
         if is_cage {
             apply_cage_isolation(&mut config.definition);
         }
+        let initial_email = if config.primary_cleared {
+            None
+        } else if let Some(target) = &config.cage_target {
+            target.email.clone()
+        } else {
+            accounts::email_for_scope(&config.credential_scope)
+        };
         Self {
             definition: config.definition,
             slot_lock: Mutex::new(()),
@@ -1003,6 +1011,7 @@ impl ClaudeProvider {
             cage_backed: AtomicBool::new(is_cage),
             active_flag: AtomicBool::new(config.active_account),
             cached_label: Mutex::new(config.account_label),
+            cached_email: Mutex::new(initial_email),
             storage,
             pricing,
             client,
@@ -1055,24 +1064,36 @@ impl ClaudeProvider {
                 .map(|(dir, _, _)| dir)
                 .collect::<Vec<_>>();
             let pricing = self.pricing.current();
-            let (snapshot, dynamic_label, active) = cage::refresh_cage_target_in_context(
-                self.provider_id(),
-                &target,
-                &known_dirs,
-                &pricing,
-                Utc::now(),
-            )
-            .map_err(|_| ClaudeError::NotLoggedIn)?;
+            let (snapshot, dynamic_label, dynamic_email, active) =
+                cage::refresh_cage_target_in_context(
+                    self.provider_id(),
+                    &target,
+                    &known_dirs,
+                    &pricing,
+                    Utc::now(),
+                )
+                .map_err(|_| ClaudeError::NotLoggedIn)?;
             self.ensure_epoch(start_epoch)?;
             self.active_flag.store(active, Ordering::Relaxed);
             if let Ok(mut guard) = self.cached_label.lock() {
                 *guard = Some(dynamic_label);
+            }
+            if let Ok(mut guard) = self.cached_email.lock() {
+                *guard = dynamic_email;
             }
             return Ok(snapshot);
         }
         let config = oauth_config()?;
         let snapshot = self.refresh_inner_with_config(&config)?;
         self.ensure_epoch(start_epoch)?;
+        if !self.is_cage_backed_runtime() {
+            let scope = self.current_credential_scope();
+            if let Some(email) = accounts::email_for_scope(&scope) {
+                if let Ok(mut guard) = self.cached_email.lock() {
+                    *guard = Some(email);
+                }
+            }
+        }
         Ok(snapshot)
     }
 
@@ -1121,7 +1142,7 @@ impl ClaudeProvider {
                 {
                     self.cage_backed.store(true, Ordering::Relaxed);
                     let pricing = self.pricing.current();
-                    if let Ok((snapshot, dynamic_label, active)) =
+                    if let Ok((snapshot, dynamic_label, dynamic_email, active)) =
                         cage::refresh_cage_target_in_context(
                             self.provider_id(),
                             &target,
@@ -1133,6 +1154,9 @@ impl ClaudeProvider {
                         self.active_flag.store(active, Ordering::Relaxed);
                         if let Ok(mut guard) = self.cached_label.lock() {
                             *guard = Some(dynamic_label);
+                        }
+                        if let Ok(mut guard) = self.cached_email.lock() {
+                            *guard = dynamic_email;
                         }
                         return Ok(snapshot);
                     }
@@ -2000,6 +2024,10 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         self.cached_label.lock().ok().and_then(|g| g.clone())
     }
 
+    fn account_email(&self) -> Option<String> {
+        self.cached_email.lock().ok().and_then(|g| g.clone())
+    }
+
     fn is_active_account(&self) -> bool {
         !self.primary_cleared.load(Ordering::SeqCst) && self.active_flag.load(Ordering::Relaxed)
     }
@@ -2290,6 +2318,10 @@ impl crate::providers::UsageProvider for ClaudeProvider {
             if let Ok(mut label) = self.cached_label.lock() {
                 *label = source_label.map(str::to_owned);
             }
+            let promoted_scope = self.current_credential_scope();
+            if let Ok(mut email) = self.cached_email.lock() {
+                *email = accounts::email_for_scope(&promoted_scope);
+            }
             self.slot_epoch.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }
@@ -2325,6 +2357,7 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         let resolved_label = source_label
             .map(str::to_owned)
             .or_else(|| target.as_ref().map(|t| t.label.clone()));
+        let resolved_email = target.as_ref().and_then(|t| t.email.clone());
         let resolved_active = target
             .as_ref()
             .map_or(source_active, |t| t.is_active_profile);
@@ -2343,6 +2376,9 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         self.active_flag.store(resolved_active, Ordering::Relaxed);
         if let Ok(mut label) = self.cached_label.lock() {
             *label = resolved_label;
+        }
+        if let Ok(mut email) = self.cached_email.lock() {
+            *email = resolved_email;
         }
         self.slot_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -2401,6 +2437,9 @@ impl crate::providers::UsageProvider for ClaudeProvider {
         self.active_flag.store(false, Ordering::Relaxed);
         if let Ok(mut label) = self.cached_label.lock() {
             *label = None;
+        }
+        if let Ok(mut email) = self.cached_email.lock() {
+            *email = None;
         }
         if let Ok(mut last) = self.last_good.lock() {
             *last = None;
@@ -2758,6 +2797,7 @@ mod tests {
             identity: "cage-identity-1".into(),
             analytics_identity: "cage-analytics-identity-1".into(),
             label: "US04 · acct".into(),
+            email: Some("acct@example.com".into()),
             is_primary_in_profile: true,
             is_active_profile: true,
         };

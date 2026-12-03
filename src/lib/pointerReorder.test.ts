@@ -28,6 +28,18 @@ describe('pointer reorder geometry', () => {
   it('ignores points outside the reorder column', () => {
     expect(reorderTargetAt({ x: 240, y: 60 }, frames, 'first')).toBeNull();
   });
+
+  it('uses horizontal crossing threshold for same-row 2-column grid cells', () => {
+    const gridFrames: ReorderFrame[] = [
+      { id: 'left', top: 100, right: 200, bottom: 160, left: 0 },
+      { id: 'right', top: 100, right: 420, bottom: 160, left: 220 },
+    ];
+    // Grabbing near the top header (y = 104, within top 20% vertically) still reorders horizontally
+    expect(reorderTargetAt({ x: 250, y: 104 }, gridFrames, 'left')).toBeNull();
+    expect(reorderTargetAt({ x: 270, y: 104 }, gridFrames, 'left')).toBe('right');
+    expect(reorderTargetAt({ x: 170, y: 104 }, gridFrames, 'right')).toBeNull();
+    expect(reorderTargetAt({ x: 150, y: 104 }, gridFrames, 'right')).toBe('left');
+  });
 });
 
 function rect(top: number, bottom = top + 40): DOMRect {

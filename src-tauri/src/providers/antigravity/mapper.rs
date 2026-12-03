@@ -575,7 +575,7 @@ pub fn parse_plan(value: &Value) -> Option<String> {
     Some(title_case(raw))
 }
 
-pub fn parse_user_email_short(value: &Value) -> Option<String> {
+pub fn parse_user_email(value: &Value) -> Option<String> {
     let raw = value
         .pointer("/userStatus/email")
         .or_else(|| value.pointer("/userStatus/userEmail"))
@@ -583,10 +583,12 @@ pub fn parse_user_email_short(value: &Value) -> Option<String> {
         .or_else(|| value.get("userEmail"))
         .and_then(Value::as_str)?
         .trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let short = raw.split('@').next().unwrap_or(raw).trim();
+    (!raw.is_empty()).then(|| raw.to_owned())
+}
+
+pub fn parse_user_email_short(value: &Value) -> Option<String> {
+    let raw = parse_user_email(value)?;
+    let short = raw.split('@').next().unwrap_or(&raw).trim();
     (!short.is_empty()).then(|| short.to_owned())
 }
 

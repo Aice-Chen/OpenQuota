@@ -4,8 +4,9 @@ import {
   familyAccountLayouts,
   familyPrimaryProviders,
   providerFamily,
-  resolveAccountCapsuleLabel,
+  resolveAccountDefaultIdentifier,
 } from '../multiAccount';
+import { accountCustomName } from '../providerNames';
 import type {
   AnalyticsExportPayload,
   AppSettings,
@@ -169,7 +170,7 @@ export interface DashboardTooltipData {
 }
 
 /* =========================================================
-   Quotas Page (Scheme 1) View Model Builder
+   Quotas Page (Scheme B) View Model Builder
    ========================================================= */
 export interface InlineKvTag {
   id: string;
@@ -179,14 +180,26 @@ export interface InlineKvTag {
   tooltip: DashboardTooltipData | null;
 }
 
+export type ResetCreditSeverity = 'zero' | 'normal' | 'warning' | 'critical';
+
+export interface AccountResetCreditsTag {
+  label: string;
+  count: number;
+  expiriesAt: string[];
+  severity: ResetCreditSeverity;
+}
+
 export interface AccountBarItem {
   id: string;
   quota: QuotaWindow;
   isSessionWindow: boolean;
+  draggable: boolean;
 }
 
 export interface QuotaAccountRowModel {
   accountId: string;
+  customRemark: string;
+  defaultEmailLabel: string;
   accountName: string;
   plan: string | null;
   activeAccount: boolean;
@@ -196,6 +209,7 @@ export interface QuotaAccountRowModel {
   primaryBars: AccountBarItem[];
   secondaryBars: AccountBarItem[];
   kvs: InlineKvTag[];
+  resetCredits: AccountResetCreditsTag | null;
 }
 
 export interface QuotaFamilySectionModel {
@@ -250,6 +264,23 @@ function buildValueMetricTag(metric: ValueMetric, now: number): InlineKvTag | nu
   };
 }
 
+function computeResetSeverity(
+  count: number,
+  expiriesAt: string[],
+  now: number,
+): ResetCreditSeverity {
+  if (count <= 0) return 'zero';
+  let best: ResetCreditSeverity = 'normal';
+  for (const iso of expiriesAt) {
+    const ms = Date.parse(iso);
+    if (!Number.isFinite(ms)) continue;
+    const rem = ms - now;
+    if (rem <= 48 * 3_600_000) return 'critical';
+    if (rem <= 7 * 86_400_000) best = 'warning';
+  }
+  return best;
+}
+
 function extractAccountMetrics(
   familyMetrics: MetricLayout[],
   snapshot: ProviderSnapshot | null,
@@ -260,9 +291,10 @@ function extractAccountMetrics(
   primaryBars: AccountBarItem[];
   secondaryBars: AccountBarItem[];
   kvs: InlineKvTag[];
+  resetCredits: AccountResetCreditsTag | null;
 } {
   if (!snapshot) {
-    return { primaryBars: [], secondaryBars: [], kvs: [] };
+    return { primaryBars: [], secondaryBars: [], kvs: [], resetCredits: null };
   }
 
   const quotaMap = new Map(snapshot.quotas.map((q) => [q.id, q]));
@@ -270,6 +302,7 @@ function extractAccountMetrics(
   const pinnedBars: AccountBarItem[] = [];
   const expBars: AccountBarItem[] = [];
   const kvs: InlineKvTag[] = [];
+  let resetCredits: AccountResetCreditsTag | null = null;
 
   const familyDef = catalog.provider(familyId);
   const staticQuotaIds = new Set<string>();
@@ -308,6 +341,7 @@ function extractAccountMetrics(
             id: layout.id,
             quota: q,
             isSessionWindow: def.source.sessionWindow,
+            draggable: true,
           };
           if (layout.section === 'alwaysVisible') pinnedBars.push(item);
           else expBars.push(item);
@@ -322,6 +356,28 @@ function extractAccountMetrics(
         }
       }
     } else if (def.source.kind === 'value') {
+      if (def.source.sourceId === 'rateLimitResets') {
+        const vm = valueMap.get('rateLimitResets');
+        if (vm) {
+          const count = vm.values[0]
+            ? Math.max(0, Math.round(vm.values[0].number))
+            : vm.expiriesAt.length;
+          resetCredits = {
+            label: translateMetricLabel(vm.label || def.label),
+            count,
+            expiriesAt: vm.expiriesAt,
+            severity: computeResetSeverity(count, vm.expiriesAt, now),
+          };
+        } else if (familyId === 'codex') {
+          resetCredits = {
+            label: translateMetricLabel(def.label),
+            count: 0,
+            expiriesAt: [],
+            severity: 'zero',
+          };
+        }
+        continue;
+      }
       const vm = valueMap.get(def.source.sourceId);
       if (vm) {
         const tag = buildValueMetricTag(vm, now);
@@ -348,6 +404,7 @@ function extractAccountMetrics(
           id: `dyn:${q.id}`,
           quota: q,
           isSessionWindow: q.periodSeconds > 0 && q.periodSeconds <= 5 * 3_600,
+          draggable: false,
         };
         if (pinnedBars.length < 2) pinnedBars.push(item);
         else expBars.push(item);
@@ -356,9 +413,10 @@ function extractAccountMetrics(
   }
 
   return {
-    primaryBars: pinnedBars.slice(0, 2),
-    secondaryBars: [...pinnedBars.slice(2), ...expBars],
+    primaryBars: pinnedBars,
+    secondaryBars: expBars,
     kvs,
+    resetCredits,
   };
 }
 
@@ -381,15 +439,15 @@ export function buildQuotaSections(
     const accountRows: QuotaAccountRowModel[] = accountLayouts.map((acc, index) => {
       const view = viewState.providers[acc.id];
       const snapshot = view?.snapshot ?? null;
-      const capsuleName = resolveAccountCapsuleLabel(
+      const customRemark = accountCustomName(settings, acc.id);
+      const defaultEmailLabel = resolveAccountDefaultIdentifier(
         acc.id,
         index,
         familyName,
-        settings,
         view,
         catalog,
       );
-      const { primaryBars, secondaryBars, kvs } = extractAccountMetrics(
+      const { primaryBars, secondaryBars, kvs, resetCredits } = extractAccountMetrics(
         primary.metrics,
         snapshot,
         catalog,
@@ -398,7 +456,9 @@ export function buildQuotaSections(
       );
       return {
         accountId: acc.id,
-        accountName: capsuleName === '#1' && accountLayouts.length === 1 ? familyName : capsuleName,
+        customRemark,
+        defaultEmailLabel,
+        accountName: customRemark || defaultEmailLabel,
         plan: snapshot?.plan ?? null,
         activeAccount: Boolean(view?.activeAccount ?? accountLayouts.length === 1),
         refreshing: Boolean(view?.refreshing),
@@ -407,6 +467,7 @@ export function buildQuotaSections(
         primaryBars,
         secondaryBars,
         kvs,
+        resetCredits,
       };
     });
 
@@ -447,6 +508,7 @@ export interface EvaluatedCapacityPool {
   poolLabel: string;
   plan: string | null;
   activeAccount: boolean;
+  isIdle: boolean;
   monthlyFeeUsd: number | null;
   estUsd: number | null;
   rangeNote: string | null;
@@ -461,16 +523,98 @@ export interface EvaluatedCapacityPool {
 
 const TREND_NOISE_THRESHOLD_PCT = 5.0;
 
+function escapePrefixRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function cleanCapacityPoolLabel(
+  rawQuotaLabel: string,
+  familyId: string,
+  familyName?: string,
+): string {
+  const translated = translateMetricLabel(rawQuotaLabel).trim();
+  const cleanFamily = providerFamily(familyId);
+  const prefixes = new Set<string>();
+  if (cleanFamily === 'codex') {
+    prefixes.add('Codex');
+    prefixes.add('ChatGPT');
+  } else if (cleanFamily === 'claude') {
+    prefixes.add('Claude');
+  }
+  if (familyName?.trim()) {
+    prefixes.add(familyName.trim());
+  }
+  for (const prefix of prefixes) {
+    const stripped = translated
+      .replace(new RegExp(`^${escapePrefixRegExp(prefix)}\\s*[·—-]\\s*`, 'i'), '')
+      .trim();
+    if (stripped && stripped !== translated) {
+      return stripped;
+    }
+  }
+  return translated;
+}
+
+export interface CapacityServiceFilterOption {
+  familyId: string;
+  familyName: string;
+  accountCount: number;
+}
+
+export function buildCapacityServiceFilterOptions(
+  settings: AppSettings,
+  catalog: ProviderCatalogIndex,
+): {
+  options: CapacityServiceFilterOption[];
+  totalAccounts: number;
+} {
+  const primaries = familyPrimaryProviders(settings, catalog, true);
+  const options: CapacityServiceFilterOption[] = [];
+  let totalAccounts = 0;
+
+  for (const primary of primaries) {
+    const familyId = providerFamily(primary.id);
+    if (!catalog.supportsSpend(familyId)) continue;
+    const accounts = familyAccountLayouts(settings, catalog, familyId, true);
+    if (accounts.length === 0) continue;
+    const familyName = catalog.displayName(familyId, settings.providerNames);
+    options.push({
+      familyId,
+      familyName,
+      accountCount: accounts.length,
+    });
+    totalAccounts += accounts.length;
+  }
+
+  return { options, totalAccounts };
+}
+
 export function evaluateCapacityPool(
   pool: CapacityPoolSummary,
   allSamples: CapacityEstimateSample[],
   settings: AppSettings,
   viewState: UsageViewState,
+  catalog?: ProviderCatalogIndex,
 ): EvaluatedCapacityPool {
-  const customAccName = settings.accountNames?.[pool.providerId]?.trim();
-  const accountName = customAccName || pool.displayName;
-  const poolLabel = translateMetricLabel(pool.quotaLabel);
+  const cleanFamily = providerFamily(pool.familyId);
+  const familyName = catalog?.provider(cleanFamily)
+    ? catalog.displayName(cleanFamily, settings.providerNames)
+    : undefined;
   const view = viewState.providers[pool.providerId];
+  const customAccName = accountCustomName(settings, pool.providerId);
+  const rawDisplay = pool.displayName.trim();
+  const strippedDisplay = familyName
+    ? rawDisplay
+        .replace(new RegExp(`^${escapePrefixRegExp(familyName)}\\s*[·—-]\\s*`, 'i'), '')
+        .trim()
+    : rawDisplay;
+  const accountName =
+    customAccName ||
+    view?.accountEmail?.trim() ||
+    view?.accountLabel?.trim() ||
+    strippedDisplay ||
+    rawDisplay;
+  const poolLabel = cleanCapacityPoolLabel(pool.quotaLabel, cleanFamily, familyName);
   const liveQuota = view?.snapshot?.quotas.find((q) => q.id === pool.quotaId);
   const feeCents =
     settings.subscriptionMonthlyCents?.[pool.providerId] ??
@@ -561,6 +705,12 @@ export function evaluateCapacityPool(
     };
   });
 
+  const isIdle =
+    points.length === 0 &&
+    estUsd === null &&
+    (curUsedPct === null || curUsedPct <= 0) &&
+    (curSpentUsd === null || curSpentUsd <= 0);
+
   return {
     key: `${pool.providerId}::${pool.quotaId}`,
     providerId: pool.providerId,
@@ -570,6 +720,7 @@ export function evaluateCapacityPool(
     poolLabel,
     plan: liveQuota ? (view?.snapshot?.plan ?? pool.plan) : pool.plan,
     activeAccount: Boolean(view?.activeAccount),
+    isIdle,
     monthlyFeeUsd,
     estUsd,
     rangeNote,

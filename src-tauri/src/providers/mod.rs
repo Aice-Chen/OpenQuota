@@ -235,6 +235,10 @@ pub trait UsageProvider: Send + Sync {
         None
     }
 
+    fn account_email(&self) -> Option<String> {
+        None
+    }
+
     fn is_active_account(&self) -> bool {
         false
     }

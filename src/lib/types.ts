@@ -117,6 +117,7 @@ export interface ProviderViewState {
   errorKind: ProviderErrorKind | null;
   lastAttemptAt: string | null;
   accountLabel?: string | null;
+  accountEmail?: string | null;
   activeAccount?: boolean;
 }
 

@@ -145,7 +145,7 @@ impl CodexAuthState {
         }
     }
 
-    pub fn short_email_label(&self) -> Option<String> {
+    pub fn full_email(&self) -> Option<String> {
         let email = self
             .document
             .pointer("/tokens/id_token")
@@ -161,15 +161,17 @@ impl CodexAuthState {
                 })
             })?;
         let trimmed = email.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    }
+
+    pub fn short_email_label(&self) -> Option<String> {
+        let trimmed = self.full_email()?;
         Some(
             trimmed
                 .split_once('@')
                 .map(|(local, _)| local)
                 .filter(|local| !local.is_empty())
-                .unwrap_or(trimmed)
+                .unwrap_or(&trimmed)
                 .to_owned(),
         )
     }

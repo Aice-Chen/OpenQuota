@@ -1,15 +1,18 @@
 <script lang="ts">
+  import { slide } from 'svelte/transition';
   import { getCapacityAnalytics } from '../backend';
   import Icon from '../Icon.svelte';
   import { t, translateBackendText } from '../i18n.svelte';
   import type { ProviderCatalogIndex } from '../metrics';
+  import { slideMotion } from '../motion';
   import {
     familyAccountLayouts,
     familyPrimaryProviders,
     providerFamily,
-    resolveAccountCapsuleLabel,
+    resolveAccountDefaultIdentifier,
   } from '../multiAccount';
   import ProviderIcon from '../ProviderIcon.svelte';
+  import { accountCustomName } from '../providerNames';
   import type {
     AppSettings,
     CapacityAnalyticsResult,
@@ -29,16 +32,42 @@
     settings: AppSettings;
     viewState: UsageViewState;
     refreshRevision: number;
+    selectedFamily?: string;
+    reducedMotion?: boolean;
     onHoverTip?: (event: MouseEvent, tip: DashboardTooltipData | null) => void;
     onLeaveTip?: () => void;
   }
 
-  let { catalog, settings, viewState, refreshRevision, onHoverTip, onLeaveTip }: Props = $props();
+  let {
+    catalog,
+    settings,
+    viewState,
+    refreshRevision,
+    selectedFamily = 'all',
+    reducedMotion = false,
+    onHoverTip,
+    onLeaveTip,
+  }: Props = $props();
 
   let result = $state<CapacityAnalyticsResult | null>(null);
   let userSelectedKey = $state<string | null>(null);
+  let idleDrawerOpen = $state(false);
   let error = $state<string | null>(null);
   let fetchSequence = 0;
+
+  interface AccountCardGroup {
+    providerId: string;
+    accountName: string;
+    plan: string | null;
+    activeAccount: boolean;
+    items: EvaluatedCapacityPool[];
+  }
+
+  interface FamilyCardGroup {
+    familyId: string;
+    familyName: string;
+    accounts: AccountCardGroup[];
+  }
 
   $effect(() => {
     void refreshRevision;
@@ -68,6 +97,12 @@
     return clean;
   }
 
+  function isSpendCapableFamily(familyId: string): boolean {
+    const clean = providerFamily(familyId);
+    if (!catalog.provider(clean)) return true;
+    return catalog.supportsSpend(clean);
+  }
+
   const allPools = $derived.by<EvaluatedCapacityPool[]>(() => {
     const recorded = result?.pools ?? [];
     const samples = result?.samples ?? [];
@@ -75,28 +110,29 @@
     const seenKeys: Record<string, boolean> = Object.create(null);
 
     for (const pool of recorded) {
-      const ev = evaluateCapacityPool(pool, samples, settings, viewState);
+      if (!isSpendCapableFamily(pool.familyId)) continue;
+      const ev = evaluateCapacityPool(pool, samples, settings, viewState, catalog);
       if (!seenKeys[ev.key]) {
         seenKeys[ev.key] = true;
         ordered.push(ev);
       }
     }
 
-    // Include live percentage-quota pools from enabled accounts even before observations accumulate
     const primaries = familyPrimaryProviders(settings, catalog, true);
     for (const primary of primaries) {
       const familyId = providerFamily(primary.id);
+      if (!catalog.supportsSpend(familyId)) continue;
       const familyName = resolveFamilyName(familyId);
       const accounts = familyAccountLayouts(settings, catalog, familyId, true);
       accounts.forEach((acc, idx) => {
         const view = viewState.providers[acc.id];
         const snap = view?.snapshot;
         if (!snap) return;
-        const accLabel = resolveAccountCapsuleLabel(
+        const customRemark = accountCustomName(settings, acc.id);
+        const defaultIdentifier = resolveAccountDefaultIdentifier(
           acc.id,
           idx,
           familyName,
-          settings,
           view,
           catalog,
         );
@@ -107,7 +143,7 @@
           const synthetic: CapacityPoolSummary = {
             providerId: acc.id,
             familyId,
-            displayName: accLabel === '#1' && accounts.length === 1 ? familyName : accLabel,
+            displayName: customRemark || defaultIdentifier,
             quotaId: q.id,
             quotaLabel: q.label,
             plan: snap.plan,
@@ -123,7 +159,7 @@
             trendSeries: [],
           };
           seenKeys[key] = true;
-          ordered.push(evaluateCapacityPool(synthetic, samples, settings, viewState));
+          ordered.push(evaluateCapacityPool(synthetic, samples, settings, viewState, catalog));
         }
       });
     }
@@ -131,43 +167,70 @@
     return ordered;
   });
 
-  const groupedByFamily = $derived.by(() => {
-    const orderedGroups: Array<{
-      familyId: string;
-      familyName: string;
-      items: EvaluatedCapacityPool[];
-    }> = [];
-    const groupsById: Record<
-      string,
-      { familyId: string; familyName: string; items: EvaluatedCapacityPool[] }
-    > = Object.create(null);
-    for (const item of allPools) {
+  const filteredPools = $derived(
+    selectedFamily === 'all'
+      ? allPools
+      : allPools.filter((p) => providerFamily(p.familyId) === providerFamily(selectedFamily)),
+  );
+
+  function groupPoolsByFamilyAndAccount(pools: EvaluatedCapacityPool[]): FamilyCardGroup[] {
+    const orderedFamilies: FamilyCardGroup[] = [];
+    const familiesById: Record<string, FamilyCardGroup> = Object.create(null);
+    const accountsByKey: Record<string, AccountCardGroup> = Object.create(null);
+
+    for (const item of pools) {
       const fid = providerFamily(item.familyId);
-      let g = groupsById[fid];
-      if (!g) {
-        g = {
+      let famGroup = familiesById[fid];
+      if (!famGroup) {
+        famGroup = {
           familyId: fid,
           familyName: resolveFamilyName(fid),
+          accounts: [],
+        };
+        familiesById[fid] = famGroup;
+        orderedFamilies.push(famGroup);
+      }
+
+      const accKey = `${fid}::${item.providerId}`;
+      let accGroup = accountsByKey[accKey];
+      if (!accGroup) {
+        accGroup = {
+          providerId: item.providerId,
+          accountName: item.accountName,
+          plan: item.plan,
+          activeAccount: item.activeAccount,
           items: [],
         };
-        groupsById[fid] = g;
-        orderedGroups.push(g);
+        accountsByKey[accKey] = accGroup;
+        famGroup.accounts.push(accGroup);
+      } else if (!accGroup.plan && item.plan) {
+        accGroup.plan = item.plan;
       }
-      g.items.push(item);
+      accGroup.items.push(item);
     }
-    return orderedGroups;
-  });
+
+    return orderedFamilies;
+  }
+
+  const hasAnyActivePool = $derived(filteredPools.some((p) => !p.isIdle));
+  const primaryPools = $derived(
+    hasAnyActivePool ? filteredPools.filter((p) => !p.isIdle) : filteredPools,
+  );
+  const idlePools = $derived(hasAnyActivePool ? filteredPools.filter((p) => p.isIdle) : []);
+
+  const groupedActiveFamilies = $derived(groupPoolsByFamilyAndAccount(primaryPools));
 
   const defaultPool = $derived(
-    allPools.find((p) => p.state === 'down' || p.state === 'up') ??
-      allPools.find((p) => p.state === 'flat') ??
-      allPools.find((p) => p.estUsd !== null) ??
-      allPools[0] ??
+    primaryPools.find((p) => p.state === 'down' || p.state === 'up') ??
+      primaryPools.find((p) => p.state === 'flat') ??
+      primaryPools.find((p) => p.estUsd !== null) ??
+      primaryPools[0] ??
+      filteredPools[0] ??
       null,
   );
 
   const current = $derived(
-    (userSelectedKey ? allPools.find((p) => p.key === userSelectedKey) : null) ?? defaultPool,
+    (userSelectedKey ? filteredPools.find((p) => p.key === userSelectedKey) : null) ?? defaultPool,
   );
 
   const chartGeom = $derived.by(() => {
@@ -279,238 +342,297 @@
   </div>
 {/if}
 
-{#if groupedByFamily.length === 0 || !current}
+{#if groupedActiveFamilies.length === 0 || !current}
   <div class="dc-empty-wrap">
     <div class="dc-empty-card">{t('desk.capacity.emptyShort')}</div>
   </div>
 {:else}
   <div class="dc-split">
     <div class="dc-left" role="listbox" aria-label={t('desk.nav.capacity')}>
-      {#each groupedByFamily as grp (grp.familyId)}
-        <div class="dc-fam-group">
+      {#each groupedActiveFamilies as grp (grp.familyId)}
+        <div class="dc-fam-group" data-capacity-family={grp.familyId}>
           <div class="dc-fam-title">
             <ProviderIcon providerId={grp.familyId} size={14} />
             <strong>{grp.familyName}</strong>
           </div>
-          <div class="dc-fam-card">
-            {#each grp.items as item (item.key)}
-              <button
-                type="button"
-                role="option"
-                aria-selected={item.key === current.key}
-                class="dc-item"
-                class:on={item.key === current.key}
-                onclick={() => (userSelectedKey = item.key)}
-              >
-                <div class="dc-item-main">
-                  <div class="dc-item-top">
-                    <strong>{item.accountName} · {item.poolLabel}</strong>
-                    {#if item.activeAccount}
+
+          <div class="dc-acc-stack">
+            {#each grp.accounts as acc (acc.providerId)}
+              <div class="dc-acc-card" data-capacity-account={acc.providerId}>
+                <div class="dc-acc-head">
+                  <div class="dc-acc-id">
+                    <strong class="dc-acc-nm">{acc.accountName}</strong>
+                    {#if acc.activeAccount}
                       <i class="dc-act-dot" aria-hidden="true"></i>
                     {/if}
                   </div>
-                  <div class="dc-item-val">
-                    {#if item.estUsd !== null}
-                      ≈ <b>{formatShortCapUsd(item.estUsd)}</b>
-                    {:else}
-                      <span>—</span>
-                    {/if}
-                  </div>
+                  {#if acc.plan}
+                    <span class="dc-plan">{acc.plan}</span>
+                  {/if}
                 </div>
-                {@render trendBadge(item)}
-              </button>
-            {/each}
-          </div>
-        </div>
-      {/each}
-    </div>
 
-    <div class="dc-right">
-      <div class="dc-detail-head">
-        <div class="dc-detail-id">
-          <ProviderIcon providerId={current.familyId} size={17} />
-          <strong>
-            {resolveFamilyName(current.familyId)} · {current.accountName} · {current.poolLabel}
-          </strong>
-          {#if current.plan}
-            <span class="dc-plan">{current.plan}</span>
-          {/if}
-        </div>
-        {#if current.monthlyFeeUsd !== null}
-          <span class="dc-fee">${current.monthlyFeeUsd}/{t('desk.common.monthShort')}</span>
-        {/if}
-      </div>
-
-      <div class="dc-strip">
-        <div class="dc-box">
-          <span>{t('desk.capacity.currentCap')}</span>
-          <div>
-            <strong
-              >{current.estUsd !== null ? `≈ ${formatShortCapUsd(current.estUsd)}` : '—'}</strong
-            >
-            {#if current.rangeNote}
-              <small>{current.rangeNote}</small>
-            {/if}
-          </div>
-        </div>
-
-        <div class="dc-box">
-          <span>{t('desk.capacity.cycleUsed')}</span>
-          <div>
-            <strong>
-              {current.curSpentUsd !== null
-                ? current.curSpentApproximate
-                  ? `≈ ${formatUsd(current.curSpentUsd, 1)}`
-                  : formatUsd(current.curSpentUsd, 1)
-                : '—'}
-            </strong>
-            {#if current.curUsedPct !== null}
-              <small>{current.curUsedPct}%</small>
-            {/if}
-          </div>
-        </div>
-
-        <div class="dc-box">
-          <span>{t('desk.capacity.histMean')}</span>
-          <div class="dc-box-mean">
-            <strong>
-              {current.state === 'pending' || current.prevMeanUsd === null
-                ? '—'
-                : formatShortCapUsd(current.prevMeanUsd)}
-            </strong>
-            {@render trendBadge(current)}
-          </div>
-        </div>
-      </div>
-
-      <div class="dc-chart-box">
-        <svg width="100%" viewBox={`0 0 ${chartGeom.W} ${chartGeom.H}`}>
-          <line
-            x1={chartGeom.L}
-            x2={chartGeom.W - chartGeom.R}
-            y1={chartGeom.T}
-            y2={chartGeom.T}
-            stroke="var(--separator)"
-          />
-          <line
-            x1={chartGeom.L}
-            x2={chartGeom.W - chartGeom.R}
-            y1={chartGeom.T + chartGeom.ph}
-            y2={chartGeom.T + chartGeom.ph}
-            stroke="var(--separator)"
-          />
-          {#if chartGeom.avgY !== null}
-            <line
-              x1={chartGeom.L}
-              x2={chartGeom.W - chartGeom.R}
-              y1={chartGeom.avgY}
-              y2={chartGeom.avgY}
-              stroke="var(--desk-pace-tick)"
-              stroke-opacity="0.45"
-              stroke-dasharray="3 3"
-            />
-          {/if}
-
-          <text
-            x={chartGeom.L - 8}
-            y={chartGeom.T + 4}
-            fill="var(--tertiary)"
-            font-size="10"
-            text-anchor="end"
-          >
-            ${chartGeom.hi}
-          </text>
-          {#if chartGeom.avgY !== null && current.prevMeanUsd !== null}
-            <text
-              x={chartGeom.L - 8}
-              y={chartGeom.avgY + 3.5}
-              fill="var(--secondary)"
-              font-size="10"
-              text-anchor="end"
-            >
-              {formatShortCapUsd(current.prevMeanUsd)}
-            </text>
-          {/if}
-          <text
-            x={chartGeom.L - 8}
-            y={chartGeom.T + chartGeom.ph + 4}
-            fill="var(--tertiary)"
-            font-size="10"
-            text-anchor="end"
-          >
-            ${chartGeom.lo}
-          </text>
-
-          {#if chartGeom.lineD}
-            <path
-              d={chartGeom.lineD}
-              fill="none"
-              stroke={chartGeom.color}
-              stroke-width="2"
-              stroke-dasharray={current.state === 'pending' ? '4 3' : undefined}
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          {/if}
-
-          {#each chartGeom.nodes as node, idx (idx)}
-            <g
-              role="presentation"
-              onmouseenter={(e) => onHoverTip?.(e, node.tip)}
-              onmouseleave={() => onLeaveTip?.()}
-            >
-              <line
-                x1={node.x}
-                x2={node.x}
-                y1={node.y}
-                y2={chartGeom.T + chartGeom.ph}
-                stroke="var(--separator)"
-                stroke-dasharray="2 2"
-              />
-              <circle cx={node.x} cy={node.y} r="12" fill="transparent" />
-              <circle
-                cx={node.x}
-                cy={node.y}
-                r={node.isLast ? 4.3 : 3.4}
-                fill={node.isLast ? chartGeom.color : 'var(--desk-subcard)'}
-                stroke={chartGeom.color}
-                stroke-width="2"
-              />
-              <text
-                x={node.x}
-                y={chartGeom.H - 5}
-                fill={node.isLast ? 'var(--text)' : 'var(--tertiary)'}
-                font-size="10"
-                font-weight={node.isLast ? '600' : '400'}
-                text-anchor="middle"
-              >
-                {node.dateLabel}
-              </text>
-            </g>
-          {/each}
-        </svg>
-      </div>
-
-      {#if current.points.length > 0}
-        <div>
-          <div class="dc-hist-head">
-            <span>{t('desk.capacity.historyTitle')}</span>
-            <span class="dc-r">{t('desk.capacity.colUsed')}</span>
-            <span class="dc-r">{t('desk.capacity.colShare')}</span>
-            <span class="dc-r">{t('desk.capacity.colCap')}</span>
-          </div>
-          <div class="dc-hist-card">
-            {#each [...current.points].reverse().slice(0, 5) as row, rIdx (rIdx)}
-              <div class="dc-hist-row">
-                <span class="dc-sec">{row.fullLabel}</span>
-                <span class="dc-r dc-sec">${row.spentUsd.toFixed(1)}</span>
-                <span class="dc-r dc-ter">{row.shareLabel}</span>
-                <strong class="dc-r">≈ {formatShortCapUsd(row.capUsd)}</strong>
+                <div class="dc-acc-pools">
+                  {#each acc.items as item (item.key)}
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={item.key === current.key}
+                      class="dc-item"
+                      class:on={item.key === current.key}
+                      onclick={() => (userSelectedKey = item.key)}
+                    >
+                      <div class="dc-item-main">
+                        <span class="dc-pool-nm">{item.poolLabel}</span>
+                        <span class="dc-item-val">
+                          {#if item.estUsd !== null}
+                            ≈ <b>{formatShortCapUsd(item.estUsd)}</b>
+                          {:else}
+                            —
+                          {/if}
+                        </span>
+                      </div>
+                      {@render trendBadge(item)}
+                    </button>
+                  {/each}
+                </div>
               </div>
             {/each}
           </div>
         </div>
+      {/each}
+
+      {#if idlePools.length > 0}
+        <div class="dc-idle-sec">
+          <button
+            type="button"
+            class="dc-idle-toggle"
+            aria-expanded={idleDrawerOpen}
+            onclick={() => (idleDrawerOpen = !idleDrawerOpen)}
+          >
+            <span class="dc-idle-chev" class:dc-idle-chev--open={idleDrawerOpen}>
+              <Icon name="chevron-right" size={11} strokeWidth={2.2} />
+            </span>
+            <span>{t('desk.capacity.inactivePools', { count: idlePools.length })}</span>
+          </button>
+
+          {#if idleDrawerOpen}
+            <div class="dc-idle-drawer" transition:slide={slideMotion(reducedMotion)}>
+              <div class="dc-idle-card">
+                {#each idlePools as item (item.key)}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={item.key === current.key}
+                    class="dc-idle-row"
+                    class:on={item.key === current.key}
+                    onclick={() => (userSelectedKey = item.key)}
+                  >
+                    <div class="dc-idle-id">
+                      <ProviderIcon providerId={item.familyId} size={12.5} />
+                      <span>{item.accountName} · {item.poolLabel}</span>
+                    </div>
+                    <span class="dc-idle-pct">{item.curUsedPct ?? 0}%</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </div>
       {/if}
+    </div>
+
+    <div class="dc-right">
+      {#key current.key}
+        <div class="dc-right-inner" class:dc-right-anim={!reducedMotion}>
+          <div class="dc-detail-head">
+            <div class="dc-detail-id">
+              <ProviderIcon providerId={current.familyId} size={17} />
+              <strong>
+                {resolveFamilyName(current.familyId)} · {current.accountName} · {current.poolLabel}
+              </strong>
+              {#if current.plan}
+                <span class="dc-plan">{current.plan}</span>
+              {/if}
+            </div>
+            {#if current.monthlyFeeUsd !== null}
+              <span class="dc-fee">${current.monthlyFeeUsd}/{t('desk.common.monthShort')}</span>
+            {/if}
+          </div>
+
+          <div class="dc-strip">
+            <div class="dc-box">
+              <span>{t('desk.capacity.currentCap')}</span>
+              <div>
+                <strong
+                  >{current.estUsd !== null
+                    ? `≈ ${formatShortCapUsd(current.estUsd)}`
+                    : '—'}</strong
+                >
+                {#if current.rangeNote}
+                  <small>{current.rangeNote}</small>
+                {/if}
+              </div>
+            </div>
+
+            <div class="dc-box">
+              <span>{t('desk.capacity.cycleUsed')}</span>
+              <div>
+                <strong>
+                  {current.curSpentUsd !== null
+                    ? current.curSpentApproximate
+                      ? `≈ ${formatUsd(current.curSpentUsd, 1)}`
+                      : formatUsd(current.curSpentUsd, 1)
+                    : '—'}
+                </strong>
+                {#if current.curUsedPct !== null}
+                  <small>{current.curUsedPct}%</small>
+                {/if}
+              </div>
+            </div>
+
+            <div class="dc-box">
+              <span>{t('desk.capacity.histMean')}</span>
+              <div class="dc-box-mean">
+                <strong>
+                  {current.state === 'pending' || current.prevMeanUsd === null
+                    ? '—'
+                    : formatShortCapUsd(current.prevMeanUsd)}
+                </strong>
+                {@render trendBadge(current)}
+              </div>
+            </div>
+          </div>
+
+          <div class="dc-chart-box">
+            <svg width="100%" viewBox={`0 0 ${chartGeom.W} ${chartGeom.H}`}>
+              <line
+                x1={chartGeom.L}
+                x2={chartGeom.W - chartGeom.R}
+                y1={chartGeom.T}
+                y2={chartGeom.T}
+                stroke="var(--separator)"
+              />
+              <line
+                x1={chartGeom.L}
+                x2={chartGeom.W - chartGeom.R}
+                y1={chartGeom.T + chartGeom.ph}
+                y2={chartGeom.T + chartGeom.ph}
+                stroke="var(--separator)"
+              />
+              {#if chartGeom.avgY !== null}
+                <line
+                  x1={chartGeom.L}
+                  x2={chartGeom.W - chartGeom.R}
+                  y1={chartGeom.avgY}
+                  y2={chartGeom.avgY}
+                  stroke="var(--desk-pace-tick)"
+                  stroke-opacity="0.45"
+                  stroke-dasharray="3 3"
+                />
+              {/if}
+
+              <text
+                x={chartGeom.L - 8}
+                y={chartGeom.T + 4}
+                fill="var(--tertiary)"
+                font-size="10"
+                text-anchor="end"
+              >
+                ${chartGeom.hi}
+              </text>
+              {#if chartGeom.avgY !== null && current.prevMeanUsd !== null}
+                <text
+                  x={chartGeom.L - 8}
+                  y={chartGeom.avgY + 3.5}
+                  fill="var(--secondary)"
+                  font-size="10"
+                  text-anchor="end"
+                >
+                  {formatShortCapUsd(current.prevMeanUsd)}
+                </text>
+              {/if}
+              <text
+                x={chartGeom.L - 8}
+                y={chartGeom.T + chartGeom.ph + 4}
+                fill="var(--tertiary)"
+                font-size="10"
+                text-anchor="end"
+              >
+                ${chartGeom.lo}
+              </text>
+
+              {#if chartGeom.lineD}
+                <path
+                  d={chartGeom.lineD}
+                  fill="none"
+                  stroke={chartGeom.color}
+                  stroke-width="2"
+                  stroke-dasharray={current.state === 'pending' ? '4 3' : undefined}
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              {/if}
+
+              {#each chartGeom.nodes as node, idx (idx)}
+                <g
+                  role="presentation"
+                  onmouseenter={(e) => onHoverTip?.(e, node.tip)}
+                  onmouseleave={() => onLeaveTip?.()}
+                >
+                  <line
+                    x1={node.x}
+                    x2={node.x}
+                    y1={node.y}
+                    y2={chartGeom.T + chartGeom.ph}
+                    stroke="var(--separator)"
+                    stroke-dasharray="2 2"
+                  />
+                  <circle cx={node.x} cy={node.y} r="12" fill="transparent" />
+                  <circle
+                    cx={node.x}
+                    cy={node.y}
+                    r={node.isLast ? 4.3 : 3.4}
+                    fill={node.isLast ? chartGeom.color : 'var(--desk-subcard)'}
+                    stroke={chartGeom.color}
+                    stroke-width="2"
+                  />
+                  <text
+                    x={node.x}
+                    y={chartGeom.H - 5}
+                    fill={node.isLast ? 'var(--text)' : 'var(--tertiary)'}
+                    font-size="10"
+                    font-weight={node.isLast ? '600' : '400'}
+                    text-anchor="middle"
+                  >
+                    {node.dateLabel}
+                  </text>
+                </g>
+              {/each}
+            </svg>
+          </div>
+
+          {#if current.points.length > 0}
+            <div>
+              <div class="dc-hist-head">
+                <span>{t('desk.capacity.historyTitle')}</span>
+                <span class="dc-r">{t('desk.capacity.colUsed')}</span>
+                <span class="dc-r">{t('desk.capacity.colShare')}</span>
+                <span class="dc-r">{t('desk.capacity.colCap')}</span>
+              </div>
+              <div class="dc-hist-card">
+                {#each [...current.points].reverse().slice(0, 5) as row, rIdx (rIdx)}
+                  <div class="dc-hist-row">
+                    <span class="dc-sec">{row.fullLabel}</span>
+                    <span class="dc-r dc-sec">${row.spentUsd.toFixed(1)}</span>
+                    <span class="dc-r dc-ter">{row.shareLabel}</span>
+                    <strong class="dc-r">≈ {formatShortCapUsd(row.capUsd)}</strong>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/key}
     </div>
   </div>
 {/if}
@@ -546,7 +668,7 @@
     display: grid;
     min-height: 0;
     flex: 1;
-    grid-template-columns: 268px minmax(0, 1fr);
+    grid-template-columns: 276px minmax(0, 1fr);
     column-gap: 16px;
     padding: 16px 24px 20px;
   }
@@ -554,7 +676,7 @@
   .dc-left {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 13px;
     padding-right: 2px;
     overflow-y: auto;
   }
@@ -562,7 +684,7 @@
   .dc-fam-group {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
   }
 
   .dc-fam-title {
@@ -573,13 +695,51 @@
     font-size: 12.5px;
   }
 
-  .dc-fam-card {
+  .dc-acc-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .dc-acc-card {
     display: flex;
     flex-direction: column;
     gap: 2px;
-    padding: 4px;
+    padding: 5px;
     border-radius: 11px;
     background: var(--desk-card);
+  }
+
+  .dc-acc-head {
+    display: flex;
+    min-height: 24px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 3px 7px 4px;
+    border-bottom: 1px solid color-mix(in srgb, var(--separator) 72%, transparent);
+  }
+
+  .dc-acc-id {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .dc-acc-nm {
+    overflow: hidden;
+    font-size: 11.5px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dc-acc-pools {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-top: 2px;
   }
 
   .dc-item {
@@ -588,7 +748,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 8.5px 11px;
+    padding: 7px 9px;
     border: 0;
     border-radius: 8px;
     color: inherit;
@@ -608,26 +768,25 @@
   }
 
   .dc-item-main {
-    min-width: 0;
-  }
-
-  .dc-item-top {
     display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 12px;
+    min-width: 0;
+    align-items: baseline;
+    gap: 8px;
   }
 
-  .dc-item-top strong {
+  .dc-pool-nm {
     overflow: hidden;
+    font-size: 12px;
+    font-weight: 550;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
   .dc-item-val {
-    margin-top: 1px;
+    flex-shrink: 0;
     color: var(--secondary);
     font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
   }
 
   .dc-item-val b {
@@ -641,6 +800,110 @@
     flex-shrink: 0;
     border-radius: 50%;
     background: var(--meter-fill);
+  }
+
+  .dc-idle-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding-top: 2px;
+  }
+
+  .dc-idle-toggle {
+    display: inline-flex;
+    align-self: flex-start;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 6px;
+    border: 0;
+    border-radius: 6px;
+    color: var(--tertiary);
+    background: transparent;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition:
+      color 120ms ease,
+      background-color 120ms ease;
+  }
+
+  .dc-idle-toggle:hover {
+    color: var(--secondary);
+    background: var(--button-hover);
+  }
+
+  .dc-idle-chev {
+    display: inline-flex;
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .dc-idle-chev--open {
+    transform: rotate(90deg);
+  }
+
+  .dc-idle-drawer {
+    overflow: hidden;
+  }
+
+  .dc-idle-card {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--desk-card);
+  }
+
+  .dc-idle-row {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border: 0;
+    border-radius: 7px;
+    color: var(--secondary);
+    background: transparent;
+    font: inherit;
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
+    transition:
+      color 110ms ease,
+      background-color 110ms ease;
+  }
+
+  .dc-idle-row:hover {
+    color: var(--text);
+    background: var(--desk-card-hover);
+  }
+
+  .dc-idle-row.on {
+    color: var(--text);
+    background: var(--desk-subcard);
+    box-shadow: inset 0 0 0 1px var(--separator);
+  }
+
+  .dc-idle-id {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .dc-idle-id > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .dc-idle-pct {
+    flex-shrink: 0;
+    color: var(--tertiary);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
   }
 
   .dc-pill {
@@ -681,11 +944,31 @@
   .dc-right {
     display: flex;
     flex-direction: column;
-    gap: 14px;
     padding: 16px 18px;
     border-radius: 11px;
     background: var(--desk-card);
     overflow-y: auto;
+  }
+
+  .dc-right-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  @keyframes dc-detail-in {
+    from {
+      opacity: 0;
+      transform: translateY(3px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .dc-right-anim {
+    animation: dc-detail-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .dc-detail-head {
@@ -701,6 +984,12 @@
     align-items: center;
     gap: 8px;
     font-size: 14.5px;
+  }
+
+  .dc-detail-id strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .dc-plan {

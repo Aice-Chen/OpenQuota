@@ -23,6 +23,7 @@
   import { emptyProviderCatalog, ProviderCatalogIndex } from '../metrics';
   import OpenQuotaMark from '../OpenQuotaMark.svelte';
   import { desktopPlatform } from '../platform';
+  import ProviderIcon from '../ProviderIcon.svelte';
   import { accountCustomName, withAccountName, withProviderName } from '../providerNames';
   import RenameProviderSheet from '../RenameProviderSheet.svelte';
   import { SettingsController } from '../settingsController.svelte';
@@ -37,6 +38,7 @@
   import { automaticUpdateDelay, UPDATE_CHECK_INTERVAL_MS } from '../updateSchedule';
   import CapacityMonitorPane from './CapacityMonitorPane.svelte';
   import {
+    buildCapacityServiceFilterOptions,
     resolveDashboardNavigation,
     triggerExportDownload,
     type DashboardTooltipData,
@@ -57,6 +59,8 @@
   let selectedServiceFamilyId = $state<string | null>(initialNav.serviceProviderId ?? null);
   let usagePreset = $state<AnalyticsTimePreset>('30d');
   let exportingUsage = $state(false);
+  let capacityFamilyFilter = $state<string>('all');
+  let capacityDropdownOpen = $state(false);
 
   let viewState = $state<UsageViewState>(emptyView);
   let catalog = $state<ProviderCatalogIndex>(emptyProviderCatalog);
@@ -84,6 +88,12 @@
 
   let tipState = $state<{ tip: DashboardTooltipData; x: number; y: number } | null>(null);
   let workspaceEl = $state<HTMLElement>();
+  let navEl = $state<HTMLElement>();
+  let segEl = $state<HTMLElement>();
+  let navPillY = $state<number>(4);
+  let navPillH = $state<number>(32);
+  let segPillX = $state<number>(0);
+  let segPillW = $state<number>(0);
 
   const platform = desktopPlatform();
   const settingsController = new SettingsController((message) => (bannerError = message));
@@ -116,6 +126,64 @@
     ['90d', 'desk.usage.range90d'],
     ['365d', 'desk.usage.range1y'],
   ] as const;
+
+  const NAV_FALLBACK_OFFSETS: Record<PrimaryDashboardModule, number> = {
+    quotas: 4,
+    usage: 38,
+    capacity: 72,
+    services: 125,
+    settings: 159,
+  };
+
+  const capacityFilterModel = $derived(
+    settingsState
+      ? buildCapacityServiceFilterOptions(settingsState.settings, catalog)
+      : { options: [], totalAccounts: 0 },
+  );
+
+  const selectedCapacityOption = $derived(
+    capacityFamilyFilter === 'all'
+      ? null
+      : (capacityFilterModel.options.find((opt) => opt.familyId === capacityFamilyFilter) ?? null),
+  );
+
+  $effect(() => {
+    if (
+      capacityFamilyFilter !== 'all' &&
+      !capacityFilterModel.options.some((opt) => opt.familyId === capacityFamilyFilter)
+    ) {
+      capacityFamilyFilter = 'all';
+    }
+  });
+
+  $effect(() => {
+    const mod = activeModule;
+    void i18n.locale;
+    const activeBtn = navEl?.querySelector<HTMLElement>('.desk-nav-btn.on');
+    if (activeBtn && activeBtn.offsetHeight > 0) {
+      navPillY = activeBtn.offsetTop;
+      navPillH = activeBtn.offsetHeight;
+    } else {
+      navPillY = NAV_FALLBACK_OFFSETS[mod];
+      navPillH = 32;
+    }
+  });
+
+  $effect(() => {
+    void usagePreset;
+    void i18n.locale;
+    if (activeModule !== 'usage' || !segEl) {
+      segPillW = 0;
+      return;
+    }
+    const activeBtn = segEl.querySelector<HTMLElement>('button.on');
+    if (activeBtn && activeBtn.offsetWidth > 0) {
+      segPillX = activeBtn.offsetLeft;
+      segPillW = activeBtn.offsetWidth;
+    } else {
+      segPillW = 0;
+    }
+  });
 
   $effect(() => {
     const root = document.documentElement;
@@ -162,6 +230,7 @@
     if (serviceProviderId) {
       selectedServiceFamilyId = serviceProviderId;
     }
+    capacityDropdownOpen = false;
     tipState = null;
     if (workspaceEl) {
       if (typeof workspaceEl.scrollTo === 'function') workspaceEl.scrollTo({ top: 0 });
@@ -490,6 +559,11 @@
 
   function handleGlobalKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.isComposing) return;
+    if (event.key === 'Escape' && capacityDropdownOpen) {
+      event.preventDefault();
+      capacityDropdownOpen = false;
+      return;
+    }
     if (
       (event.ctrlKey || event.metaKey) &&
       event.key.toLowerCase() === 'r' &&
@@ -603,6 +677,15 @@
       listeners.dispose();
     };
   });
+  function handleWindowMouseDown(event: MouseEvent) {
+    hideHoverTip();
+    if (capacityDropdownOpen) {
+      const target = event.target;
+      if (!(target instanceof Element) || !target.closest('.desk-cap-dd')) {
+        capacityDropdownOpen = false;
+      }
+    }
+  }
 </script>
 
 <svelte:head>
@@ -610,7 +693,7 @@
   <meta name="color-scheme" content="light dark" />
 </svelte:head>
 
-<svelte:window onmousedown={hideHoverTip} />
+<svelte:window onmousedown={handleWindowMouseDown} />
 
 <main
   class="desk-win"
@@ -627,7 +710,14 @@
       <span>OpenQuota</span>
     </div>
 
-    <nav class="desk-nav" aria-label="OpenQuota">
+    <nav class="desk-nav" bind:this={navEl} aria-label="OpenQuota">
+      <span
+        class="desk-nav-pill"
+        class:no-anim={reducedMotion}
+        style={`height:${navPillH}px;transform:translateY(${navPillY}px)`}
+        aria-hidden="true"
+      ></span>
+
       <button
         type="button"
         class="desk-nav-btn"
@@ -711,7 +801,21 @@
 
       <div class="desk-top-r">
         {#if activeModule === 'usage'}
-          <div class="desk-top-seg" role="group" aria-label={t('desk.tokens.presetAria')}>
+          <div
+            class="desk-top-seg"
+            class:has-pill={segPillW > 0}
+            bind:this={segEl}
+            role="group"
+            aria-label={t('desk.tokens.presetAria')}
+          >
+            {#if segPillW > 0}
+              <span
+                class="desk-seg-pill"
+                class:no-anim={reducedMotion}
+                style={`width:${segPillW}px;transform:translateX(${segPillX}px)`}
+                aria-hidden="true"
+              ></span>
+            {/if}
             {#each USAGE_PRESETS as [pKey, lblKey] (pKey)}
               <button
                 type="button"
@@ -732,6 +836,99 @@
           >
             <Icon name="download" size={14} strokeWidth={1.9} />
           </button>
+        {:else if activeModule === 'capacity' && capacityFilterModel.options.length > 0}
+          <div class="desk-cap-dd">
+            <button
+              type="button"
+              class="desk-cap-trig"
+              class:open={capacityDropdownOpen}
+              aria-haspopup="listbox"
+              aria-expanded={capacityDropdownOpen}
+              onclick={() => (capacityDropdownOpen = !capacityDropdownOpen)}
+            >
+              {#if selectedCapacityOption}
+                <ProviderIcon providerId={selectedCapacityOption.familyId} size={13.5} />
+                <span>{selectedCapacityOption.familyName}</span>
+                <small class="desk-cap-cnt"
+                  >{t('desk.capacity.accountCountBadge', {
+                    count: selectedCapacityOption.accountCount,
+                  })}</small
+                >
+              {:else}
+                <Icon name="layers" size={13.5} strokeWidth={1.9} />
+                <span>{t('desk.capacity.filterAllServices')}</span>
+                <small class="desk-cap-cnt"
+                  >{t('desk.capacity.accountCountBadge', {
+                    count: capacityFilterModel.totalAccounts,
+                  })}</small
+                >
+              {/if}
+              <span class="desk-cap-chev" class:open={capacityDropdownOpen}>
+                <Icon name="chevron-down" size={11.5} strokeWidth={2.1} />
+              </span>
+            </button>
+
+            {#if capacityDropdownOpen}
+              <div
+                class="desk-cap-menu"
+                class:no-anim={reducedMotion}
+                role="listbox"
+                aria-label={t('desk.capacity.filterAllServices')}
+              >
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={capacityFamilyFilter === 'all'}
+                  class="desk-cap-opt"
+                  class:on={capacityFamilyFilter === 'all'}
+                  onclick={() => {
+                    capacityFamilyFilter = 'all';
+                    capacityDropdownOpen = false;
+                  }}
+                >
+                  <Icon name="layers" size={14} strokeWidth={1.9} />
+                  <span>{t('desk.capacity.filterAllServices')}</span>
+                  <small
+                    >{t('desk.capacity.accountCountBadge', {
+                      count: capacityFilterModel.totalAccounts,
+                    })}</small
+                  >
+                  <span class="desk-cap-chk" aria-hidden="true">
+                    {#if capacityFamilyFilter === 'all'}
+                      <Icon name="check" size={12.5} strokeWidth={2.3} />
+                    {/if}
+                  </span>
+                </button>
+
+                <div class="desk-cap-sep" role="separator"></div>
+
+                {#each capacityFilterModel.options as opt (opt.familyId)}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={capacityFamilyFilter === opt.familyId}
+                    class="desk-cap-opt"
+                    class:on={capacityFamilyFilter === opt.familyId}
+                    onclick={() => {
+                      capacityFamilyFilter = opt.familyId;
+                      capacityDropdownOpen = false;
+                    }}
+                  >
+                    <ProviderIcon providerId={opt.familyId} size={14} />
+                    <span>{opt.familyName}</span>
+                    <small
+                      >{t('desk.capacity.accountCountBadge', { count: opt.accountCount })}</small
+                    >
+                    <span class="desk-cap-chk" aria-hidden="true">
+                      {#if capacityFamilyFilter === opt.familyId}
+                        <Icon name="check" size={12.5} strokeWidth={2.3} />
+                      {/if}
+                    </span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
         {/if}
       </div>
 
@@ -746,11 +943,16 @@
         </button>
         <button
           type="button"
-          class="desk-wb"
+          class="desk-wb desk-wb--max"
           aria-label={isMaximized ? t('desk.window.restore') : t('desk.window.maximize')}
           onclick={() => void toggleMaximizeWindow()}
         >
-          <Icon name={isMaximized ? 'win-restore' : 'win-max'} size={11.5} strokeWidth={1.8} />
+          <span class="desk-wb-ic" class:active={!isMaximized} class:no-anim={reducedMotion}>
+            <Icon name="win-max" size={11.5} strokeWidth={1.8} />
+          </span>
+          <span class="desk-wb-ic" class:active={isMaximized} class:no-anim={reducedMotion}>
+            <Icon name="win-restore" size={11.5} strokeWidth={1.8} />
+          </span>
         </button>
         <button
           type="button"
@@ -780,77 +982,92 @@
         {/if}
       </div>
     {:else if activeModule === 'capacity'}
-      <CapacityMonitorPane
-        {catalog}
-        settings={settingsState.settings}
-        {viewState}
-        {refreshRevision}
-        onHoverTip={showHoverTip}
-        onLeaveTip={hideHoverTip}
-      />
+      <div class="desk-mod-fill" class:desk-mod-anim={!reducedMotion}>
+        <CapacityMonitorPane
+          {catalog}
+          settings={settingsState.settings}
+          {viewState}
+          {refreshRevision}
+          selectedFamily={capacityFamilyFilter}
+          {reducedMotion}
+          onHoverTip={showHoverTip}
+          onLeaveTip={hideHoverTip}
+        />
+      </div>
     {:else if activeModule === 'services'}
-      <ServicesPane
-        settings={settingsState.settings}
-        {catalog}
-        {viewState}
-        renamableProviderIds={settingsState.renamableProviderIds}
-        selectedFamilyId={selectedServiceFamilyId}
-        onSelectFamily={(fid) => (selectedServiceFamilyId = fid)}
-        onSaveSettings={saveSettings}
-        onSaveCustomization={saveCustomization}
-        onReorderStart={beginCustomizationGesture}
-        onReorderEnd={endCustomizationGesture}
-        onRenameProvider={openRenameProvider}
-        onRenameAccount={openRenameAccount}
-        onAccountAdded={handleAccountAdded}
-        onAccountRemoved={handleAccountRemoved}
-        onOpenProviderLink={openProviderLink}
-        onShowToast={showToast}
-        {reducedMotion}
-      />
+      <div class="desk-mod-fill" class:desk-mod-anim={!reducedMotion}>
+        <ServicesPane
+          settings={settingsState.settings}
+          {catalog}
+          {viewState}
+          renamableProviderIds={settingsState.renamableProviderIds}
+          selectedFamilyId={selectedServiceFamilyId}
+          onSelectFamily={(fid) => (selectedServiceFamilyId = fid)}
+          onSaveSettings={saveSettings}
+          onSaveCustomization={saveCustomization}
+          onReorderStart={beginCustomizationGesture}
+          onReorderEnd={endCustomizationGesture}
+          onRenameProvider={openRenameProvider}
+          onRenameAccount={openRenameAccount}
+          onAccountAdded={handleAccountAdded}
+          onAccountRemoved={handleAccountRemoved}
+          onOpenProviderLink={openProviderLink}
+          onShowToast={showToast}
+          {reducedMotion}
+        />
+      </div>
     {:else}
       <div class="desk-scroll" bind:this={workspaceEl} onscroll={hideHoverTip}>
-        {#if activeModule === 'quotas'}
-          <OverviewPane
-            {viewState}
-            {catalog}
-            settings={settingsState.settings}
-            {now}
-            onToggleUsageDisplay={toggleUsageDisplay}
-            onToggleResetDisplay={toggleResetDisplay}
-            onOpenProviderLink={openProviderLink}
-            onRefreshAccount={(id) => void refreshAccount(id)}
-            onNavigateServices={(fid) => navigateTo('services', fid)}
-            onHoverTip={showHoverTip}
-            onLeaveTip={hideHoverTip}
-          />
-        {:else if activeModule === 'usage'}
-          <TokenAnalyticsPane
-            {catalog}
-            settings={settingsState.settings}
-            preset={usagePreset}
-            {refreshRevision}
-            onHoverTip={showHoverTip}
-            onLeaveTip={hideHoverTip}
-          />
-        {:else}
-          <SettingsPane
-            settingsView={settingsState}
-            {platform}
-            {appVersion}
-            checkingUpdate={updates.checking}
-            installingUpdate={updates.installing}
-            updateStatus={updates.status}
-            onSaveSettings={saveSettings}
-            onRequestNotifications={requestNotifications}
-            onCheckForUpdates={() => void checkForUpdates(true)}
-            onInstallUpdate={() => updates.install()}
-            onOpenUpdatePage={() => updates.openDownloadPage()}
-            onOpenLogFolder={openLogFolder}
-            onShowToast={showToast}
-            onHistoryCleared={() => (refreshRevision += 1)}
-          />
-        {/if}
+        {#key activeModule}
+          <div class="desk-mod-stack" class:desk-mod-anim={!reducedMotion}>
+            {#if activeModule === 'quotas'}
+              <OverviewPane
+                {viewState}
+                {catalog}
+                settings={settingsState.settings}
+                {now}
+                {reducedMotion}
+                onSaveSettings={saveSettings}
+                onSaveCustomization={saveCustomization}
+                onReorderStart={beginCustomizationGesture}
+                onReorderEnd={endCustomizationGesture}
+                onToggleUsageDisplay={toggleUsageDisplay}
+                onToggleResetDisplay={toggleResetDisplay}
+                onOpenProviderLink={openProviderLink}
+                onRefreshAccount={(id) => void refreshAccount(id)}
+                onNavigateServices={(fid) => navigateTo('services', fid)}
+                onHoverTip={showHoverTip}
+                onLeaveTip={hideHoverTip}
+              />
+            {:else if activeModule === 'usage'}
+              <TokenAnalyticsPane
+                {catalog}
+                settings={settingsState.settings}
+                preset={usagePreset}
+                {refreshRevision}
+                onHoverTip={showHoverTip}
+                onLeaveTip={hideHoverTip}
+              />
+            {:else}
+              <SettingsPane
+                settingsView={settingsState}
+                {platform}
+                {appVersion}
+                checkingUpdate={updates.checking}
+                installingUpdate={updates.installing}
+                updateStatus={updates.status}
+                onSaveSettings={saveSettings}
+                onRequestNotifications={requestNotifications}
+                onCheckForUpdates={() => void checkForUpdates(true)}
+                onInstallUpdate={() => updates.install()}
+                onOpenUpdatePage={() => updates.openDownloadPage()}
+                onOpenLogFolder={openLogFolder}
+                onShowToast={showToast}
+                onHistoryCleared={() => (refreshRevision += 1)}
+              />
+            {/if}
+          </div>
+        {/key}
       </div>
     {/if}
   </section>
@@ -985,13 +1202,33 @@
   }
 
   .desk-nav {
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 2px;
     padding-top: 4px;
   }
 
+  .desk-nav-pill {
+    position: absolute;
+    top: 0;
+    right: 0;
+    left: 0;
+    border-radius: 7px;
+    background: var(--desk-nav-active);
+    pointer-events: none;
+    transition:
+      transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .desk-nav-pill.no-anim {
+    transition: none;
+  }
+
   .desk-nav-btn {
+    position: relative;
+    z-index: 1;
     display: flex;
     width: 100%;
     height: 32px;
@@ -1011,14 +1248,13 @@
       color 120ms ease;
   }
 
-  .desk-nav-btn:hover {
+  .desk-nav-btn:hover:not(.on) {
     color: var(--text);
     background: var(--button-hover);
   }
 
   .desk-nav-btn.on {
     color: var(--text);
-    background: var(--desk-nav-active);
     font-weight: 600;
   }
 
@@ -1098,6 +1334,7 @@
   }
 
   .desk-top-seg {
+    position: relative;
     display: inline-flex;
     gap: 2px;
     padding: 2px;
@@ -1105,7 +1342,27 @@
     background: var(--desk-card);
   }
 
+  .desk-seg-pill {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    left: 0;
+    border-radius: 6px;
+    background: var(--desk-elevated);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+    pointer-events: none;
+    transition:
+      transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+      width 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .desk-seg-pill.no-anim {
+    transition: none;
+  }
+
   .desk-top-seg button {
+    position: relative;
+    z-index: 1;
     height: 22px;
     padding: 0 9px;
     border: 0;
@@ -1115,6 +1372,7 @@
     font-size: 11.5px;
     cursor: pointer;
     white-space: nowrap;
+    transition: color 120ms ease;
   }
 
   .desk-top-seg button:hover {
@@ -1123,9 +1381,148 @@
 
   .desk-top-seg button.on {
     color: var(--text);
+    font-weight: 600;
+  }
+
+  .desk-top-seg:not(.has-pill) button.on {
     background: var(--desk-elevated);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+  }
+
+  .desk-cap-dd {
+    position: relative;
+  }
+
+  .desk-cap-trig {
+    display: inline-flex;
+    height: 26px;
+    align-items: center;
+    gap: 6px;
+    padding: 0 8.5px;
+    border: 1px solid var(--separator);
+    border-radius: 7px;
+    color: var(--text);
+    background: var(--desk-card);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 550;
+    cursor: pointer;
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease;
+  }
+
+  .desk-cap-trig:hover,
+  .desk-cap-trig.open {
+    background: var(--desk-card-hover);
+  }
+
+  .desk-cap-cnt {
+    color: var(--tertiary);
+    font-size: 10.5px;
+    font-weight: 450;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .desk-cap-chev {
+    display: inline-flex;
+    margin-left: 1px;
+    color: var(--tertiary);
+    transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .desk-cap-chev.open {
+    transform: rotate(-180deg);
+  }
+
+  @keyframes desk-pop-in {
+    from {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.98);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  .desk-cap-menu {
+    position: absolute;
+    top: calc(100% + 5px);
+    right: 0;
+    z-index: 920;
+    display: flex;
+    min-width: 196px;
+    flex-direction: column;
+    gap: 1px;
+    padding: 4px;
+    border: 1px solid var(--separator);
+    border-radius: 10px;
+    background: var(--desk-elevated);
+    box-shadow:
+      0 12px 28px rgba(0, 0, 0, 0.28),
+      0 2px 6px rgba(0, 0, 0, 0.12);
+    transform-origin: top right;
+    animation: desk-pop-in 140ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .desk-cap-menu.no-anim {
+    animation: none;
+  }
+
+  .desk-cap-sep {
+    height: 1px;
+    margin: 3px 6px;
+    background: var(--separator);
+  }
+
+  .desk-cap-opt {
+    display: flex;
+    width: 100%;
+    height: 29px;
+    align-items: center;
+    gap: 7px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 7px;
+    color: var(--text);
+    background: transparent;
+    font: inherit;
+    font-size: 11.5px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 110ms ease;
+  }
+
+  .desk-cap-opt:hover {
+    background: var(--button-hover);
+  }
+
+  .desk-cap-opt.on {
     font-weight: 600;
+  }
+
+  .desk-cap-opt > span:first-of-type {
+    min-width: 0;
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .desk-cap-opt > small {
+    flex-shrink: 0;
+    color: var(--tertiary);
+    font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .desk-cap-chk {
+    display: inline-grid;
+    width: 14px;
+    flex-shrink: 0;
+    color: var(--meter-fill);
+    place-items: center;
   }
 
   .desk-icon-btn {
@@ -1163,6 +1560,30 @@
     background: transparent;
     cursor: pointer;
     place-items: center;
+  }
+
+  .desk-wb--max {
+    position: relative;
+  }
+
+  .desk-wb-ic {
+    grid-area: 1 / 1;
+    display: grid;
+    opacity: 0;
+    transform: scale(0.78);
+    place-items: center;
+    transition:
+      opacity 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .desk-wb-ic.active {
+    opacity: 1;
+    transform: scale(1);
+  }
+
+  .desk-wb-ic.no-anim {
+    transition: none;
   }
 
   .desk-wb:hover {
@@ -1210,6 +1631,34 @@
     gap: var(--desk-sec-gap, 14px);
     padding: 16px 24px 24px;
     overflow-y: auto;
+  }
+
+  .desk-mod-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--desk-sec-gap, 14px);
+  }
+
+  .desk-mod-fill {
+    display: flex;
+    min-height: 0;
+    flex: 1;
+    flex-direction: column;
+  }
+
+  @keyframes desk-mod-in {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .desk-mod-anim {
+    animation: desk-mod-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .desk-win :global(*::-webkit-scrollbar) {

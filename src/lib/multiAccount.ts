@@ -50,7 +50,12 @@ export function familyPrimaryProviders(
   }
   const result: ProviderLayout[] = [];
   for (const [family, group] of groups) {
-    result.push(group.find((item) => item.id === family) ?? group[0]);
+    result.push(
+      group.find((item) => item.id === family && item.enabled) ??
+        group.find((item) => item.enabled) ??
+        group.find((item) => item.id === family) ??
+        group[0],
+    );
   }
   return result;
 }
@@ -385,6 +390,64 @@ export function reorderProviderFamilies(
     ...settings,
     providers: [...orderedFamilies.flatMap((fam) => byFamily.get(fam) ?? []), ...remaining],
   };
+}
+
+export function resolveAccountDefaultIdentifier(
+  accountId: string,
+  index: number,
+  familyDisplayName: string,
+  view: ProviderViewState | undefined,
+  catalog: ProviderCatalogIndex,
+): string {
+  const runtimeEmail = view?.accountEmail?.trim();
+  if (runtimeEmail) return runtimeEmail;
+
+  const runtimeLabel = view?.accountLabel?.trim();
+  if (runtimeLabel) return runtimeLabel;
+
+  const familyId = providerFamily(accountId);
+  const canonicalDefaultName = catalog.provider(familyId)?.displayName?.trim() ?? familyDisplayName;
+  const defName = catalog.provider(accountId)?.displayName?.trim();
+  if (defName && defName !== familyDisplayName && defName !== canonicalDefaultName) {
+    const stripped = defName
+      .replace(new RegExp(`^${escapeRegExp(canonicalDefaultName)}\\s*[—·-]\\s*`, 'i'), '')
+      .replace(new RegExp(`^${escapeRegExp(familyDisplayName)}\\s*[—·-]\\s*`, 'i'), '')
+      .trim();
+    if (stripped) return stripped;
+    return defName;
+  }
+
+  if (catalog.supportsApiKeyConfiguration(familyId)) {
+    return 'API Key';
+  }
+  return index === 0 ? familyDisplayName : `#${index + 1}`;
+}
+
+export function reorderFamilyAccounts(
+  settings: AppSettings,
+  family: string,
+  draggedId: string,
+  targetId: string,
+): AppSettings | null {
+  const targetFamily = providerFamily(family);
+  if (draggedId === targetId) return null;
+  const indices: number[] = [];
+  settings.providers.forEach((item, idx) => {
+    if (providerFamily(item.id) === targetFamily) indices.push(idx);
+  });
+  const fromPos = indices.findIndex((idx) => settings.providers[idx].id === draggedId);
+  const toPos = indices.findIndex((idx) => settings.providers[idx].id === targetId);
+  if (fromPos < 0 || toPos < 0) return null;
+
+  const familyItems = indices.map((idx) => settings.providers[idx]);
+  const [moved] = familyItems.splice(fromPos, 1);
+  familyItems.splice(toPos, 0, moved);
+
+  const providers = [...settings.providers];
+  indices.forEach((providerIdx, orderIdx) => {
+    providers[providerIdx] = familyItems[orderIdx];
+  });
+  return { ...settings, providers };
 }
 
 export function moveFamilyAccount(

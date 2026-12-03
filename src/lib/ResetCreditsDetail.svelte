@@ -14,13 +14,28 @@
     now: number;
     timeFormat: 'system' | 'twelveHour' | 'twentyFourHour';
     top: number;
+    right?: number;
+    left?: number;
+    providerId?: string;
     onEnter: () => void;
     onLeave: () => void;
     onDismiss: () => void;
   }
 
-  let { title, count, expiries, now, timeFormat, top, onEnter, onLeave, onDismiss }: Props =
-    $props();
+  let {
+    title,
+    count,
+    expiries,
+    now,
+    timeFormat,
+    top,
+    right,
+    left,
+    providerId,
+    onEnter,
+    onLeave,
+    onDismiss,
+  }: Props = $props();
   let confirmingExpiry = $state<string | null>(null);
   let pendingExpiry = $state<string | null>(null);
   let result = $state<{ expiry: string; outcome: ResetClaimOutcome } | null>(null);
@@ -107,7 +122,7 @@
     pendingExpiry = expiry;
     let outcome: ResetClaimOutcome;
     try {
-      outcome = await claimCodexResetCredit(expiry, requestId);
+      outcome = await claimCodexResetCredit(expiry, requestId, providerId);
     } catch {
       outcome = 'failed';
     }
@@ -119,6 +134,15 @@
     await tick();
     dialogElement?.focus();
   }
+
+  const positionStyle = $derived(
+    `top:${top}px;` +
+      (left !== undefined
+        ? `left:${left}px;right:auto;`
+        : right !== undefined
+          ? `right:${right}px;`
+          : ''),
+  );
 </script>
 
 <svelte:window onkeydowncapture={handleKeydown} />
@@ -126,7 +150,7 @@
 <div
   bind:this={dialogElement}
   class="reset-credits-detail"
-  style={`top:${top}px`}
+  style={positionStyle}
   role="dialog"
   tabindex="-1"
   aria-label={t('reset.detailsAria', { title })}

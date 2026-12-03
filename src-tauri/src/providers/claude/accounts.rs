@@ -147,6 +147,31 @@ pub(super) fn identity_for_scope(scope: &ClaudeCredentialScope) -> Option<String
     }
 }
 
+pub(super) fn email_for_scope(scope: &ClaudeCredentialScope) -> Option<String> {
+    let home = home_directory();
+    let identity_path = match scope {
+        ClaudeCredentialScope::Standard => {
+            let config = env_text("CLAUDE_CONFIG_DIR");
+            let configured = config.as_deref().map(str::trim).filter(|v| !v.is_empty());
+            if configured.is_some_and(|v| v.contains(',')) {
+                return None;
+            }
+            let root = configured
+                .map(|v| expand_home(v, &home))
+                .unwrap_or_else(|| home.join(".claude"));
+            if canonical(&root) == canonical(&home.join(".claude")) {
+                home.join(".claude.json")
+            } else {
+                root.join(".claude.json")
+            }
+        }
+        ClaudeCredentialScope::ConfigDir { path, .. } => path.join(".claude.json"),
+    };
+    let bytes = fs::read(identity_path).ok()?;
+    let state: ClaudeStateFile = serde_json::from_slice(&bytes).ok()?;
+    state.oauth_account?.email_address.and_then(nonempty)
+}
+
 fn reconcile_accounts(
     storage: &Storage,
     discovery: DiscoveredClaudeAccounts,

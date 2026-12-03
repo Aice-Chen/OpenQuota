@@ -247,6 +247,8 @@ pub struct ProviderViewState {
     pub last_attempt_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
     #[serde(default)]
     pub active_account: bool,
 }
@@ -262,6 +264,7 @@ impl Default for ProviderViewState {
             error_kind: None,
             last_attempt_at: None,
             account_label: None,
+            account_email: None,
             active_account: false,
         }
     }

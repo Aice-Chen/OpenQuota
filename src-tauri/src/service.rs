@@ -245,6 +245,7 @@ impl ProviderService {
             update_staleness_from_snapshot_age(state);
             if let Some(runtime) = self.registry.runtime(id) {
                 state.account_label = runtime.account_label();
+                state.account_email = runtime.account_email();
                 state.active_account = runtime.is_active_account();
             }
         }
@@ -643,6 +644,11 @@ impl ProviderService {
             .and_then(|states| states.get(provider_id).cloned())
             .unwrap_or_default();
         update_staleness_from_snapshot_age(&mut state);
+        if let Some(runtime) = self.registry.runtime(provider_id) {
+            state.account_label = runtime.account_label();
+            state.account_email = runtime.account_email();
+            state.active_account = runtime.is_active_account();
+        }
         state
     }
 

@@ -28,6 +28,7 @@ pub struct AntigravityUserProfile {
     pub sub_hash: Option<String>,
     pub email_hash: Option<String>,
     pub short_email: Option<String>,
+    pub email: Option<String>,
 }
 
 impl AntigravityUserProfile {
@@ -71,6 +72,10 @@ impl AntigravityUserProfile {
             self.short_email.clone_from(&incoming.short_email);
             changed = true;
         }
+        if incoming.email.is_some() && self.email != incoming.email {
+            self.email.clone_from(&incoming.email);
+            changed = true;
+        }
         changed
     }
 }
@@ -83,16 +88,18 @@ pub fn profile_from_claims(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(|value| sha256_hex(value.as_bytes()));
-    let normalized_email = email
+    let trimmed_email = email
         .map(str::trim)
         .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let normalized_email = trimmed_email
+        .as_deref()
         .map(|value| value.to_ascii_lowercase());
     let email_hash = normalized_email
         .as_deref()
         .map(|value| sha256_hex(value.as_bytes()));
-    let short_email = email
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
+    let short_email = trimmed_email
+        .as_deref()
         .and_then(|value| value.split('@').next())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -104,6 +111,7 @@ pub fn profile_from_claims(
         sub_hash,
         email_hash,
         short_email,
+        email: trimmed_email,
     })
 }
 

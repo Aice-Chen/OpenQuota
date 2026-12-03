@@ -29,24 +29,24 @@ impl CodexResetClaimService {
         })
     }
 
-    pub fn claim(&self, expiry: DateTime<Utc>, redeem_request_id: &str) -> ResetClaimOutcome {
+    pub fn claim_with_candidates(
+        &self,
+        scope_key: &str,
+        candidates: Vec<CodexAuthState>,
+        expiry: DateTime<Utc>,
+        redeem_request_id: &str,
+    ) -> ResetClaimOutcome {
         let redeem_request_id = redeem_request_id.trim();
-        if redeem_request_id.is_empty() || redeem_request_id.len() > 128 {
+        if redeem_request_id.is_empty() || redeem_request_id.len() > 128 || candidates.is_empty() {
             return ResetClaimOutcome::Failed;
         }
-        let candidates = match CodexAuthState::load_candidates() {
-            Ok(candidates) => candidates,
-            Err(_) => {
-                crate::app_error!("provider:codex", "reset claim has no usable credentials");
-                return ResetClaimOutcome::Failed;
-            }
-        };
+        let cache_key = format!("{scope_key}:{redeem_request_id}");
 
         let cached_credit_id = self
             .matched_credit_ids
             .lock()
             .ok()
-            .and_then(|cache| cache.get(redeem_request_id).cloned());
+            .and_then(|cache| cache.get(&cache_key).cloned());
         let (credit_id, preferred_index) = if let Some(credit_id) = cached_credit_id {
             (credit_id, None)
         } else {
@@ -89,7 +89,7 @@ impl CodexResetClaimService {
                 if cache.len() >= 256 {
                     cache.clear();
                 }
-                cache.insert(redeem_request_id.to_owned(), credit_id.clone());
+                cache.insert(cache_key, credit_id.clone());
             }
             (credit_id, Some(index))
         };

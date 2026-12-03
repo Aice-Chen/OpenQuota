@@ -6,37 +6,78 @@ use crate::{
     commands::settings::emit_settings_if_account_changed,
     notifications::finish_refresh,
     pacing::NotificationEvaluator,
-    providers::codex::reset_claim::{CodexResetClaimService, ResetClaimOutcome},
+    providers::{
+        codex::{
+            reset_claim::{CodexResetClaimService, ResetClaimOutcome},
+            CodexProvider,
+        },
+        provider_family, ProviderRegistry,
+    },
     service::{ProviderService, UsageViewState},
     settings::SettingsService,
 };
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn claim_codex_reset_credit(
     app: AppHandle,
     claims: State<'_, Arc<CodexResetClaimService>>,
+    registry: State<'_, Arc<ProviderRegistry>>,
     service: State<'_, Arc<ProviderService>>,
     settings: State<'_, Arc<SettingsService>>,
     notifications: State<'_, Arc<NotificationEvaluator>>,
     expires_at: chrono::DateTime<chrono::Utc>,
     redeem_request_id: String,
+    provider_id: Option<String>,
 ) -> Result<ResetClaimOutcome, String> {
+    let target_id = provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("codex")
+        .to_owned();
+    if provider_family(&target_id) != "codex" {
+        return Err("Codex is not enabled.".to_owned());
+    }
+    let credential_guard = settings.lock_credential_mutation().await;
     if !settings
         .enabled_provider_ids()
         .iter()
-        .any(|id| id == "codex")
+        .any(|id| id == &target_id)
     {
         return Err("Codex is not enabled.".to_owned());
     }
+    let runtime = registry
+        .runtime(&target_id)
+        .ok_or_else(|| "Codex is not enabled.".to_owned())?;
+    let start_epoch = runtime.slot_epoch();
     let claims = claims.inner().clone();
-    let outcome =
-        tauri::async_runtime::spawn_blocking(move || claims.claim(expires_at, &redeem_request_id))
-            .await
-            .map_err(|_| "The reset claim could not be completed.".to_owned())?;
+    let scope_id = target_id.clone();
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let Some(codex_rt) = runtime
+            .as_any()
+            .and_then(|any| any.downcast_ref::<CodexProvider>())
+        else {
+            return ResetClaimOutcome::Failed;
+        };
+        if runtime.slot_epoch() != start_epoch {
+            return ResetClaimOutcome::Failed;
+        }
+        let Ok(candidates) = codex_rt.load_reset_claim_candidates() else {
+            return ResetClaimOutcome::Failed;
+        };
+        if runtime.slot_epoch() != start_epoch {
+            return ResetClaimOutcome::Failed;
+        }
+        claims.claim_with_candidates(&scope_id, candidates, expires_at, &redeem_request_id)
+    })
+    .await
+    .map_err(|_| "The reset claim could not be completed.".to_owned())?;
+    drop(credential_guard);
 
     if outcome != ResetClaimOutcome::Failed {
         let observed_account_revision = AtomicU64::new(settings.account_revision());
-        service.refresh("codex", true).await;
+        service.refresh(&target_id, true).await;
         let state = service.state();
         emit_settings_if_account_changed(&app, &settings, &observed_account_revision);
         let _ = app.emit("usage-state", &state);

@@ -191,6 +191,7 @@ pub struct CodexProvider {
     primary_cleared: AtomicBool,
     slot_epoch: AtomicU64,
     cached_label: Mutex<Option<String>>,
+    cached_email: Mutex<Option<String>>,
     storage: Arc<Storage>,
     pricing: Arc<PricingStore>,
     client: CodexClient,
@@ -220,6 +221,7 @@ impl CodexProvider {
         let mut initial_pinned = None;
         let mut initial_cleared = false;
         let mut initial_label = None;
+        let mut initial_email = None;
 
         if let Some(primary_id) = existing_primary {
             if primary_id == PRIMARY_CLEARED_IDENTITY {
@@ -235,8 +237,10 @@ impl CodexProvider {
                 }) {
                     let _ = CodexAuthState::save_saved_file(&primary_path, &live.document);
                     initial_label = live.short_email_label();
+                    initial_email = live.full_email();
                 } else if let Ok(saved) = CodexAuthState::load_saved_file(&primary_path) {
                     initial_label = saved.short_email_label();
+                    initial_email = saved.full_email();
                 }
                 initial_pinned = Some(primary_id);
             }
@@ -254,6 +258,7 @@ impl CodexProvider {
                 let _ = crate::providers::remember_default_account(&storage, FAMILY, &identity);
                 let _ = CodexAuthState::save_saved_file(&primary_path, &first_valid.document);
                 initial_label = first_valid.short_email_label();
+                initial_email = first_valid.full_email();
                 initial_pinned = Some(identity);
             }
         }
@@ -267,6 +272,7 @@ impl CodexProvider {
             primary_cleared: AtomicBool::new(initial_cleared),
             slot_epoch: AtomicU64::new(1),
             cached_label: Mutex::new(initial_label),
+            cached_email: Mutex::new(initial_email),
             storage,
             pricing,
             client: CodexClient::new()?,
@@ -282,9 +288,11 @@ impl CodexProvider {
         identity: String,
     ) -> Result<Self, CodexError> {
         let auth_path = saved_auth_path(app_data_dir, &provider_id);
-        let initial_label = CodexAuthState::load_saved_file(&auth_path)
-            .ok()
+        let saved_state = CodexAuthState::load_saved_file(&auth_path).ok();
+        let initial_label = saved_state
+            .as_ref()
             .and_then(|state| state.short_email_label());
+        let initial_email = saved_state.as_ref().and_then(|state| state.full_email());
         Ok(Self {
             mode: CodexAccountMode::SavedAccount {
                 provider_id,
@@ -296,6 +304,7 @@ impl CodexProvider {
             primary_cleared: AtomicBool::new(false),
             slot_epoch: AtomicU64::new(1),
             cached_label: Mutex::new(initial_label),
+            cached_email: Mutex::new(initial_email),
             storage,
             pricing,
             client: CodexClient::new()?,
@@ -373,6 +382,9 @@ impl CodexProvider {
                         if let Ok(mut label) = self.cached_label.lock() {
                             *label = live_match.short_email_label();
                         }
+                        if let Ok(mut email) = self.cached_email.lock() {
+                            *email = live_match.full_email();
+                        }
                         return Ok((snapshot, Some(expected_id.to_owned())));
                     }
 
@@ -396,6 +408,11 @@ impl CodexProvider {
                             if let Ok(mut label) = self.cached_label.lock() {
                                 if let Some(email_label) = saved_auth.short_email_label() {
                                     *label = Some(email_label);
+                                }
+                            }
+                            if let Ok(mut email) = self.cached_email.lock() {
+                                if let Some(full_email) = saved_auth.full_email() {
+                                    *email = Some(full_email);
                                 }
                             }
                             return Ok((snapshot, Some(expected_id.to_owned())));
@@ -455,6 +472,9 @@ impl CodexProvider {
                             if let Ok(mut label) = self.cached_label.lock() {
                                 *label = auth.short_email_label();
                             }
+                            if let Ok(mut email) = self.cached_email.lock() {
+                                *email = auth.full_email();
+                            }
                             return Ok((snapshot, identity));
                         }
                         Err(
@@ -502,6 +522,11 @@ impl CodexProvider {
                             *label = Some(email_label);
                         }
                     }
+                    if let Ok(mut email) = self.cached_email.lock() {
+                        if let Some(full_email) = live_match.full_email() {
+                            *email = Some(full_email);
+                        }
+                    }
                     return Ok((snapshot, Some(identity.clone())));
                 }
                 let mut auth = CodexAuthState::load_saved_file(auth_path)?;
@@ -517,8 +542,234 @@ impl CodexProvider {
                         *label = Some(email_label);
                     }
                 }
+                if let Ok(mut email) = self.cached_email.lock() {
+                    if let Some(full_email) = auth.full_email() {
+                        *email = Some(full_email);
+                    }
+                }
                 Ok((snapshot, Some(identity.clone())))
             }
+        }
+    }
+
+    pub(crate) fn load_reset_claim_candidates(&self) -> Result<Vec<CodexAuthState>, CodexError> {
+        let live_candidates = CodexAuthState::load_candidates().ok().unwrap_or_default();
+        self.load_reset_claim_candidates_with(live_candidates)
+    }
+
+    fn load_reset_claim_candidates_with(
+        &self,
+        live_candidates: Vec<CodexAuthState>,
+    ) -> Result<Vec<CodexAuthState>, CodexError> {
+        let start_epoch = self.slot_epoch.load(Ordering::SeqCst);
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return Err(CodexError::NotLoggedIn);
+        }
+        let now = Utc::now();
+        let mut out = Vec::new();
+        let mut last_error: Option<CodexError> = None;
+        match &self.mode {
+            CodexAccountMode::Default {
+                app_data_dir,
+                pinned_identity,
+            } => {
+                let current_pinned = pinned_identity.lock().ok().and_then(|g| g.clone());
+                if let Some(expected_id) = current_pinned.as_deref() {
+                    for mut candidate in live_candidates {
+                        if candidate
+                            .account_identity()
+                            .map(|id| account_identity_key(&id))
+                            .as_deref()
+                            == Some(expected_id)
+                        {
+                            if candidate.needs_refresh(now) {
+                                match self.refresh_access_token(
+                                    &mut candidate,
+                                    now,
+                                    &mut Vec::new(),
+                                ) {
+                                    Ok(()) => {
+                                        self.ensure_epoch(start_epoch)?;
+                                        Self::ensure_candidate_identity(
+                                            &candidate,
+                                            Some(expected_id),
+                                        )?;
+                                    }
+                                    Err(CodexError::AccountChanged) => {
+                                        return Err(CodexError::AccountChanged);
+                                    }
+                                    Err(err) => {
+                                        self.ensure_epoch(start_epoch)?;
+                                        last_error = Some(err);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if !candidate.access_token.trim().is_empty() {
+                                out.push(candidate);
+                            }
+                        }
+                    }
+                    if let Some(dir) = app_data_dir {
+                        let primary_path = primary_auth_path(dir);
+                        if primary_path.is_file() {
+                            if let Ok(mut saved) = CodexAuthState::load_saved_file(&primary_path) {
+                                let candidate_expected =
+                                    saved.account_identity().is_some().then_some(expected_id);
+                                Self::ensure_candidate_identity(&saved, candidate_expected)?;
+                                if saved.needs_refresh(now) {
+                                    if out.is_empty() {
+                                        match self.refresh_access_token(
+                                            &mut saved,
+                                            now,
+                                            &mut Vec::new(),
+                                        ) {
+                                            Ok(()) => {
+                                                self.ensure_epoch(start_epoch)?;
+                                                if !primary_path.is_file() {
+                                                    return Err(CodexError::AccountChanged);
+                                                }
+                                                Self::ensure_candidate_identity(
+                                                    &saved,
+                                                    candidate_expected,
+                                                )?;
+                                                if !saved.access_token.trim().is_empty() {
+                                                    out.push(saved);
+                                                }
+                                            }
+                                            Err(CodexError::AccountChanged) => {
+                                                return Err(CodexError::AccountChanged);
+                                            }
+                                            Err(err) => {
+                                                self.ensure_epoch(start_epoch)?;
+                                                last_error = Some(err);
+                                            }
+                                        }
+                                    }
+                                } else if !saved.access_token.trim().is_empty() {
+                                    out.push(saved);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let other_records = self.other_saved_records();
+                    let other_ids = other_records
+                        .iter()
+                        .map(|(id, _)| id.as_str())
+                        .collect::<HashSet<_>>();
+                    for mut candidate in live_candidates {
+                        let key = candidate
+                            .account_identity()
+                            .map(|id| account_identity_key(&id));
+                        if key.as_deref().is_some_and(|id| other_ids.contains(id)) {
+                            continue;
+                        }
+                        if candidate.needs_refresh(now) {
+                            match self.refresh_access_token(&mut candidate, now, &mut Vec::new()) {
+                                Ok(()) => {
+                                    self.ensure_epoch(start_epoch)?;
+                                    Self::ensure_candidate_identity(&candidate, key.as_deref())?;
+                                }
+                                Err(CodexError::AccountChanged) => {
+                                    return Err(CodexError::AccountChanged);
+                                }
+                                Err(err) => {
+                                    self.ensure_epoch(start_epoch)?;
+                                    last_error = Some(err);
+                                    continue;
+                                }
+                            }
+                        }
+                        if !candidate.access_token.trim().is_empty() {
+                            out.push(candidate);
+                        }
+                    }
+                }
+            }
+            CodexAccountMode::SavedAccount {
+                identity,
+                auth_path,
+                ..
+            } => {
+                if !auth_path.is_file() {
+                    return Err(CodexError::AccountChanged);
+                }
+                for mut candidate in live_candidates {
+                    if candidate
+                        .account_identity()
+                        .map(|id| account_identity_key(&id))
+                        .as_deref()
+                        == Some(identity.as_str())
+                    {
+                        if candidate.needs_refresh(now) {
+                            match self.refresh_access_token(&mut candidate, now, &mut Vec::new()) {
+                                Ok(()) => {
+                                    self.ensure_epoch(start_epoch)?;
+                                    Self::ensure_candidate_identity(&candidate, Some(identity))?;
+                                }
+                                Err(CodexError::AccountChanged) => {
+                                    return Err(CodexError::AccountChanged);
+                                }
+                                Err(err) => {
+                                    self.ensure_epoch(start_epoch)?;
+                                    last_error = Some(err);
+                                    continue;
+                                }
+                            }
+                        }
+                        if !candidate.access_token.trim().is_empty() {
+                            out.push(candidate);
+                        }
+                    }
+                }
+                if let Ok(mut saved) = CodexAuthState::load_saved_file(auth_path) {
+                    let candidate_expected = saved
+                        .account_identity()
+                        .is_some()
+                        .then_some(identity.as_str());
+                    Self::ensure_candidate_identity(&saved, candidate_expected)?;
+                    if saved.needs_refresh(now) {
+                        if out.is_empty() {
+                            match self.refresh_access_token(&mut saved, now, &mut Vec::new()) {
+                                Ok(()) => {
+                                    self.ensure_epoch(start_epoch)?;
+                                    if !auth_path.is_file() {
+                                        return Err(CodexError::AccountChanged);
+                                    }
+                                    Self::ensure_candidate_identity(&saved, candidate_expected)?;
+                                    Self::ensure_candidate_source_current(
+                                        &saved,
+                                        candidate_expected,
+                                    )?;
+                                    if !saved.access_token.trim().is_empty() {
+                                        out.push(saved);
+                                    }
+                                }
+                                Err(CodexError::AccountChanged) => {
+                                    return Err(CodexError::AccountChanged);
+                                }
+                                Err(err) => {
+                                    self.ensure_epoch(start_epoch)?;
+                                    last_error = Some(err);
+                                }
+                            }
+                        }
+                    } else if !saved.access_token.trim().is_empty() {
+                        out.push(saved);
+                    }
+                }
+            }
+        }
+        let _slot_guard = self.slot_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_epoch(start_epoch)?;
+        if self.primary_cleared.load(Ordering::SeqCst) {
+            return Err(CodexError::NotLoggedIn);
+        }
+        if out.is_empty() {
+            Err(last_error.unwrap_or(CodexError::NotLoggedIn))
+        } else {
+            Ok(out)
         }
     }
 
@@ -1043,6 +1294,10 @@ impl UsageProvider for CodexProvider {
         self.cached_label.lock().ok().and_then(|g| g.clone())
     }
 
+    fn account_email(&self) -> Option<String> {
+        self.cached_email.lock().ok().and_then(|g| g.clone())
+    }
+
     fn is_active_account(&self) -> bool {
         if self.primary_cleared.load(Ordering::SeqCst) {
             return false;
@@ -1137,6 +1392,9 @@ impl UsageProvider for CodexProvider {
                 .map(str::to_owned)
                 .or_else(|| saved.short_email_label());
         }
+        if let Ok(mut guard) = self.cached_email.lock() {
+            *guard = saved.full_email();
+        }
         self.slot_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -1158,6 +1416,9 @@ impl UsageProvider for CodexProvider {
             *guard = None;
         }
         if let Ok(mut guard) = self.cached_label.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.cached_email.lock() {
             *guard = None;
         }
         self.slot_epoch.fetch_add(1, Ordering::SeqCst);
@@ -1236,6 +1497,7 @@ mod account_tests {
             primary_cleared: std::sync::atomic::AtomicBool::new(false),
             slot_epoch: std::sync::atomic::AtomicU64::new(1),
             cached_label: Mutex::new(None),
+            cached_email: Mutex::new(None),
             storage: storage.clone(),
             pricing: pricing.clone(),
             client: CodexClient::new().unwrap(),
@@ -1249,6 +1511,7 @@ mod account_tests {
             primary_cleared: std::sync::atomic::AtomicBool::new(false),
             slot_epoch: std::sync::atomic::AtomicU64::new(1),
             cached_label: Mutex::new(None),
+            cached_email: Mutex::new(None),
             storage,
             pricing,
             client: CodexClient::new().unwrap(),
@@ -1374,5 +1637,99 @@ mod account_tests {
             restored.account_id.as_deref(),
             Some("acct-backup-unique-test")
         );
+    }
+
+    #[test]
+    fn reset_claim_candidates_keep_fresh_live_token_when_saved_backup_is_expired() {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+        let directory = tempdir().unwrap();
+        let app_data_dir = directory.path().join("app-data");
+        let storage = Arc::new(Storage::open(&directory.path().join("openquota.db")).unwrap());
+        let pricing = Arc::new(PricingStore::new(directory.path().join("pricing")).unwrap());
+
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let future_exp = (chrono::Utc::now() + chrono::Duration::hours(2)).timestamp();
+        let past_exp = (chrono::Utc::now() - chrono::Duration::hours(2)).timestamp();
+        let fresh_payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{future_exp}}}"#));
+        let expired_payload = URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{past_exp}}}"#));
+        let fresh_jwt = format!("{header}.{fresh_payload}.sig");
+        let expired_jwt = format!("{header}.{expired_payload}.sig");
+
+        let acct = "acct-claim-live";
+        let expected_id = super::account_identity_key(acct);
+
+        // Write fresh live-equivalent file and expired/unrefreshable saved backup files
+        let live_path = directory.path().join("live_auth.json");
+        super::auth::CodexAuthState::save_saved_file(
+            &live_path,
+            &serde_json::json!({
+                "tokens": {
+                    "access_token": fresh_jwt,
+                    "account_id": acct
+                }
+            }),
+        )
+        .unwrap();
+        let live_state = super::auth::CodexAuthState::load_saved_file(&live_path).unwrap();
+
+        let primary_path = super::primary_auth_path(&app_data_dir);
+        super::auth::CodexAuthState::save_saved_file(
+            &primary_path,
+            &serde_json::json!({
+                "tokens": {
+                    "access_token": expired_jwt,
+                    "account_id": acct
+                }
+            }),
+        )
+        .unwrap();
+
+        let primary_provider = CodexProvider {
+            mode: CodexAccountMode::Default {
+                app_data_dir: Some(app_data_dir.clone()),
+                pinned_identity: Mutex::new(Some(expected_id.clone())),
+            },
+            slot_lock: Mutex::new(()),
+            primary_cleared: std::sync::atomic::AtomicBool::new(false),
+            slot_epoch: std::sync::atomic::AtomicU64::new(1),
+            cached_label: Mutex::new(None),
+            cached_email: Mutex::new(None),
+            storage: storage.clone(),
+            pricing: pricing.clone(),
+            client: CodexClient::new().unwrap(),
+        };
+        let primary_candidates = primary_provider
+            .load_reset_claim_candidates_with(vec![live_state.clone()])
+            .unwrap();
+        assert_eq!(primary_candidates.len(), 1);
+        assert_eq!(primary_candidates[0].access_token, fresh_jwt);
+
+        let sec_id = "codex@11223344";
+        let sec_path = super::saved_auth_path(&app_data_dir, sec_id);
+        super::auth::CodexAuthState::save_saved_file(
+            &sec_path,
+            &serde_json::json!({
+                "tokens": {
+                    "access_token": expired_jwt,
+                    "account_id": acct
+                }
+            }),
+        )
+        .unwrap();
+        let saved_provider = CodexProvider::for_saved_account(
+            &app_data_dir,
+            storage,
+            pricing,
+            sec_id.into(),
+            "Codex".into(),
+            expected_id,
+        )
+        .unwrap();
+        let saved_candidates = saved_provider
+            .load_reset_claim_candidates_with(vec![live_state])
+            .unwrap();
+        assert_eq!(saved_candidates.len(), 1);
+        assert_eq!(saved_candidates[0].access_token, fresh_jwt);
     }
 }

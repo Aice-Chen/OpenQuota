@@ -18,6 +18,7 @@
     | 'flame-filled'
     | 'grip-dots'
     | 'grip-lines'
+    | 'layers'
     | 'lock'
     | 'minihub'
     | 'nav-capacity'
@@ -38,6 +39,7 @@
     | 'sliders'
     | 'star'
     | 'star-filled'
+    | 'ticket'
     | 'trash'
     | 'trend-down'
     | 'trend-flat'
@@ -210,6 +212,14 @@
       <circle cx="9" cy="12" r="1.2" /><circle cx="15" cy="12" r="1.2" />
       <circle cx="9" cy="17" r="1.2" /><circle cx="15" cy="17" r="1.2" />
     </g>
+  {:else if name === 'layers'}
+    <path d="m12 3 9 4.5-9 4.5-9-4.5L12 3Z" /><path d="m3 12 9 4.5 9-4.5" /><path
+      d="m3 16.5 9 4.5 9-4.5"
+    />
+  {:else if name === 'ticket'}
+    <path
+      d="M2.5 8.5a1.5 1.5 0 0 1 1.5-1.5h16a1.5 1.5 0 0 1 1.5 1.5v1.6a2 2 0 0 0 0 3.8v1.6a1.5 1.5 0 0 1-1.5 1.5H4a1.5 1.5 0 0 1-1.5-1.5v-1.6a2 2 0 0 0 0-3.8V8.5Z"
+    /><path d="M14.5 7.5v9" stroke-dasharray="2 2" />
   {:else if name === 'star' || name === 'star-filled'}
     <path
       d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9Z"

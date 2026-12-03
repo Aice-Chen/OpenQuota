@@ -9,14 +9,14 @@
     familyPrimaryProviders,
     providerFamily,
     reorderProviderFamilies,
-    resolveAccountCapsuleLabel,
+    resolveAccountDefaultIdentifier,
     withFamilyEnabled,
   } from '../multiAccount';
   import { pointerReorder } from '../pointerReorder';
   import ProviderAccountsSection from '../ProviderAccountsSection.svelte';
   import ProviderApiKeySection from '../ProviderApiKeySection.svelte';
   import ProviderIcon from '../ProviderIcon.svelte';
-  import { canRenameProvider } from '../providerNames';
+  import { accountCustomName, canRenameProvider } from '../providerNames';
   import type {
     AppSettings,
     BootstrapState,
@@ -100,17 +100,19 @@
     const layouts = familyAccountLayouts(settings, catalog, activeFamilyId, false);
     return layouts.map((acc, idx) => {
       const view = viewState.providers[acc.id];
-      const lbl = resolveAccountCapsuleLabel(
+      const customRemark = accountCustomName(settings, acc.id);
+      const defaultLbl = resolveAccountDefaultIdentifier(
         acc.id,
         idx,
         activeFamilyName,
-        settings,
         view,
         catalog,
       );
       return {
         id: acc.id,
-        name: lbl === '#1' && layouts.length === 1 ? 'Default' : lbl,
+        name:
+          customRemark ||
+          (defaultLbl === activeFamilyName && layouts.length === 1 ? 'Default' : defaultLbl),
         plan: view?.snapshot?.plan ?? null,
         active: Boolean(view?.activeAccount ?? layouts.length === 1),
       };
@@ -265,7 +267,7 @@
 
   {#if activePrimary && activeFamilyId}
     {#key activePrimary.id}
-      <div class="ds-detail">
+      <div class="ds-detail" class:ds-detail-anim={!reducedMotion}>
         <div class="ds-head">
           <ProviderIcon providerId={activeFamilyId} size={18} />
           <strong class="ds-head-title">{activeFamilyName}</strong>
@@ -330,7 +332,17 @@
                       <i class="ds-act-dot" aria-hidden="true"></i>
                     {/if}
                   </div>
-                  <span class="ds-ter">{t('desk.services.localSource')}</span>
+                  <div class="ds-row-r">
+                    <span class="ds-ter">{t('desk.services.localSource')}</span>
+                    <button
+                      type="button"
+                      class="ds-icon-btn"
+                      aria-label={t('rename.nameFor', { name: acc.name })}
+                      onclick={() => onRenameAccount(acc.id)}
+                    >
+                      <Icon name="edit" size={12} strokeWidth={1.9} />
+                    </button>
+                  </div>
                 </div>
               {/each}
             </div>
@@ -450,6 +462,21 @@
     grid-template-columns: 200px minmax(0, 1fr);
     column-gap: 20px;
     padding: 16px 0 0 24px;
+  }
+
+  @keyframes ds-detail-in {
+    from {
+      opacity: 0;
+      transform: translateY(3px);
+    }
+    to {
+      opacity: 1;
+      transform: none;
+    }
+  }
+
+  .ds-detail-anim {
+    animation: ds-detail-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .ds-list {

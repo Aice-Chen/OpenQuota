@@ -10,6 +10,7 @@
     moveFamilyAccount,
   } from './multiAccount';
   import ProviderIcon from './ProviderIcon.svelte';
+  import { accountCustomName } from './providerNames';
   import type { AppSettings, BootstrapState, UsageViewState } from './types';
 
   interface Props {
@@ -78,7 +79,14 @@
       settings,
       emptyUsage,
       catalog,
-    );
+    ).map((capsule) => {
+      const hasRemark = Boolean(accountCustomName(settings, capsule.id));
+      const fullEmail = emptyUsage.providers[capsule.id]?.accountEmail?.trim();
+      return {
+        ...capsule,
+        label: hasRemark ? capsule.label : fullEmail || capsule.label,
+      };
+    });
   });
 
   function isRosterAccountRemovable(accountId: string): boolean {

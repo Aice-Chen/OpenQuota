@@ -96,6 +96,7 @@ function focusTargetFor(element: HTMLElement | undefined | null) {
 export function reorderTargetAt(point: ReorderPoint, frames: ReorderFrame[], draggedId: string) {
   const from = frames.findIndex((frame) => frame.id === draggedId);
   if (from < 0) return null;
+  const fromFrame = frames[from];
 
   for (let to = 0; to < frames.length; to += 1) {
     const frame = frames[to];
@@ -109,8 +110,15 @@ export function reorderTargetAt(point: ReorderPoint, frames: ReorderFrame[], dra
       continue;
 
     const height = Math.max(1, frame.bottom - frame.top);
-    if (to > from && point.y < frame.top + height * CROSSING_THRESHOLD) return null;
-    if (to < from && point.y > frame.bottom - height * CROSSING_THRESHOLD) return null;
+    const sameRow = fromFrame !== undefined && Math.abs(frame.top - fromFrame.top) < height * 0.5;
+    if (sameRow) {
+      const width = Math.max(1, frame.right - frame.left);
+      if (to > from && point.x < frame.left + width * CROSSING_THRESHOLD) return null;
+      if (to < from && point.x > frame.right - width * CROSSING_THRESHOLD) return null;
+    } else {
+      if (to > from && point.y < frame.top + height * CROSSING_THRESHOLD) return null;
+      if (to < from && point.y > frame.bottom - height * CROSSING_THRESHOLD) return null;
+    }
     return frame.id;
   }
   return null;
@@ -220,7 +228,12 @@ export function pointerReorder(node: HTMLElement, initialOptions: PointerReorder
 
   function keyDown(event: KeyboardEvent) {
     if (options.disabled || activeCleanup || !event.altKey) return;
-    const direction = event.key === 'ArrowUp' ? -1 : event.key === 'ArrowDown' ? 1 : 0;
+    const direction =
+      event.key === 'ArrowUp' || event.key === 'ArrowLeft'
+        ? -1
+        : event.key === 'ArrowDown' || event.key === 'ArrowRight'
+          ? 1
+          : 0;
     if (direction === 0) return;
     const grip =
       event.target instanceof Element ? event.target.closest('[data-reorder-handle]') : null;

@@ -48,7 +48,8 @@ use self::{
         build_credits_metric, build_legacy_quotas_with_rules, debug_overage_signal,
         debug_quota_summary_shape, extract_credits_amount, merge_missing_quotas,
         parse_cloud_models, parse_command_model_configs, parse_plan, parse_quota_buckets,
-        parse_quota_summary_with_rules, parse_user_email_short, parse_user_status,
+        parse_quota_summary_with_rules, parse_user_email, parse_user_email_short,
+        parse_user_status,
     },
     rules::AntigravityRules,
 };
@@ -235,6 +236,7 @@ pub struct AntigravityProvider {
     slot_epoch: AtomicU64,
     storage: Option<Arc<Storage>>,
     cached_label: Mutex<Option<String>>,
+    cached_email: Mutex<Option<String>>,
     profile: Mutex<AntigravityUserProfile>,
     last_matched_token_hash: Mutex<Option<String>>,
     client: AntigravityClient,
@@ -268,6 +270,7 @@ fn parse_record_metadata(
         sub_hash: str_field("subHash"),
         email_hash: str_field("emailHash"),
         short_email: str_field("shortEmail"),
+        email: str_field("email"),
     };
     let last_token_hash = str_field("lastTokenHash");
     (display_name, profile, last_token_hash)
@@ -300,6 +303,9 @@ fn build_record_payload(
     }
     if let Some(short_email) = &profile.short_email {
         object.insert("shortEmail".into(), Value::String(short_email.clone()));
+    }
+    if let Some(email) = &profile.email {
+        object.insert("email".into(), Value::String(email.clone()));
     }
     if let Some(token_hash) = last_token_hash.filter(|s| !s.trim().is_empty()) {
         object.insert("lastTokenHash".into(), Value::String(token_hash.to_owned()));
@@ -388,6 +394,7 @@ impl AntigravityProvider {
             }
         }
         let initial_label = initial_profile.short_email.clone();
+        let initial_email = initial_profile.email.clone();
         Ok(Self {
             account: AntigravityAccountMode::Default {
                 pinned_identity: Mutex::new(initial_pinned),
@@ -397,6 +404,7 @@ impl AntigravityProvider {
             slot_epoch: AtomicU64::new(1),
             storage: Some(storage.clone()),
             cached_label: Mutex::new(initial_label),
+            cached_email: Mutex::new(initial_email),
             profile: Mutex::new(initial_profile),
             last_matched_token_hash: Mutex::new(initial_last_token_hash),
             client: AntigravityClient::with_rules(&rules)?,
@@ -421,6 +429,7 @@ impl AntigravityProvider {
         let rules = AntigravityRules::load(Some(&rules_path));
         let cache_path = account_cache_path(app_data_dir, &provider_id);
         let initial_label = initial_profile.short_email.clone();
+        let initial_email = initial_profile.email.clone();
         Ok(Self {
             account: AntigravityAccountMode::SavedAccount {
                 provider_id,
@@ -432,6 +441,7 @@ impl AntigravityProvider {
             slot_epoch: AtomicU64::new(1),
             storage,
             cached_label: Mutex::new(initial_label),
+            cached_email: Mutex::new(initial_email),
             profile: Mutex::new(initial_profile),
             last_matched_token_hash: Mutex::new(initial_last_token_hash),
             client: AntigravityClient::with_rules(&rules)?,
@@ -620,6 +630,13 @@ impl AntigravityProvider {
                 }
             }
         }
+        if let Some(full_email) = &incoming.email {
+            if let Ok(mut email_guard) = self.cached_email.lock() {
+                if email_guard.as_deref() != Some(full_email.as_str()) {
+                    *email_guard = Some(full_email.clone());
+                }
+            }
+        }
         if let Some((_, live_raw, live_id)) = live {
             if let Some(live_prof) = cached_live_profile(&live_id) {
                 if self.current_profile().matches(&live_prof) {
@@ -707,6 +724,11 @@ impl AntigravityProvider {
             if let Some(short_email) = status_json.and_then(parse_user_email_short) {
                 if let Ok(mut guard) = self.cached_label.lock() {
                     *guard = Some(short_email);
+                }
+            }
+            if let Some(full_email) = status_json.and_then(parse_user_email) {
+                if let Ok(mut guard) = self.cached_email.lock() {
+                    *guard = Some(full_email);
                 }
             }
         }
@@ -1732,6 +1754,15 @@ impl crate::providers::UsageProvider for AntigravityProvider {
             .and_then(|guard| guard.clone())
     }
 
+    fn account_email(&self) -> Option<String> {
+        self.current_profile().email.or_else(|| {
+            self.cached_email
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())
+        })
+    }
+
     fn is_active_account(&self) -> bool {
         if self.primary_cleared.load(Ordering::SeqCst) {
             return false;
@@ -1884,7 +1915,12 @@ impl crate::providers::UsageProvider for AntigravityProvider {
             *guard = source_last_hash;
         }
         if let Ok(mut guard) = self.cached_label.lock() {
-            *guard = source_label.map(str::to_owned).or(source_prof.short_email);
+            *guard = source_label
+                .map(str::to_owned)
+                .or_else(|| source_prof.short_email.clone());
+        }
+        if let Ok(mut guard) = self.cached_email.lock() {
+            *guard = source_prof.email;
         }
         self.slot_epoch.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -1911,6 +1947,9 @@ impl crate::providers::UsageProvider for AntigravityProvider {
             *guard = None;
         }
         if let Ok(mut guard) = self.cached_label.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.cached_email.lock() {
             *guard = None;
         }
         self.slot_epoch.fetch_add(1, Ordering::SeqCst);
