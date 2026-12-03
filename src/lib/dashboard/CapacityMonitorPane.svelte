@@ -670,7 +670,7 @@
     flex: 1;
     grid-template-columns: 276px minmax(0, 1fr);
     column-gap: 16px;
-    padding: 16px 24px 20px;
+    padding: 16px 24px 24px;
   }
 
   .dc-left {
@@ -712,11 +712,11 @@
 
   .dc-acc-head {
     display: flex;
-    min-height: 24px;
+    min-height: 25px;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 3px 7px 4px;
+    padding: 4px 9px 5px;
     border-bottom: 1px solid color-mix(in srgb, var(--separator) 72%, transparent);
   }
 
@@ -770,7 +770,7 @@
   .dc-item-main {
     display: flex;
     min-width: 0;
-    align-items: baseline;
+    align-items: center;
     gap: 8px;
   }
 
@@ -916,6 +916,7 @@
     border-radius: 99px;
     font-size: 11px;
     font-weight: 600;
+    line-height: 1;
     white-space: nowrap;
   }
 
@@ -944,7 +945,7 @@
   .dc-right {
     display: flex;
     flex-direction: column;
-    padding: 16px 18px;
+    padding: 16px;
     border-radius: 11px;
     background: var(--desk-card);
     overflow-y: auto;
@@ -994,15 +995,16 @@
 
   .dc-plan {
     display: inline-flex;
-    height: 17px;
+    height: 18px;
     flex-shrink: 0;
     align-items: center;
-    padding: 0 6px;
+    padding: 0 6.5px;
     border-radius: 99px;
     color: var(--secondary);
     background: rgba(128, 128, 136, 0.13);
     font-size: 10.5px;
     font-weight: 500;
+    line-height: 1;
   }
 
   .dc-fee {

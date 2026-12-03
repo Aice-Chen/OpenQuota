@@ -17,6 +17,7 @@
   import ProviderApiKeySection from '../ProviderApiKeySection.svelte';
   import ProviderIcon from '../ProviderIcon.svelte';
   import { accountCustomName, canRenameProvider } from '../providerNames';
+  import SegmentedControl from './SegmentedControl.svelte';
   import type {
     AppSettings,
     BootstrapState,
@@ -141,6 +142,12 @@
     if (!m.enabled) return 'hide';
     return m.section === 'alwaysVisible' ? 'pin' : 'exp';
   }
+
+  const metricModeOptions = $derived([
+    { value: 'pin', label: t('desk.services.modePin') },
+    { value: 'exp', label: t('desk.services.modeExp') },
+    { value: 'hide', label: t('desk.services.modeHide') },
+  ]);
 
   function setMetricMode(metric: MetricLayout, mode: 'pin' | 'exp' | 'hide') {
     if (!activePrimary) return;
@@ -398,17 +405,12 @@
                       <Icon name="pin" size={13} strokeWidth={1.9} />
                     </button>
                   {/if}
-                  <div class="ds-seg">
-                    {#each [['pin', t('desk.services.modePin')], ['exp', t('desk.services.modeExp')], ['hide', t('desk.services.modeHide')]] as [k, lbl] (k)}
-                      <button
-                        type="button"
-                        class:on={mode === k}
-                        onclick={() => setMetricMode(m, k as 'pin' | 'exp' | 'hide')}
-                      >
-                        {lbl}
-                      </button>
-                    {/each}
-                  </div>
+                  <SegmentedControl
+                    options={metricModeOptions}
+                    value={mode}
+                    onChange={(k) => setMetricMode(m, k as 'pin' | 'exp' | 'hide')}
+                    {reducedMotion}
+                  />
                 </div>
               </div>
             {/each}
@@ -481,7 +483,7 @@
 
   .ds-list {
     align-self: start;
-    max-height: calc(100% - 16px);
+    max-height: calc(100% - 24px);
     padding: 5px;
     border-radius: 11px;
     background: var(--desk-card);
@@ -618,7 +620,7 @@
   }
 
   .ds-sec-l {
-    padding: 0 4px 5px;
+    padding: 0 4px 6px;
     color: var(--secondary);
     font-size: 11.5px;
     font-weight: 600;
@@ -636,11 +638,11 @@
 
   .ds-row {
     display: flex;
-    min-height: 40px;
+    min-height: 42px;
     align-items: center;
     justify-content: space-between;
     gap: 14px;
-    padding: 0 14px;
+    padding: 0 16px;
     font-size: 12.5px;
   }
 
@@ -653,14 +655,15 @@
 
   .ds-plan {
     display: inline-flex;
-    height: 17px;
+    height: 18px;
     align-items: center;
-    padding: 0 6px;
+    padding: 0 6.5px;
     border-radius: 99px;
     color: var(--secondary);
     background: rgba(128, 128, 136, 0.13);
     font-size: 10.5px;
     font-weight: 500;
+    line-height: 1;
   }
 
   .ds-act-dot {
@@ -677,8 +680,8 @@
 
   .ds-icon-btn {
     display: inline-grid;
-    width: 24px;
-    height: 24px;
+    width: 26px;
+    height: 26px;
     padding: 0;
     border: 0;
     border-radius: 6px;
@@ -696,37 +699,6 @@
   .ds-icon-btn.pin-on {
     color: var(--meter-fill);
     background: color-mix(in srgb, var(--meter-fill) 13%, transparent);
-  }
-
-  .ds-seg {
-    display: inline-flex;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 8px;
-    background: var(--desk-seg-bg);
-  }
-
-  .ds-seg button {
-    height: 22px;
-    padding: 0 9px;
-    border: 0;
-    border-radius: 6px;
-    color: var(--secondary);
-    background: transparent;
-    font-size: 11.5px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .ds-seg button:hover {
-    color: var(--text);
-  }
-
-  .ds-seg button.on {
-    color: var(--text);
-    background: var(--desk-elevated);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
-    font-weight: 600;
   }
 
   .ds-fee-wrap {
@@ -761,7 +733,7 @@
   .ds-embed :global(.accounts-section h2),
   .ds-embed :global(.api-key-section h2) {
     margin: 0;
-    padding: 0 4px 5px;
+    padding: 0 4px 6px;
     color: var(--secondary);
     font-size: 11.5px;
     font-weight: 600;
@@ -773,5 +745,9 @@
   .ds-embed :global(.api-key-card) {
     border-radius: 11px;
     background: var(--desk-card);
+  }
+
+  .ds-embed :global(.accounts-summary-text small) {
+    display: none;
   }
 </style>

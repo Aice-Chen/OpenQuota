@@ -32,6 +32,16 @@ const mocks = vi.hoisted(() => {
     saveProviderApiKey: vi.fn(),
     openProviderLink: vi.fn(),
     checkForApplicationUpdates: vi.fn(),
+    getPricingStatus: vi.fn(),
+    refreshPricing: vi.fn(),
+    getLogPath: vi.fn(),
+    openLogFolder: vi.fn(),
+    openNotificationSettings: vi.fn(),
+    resetAllSettings: vi.fn(),
+    getPanelHeightMode: vi.fn(() => Promise.resolve('automatic' as const)),
+    setPanelHeightAutomatic: vi.fn(() => Promise.resolve()),
+    setPanelHeightManual: vi.fn(() => Promise.resolve()),
+    onPanelHeightModeChanged: vi.fn(() => Promise.resolve(() => {})),
     takePendingDashboardSection: vi.fn(() =>
       Promise.resolve(null as DashboardSection | string | null),
     ),
@@ -85,6 +95,16 @@ vi.mock('../backend', async () => {
     saveProviderApiKey: mocks.saveProviderApiKey,
     openProviderLink: mocks.openProviderLink,
     checkForApplicationUpdates: mocks.checkForApplicationUpdates,
+    getPricingStatus: mocks.getPricingStatus,
+    refreshPricing: mocks.refreshPricing,
+    getLogPath: mocks.getLogPath,
+    openLogFolder: mocks.openLogFolder,
+    openNotificationSettings: mocks.openNotificationSettings,
+    resetAllSettings: mocks.resetAllSettings,
+    getPanelHeightMode: mocks.getPanelHeightMode,
+    setPanelHeightAutomatic: mocks.setPanelHeightAutomatic,
+    setPanelHeightManual: mocks.setPanelHeightManual,
+    onPanelHeightModeChanged: mocks.onPanelHeightModeChanged,
     takePendingDashboardSection: mocks.takePendingDashboardSection,
     onUsageState: mocks.onUsageState,
     onSettingsState: mocks.onSettingsState,
@@ -898,6 +918,25 @@ describe('DesktopDashboardApp five-page UI', () => {
       installable: true,
       releaseUrl: 'https://github.com/Aice-Chen/OpenQuota/releases/latest',
     });
+    mocks.getPricingStatus.mockReset().mockResolvedValue({
+      modelCount: 68,
+      openrouterModelCount: 52,
+      lastUpdatedAt: new Date(FIXED_NOW_MS - 3_600_000).toISOString(),
+    });
+    mocks.refreshPricing.mockReset().mockResolvedValue({
+      modelCount: 70,
+      openrouterModelCount: 54,
+      lastUpdatedAt: new Date(FIXED_NOW_MS).toISOString(),
+    });
+    mocks.getLogPath
+      .mockReset()
+      .mockResolvedValue('C:\\Users\\test\\AppData\\Local\\OpenQuota\\openquota.log');
+    mocks.openLogFolder.mockReset().mockResolvedValue(undefined);
+    mocks.openNotificationSettings.mockReset().mockResolvedValue(undefined);
+    mocks.resetAllSettings
+      .mockReset()
+      .mockImplementation(() => Promise.resolve(bootstrap.settings));
+    mocks.getPanelHeightMode.mockReset().mockResolvedValue('automatic');
     mocks.takePendingDashboardSection.mockReset().mockResolvedValue(null);
     mocks.winClose.mockClear();
   });
@@ -1246,8 +1285,8 @@ describe('DesktopDashboardApp five-page UI', () => {
     expect(zaiInput).toHaveValue('');
   });
 
-  it('configures metric visibility & monthly subscription fee in Services and manages 365d retention & cleanup in Settings', async () => {
-    render(DesktopDashboardApp);
+  it('configures metric visibility & monthly subscription fee in Services and renders SA two-column Settings aligned with Tray', async () => {
+    const { container } = render(DesktopDashboardApp);
 
     // Services tab
     await fireEvent.click(await screen.findByRole('button', { name: '服务' }));
@@ -1267,13 +1306,46 @@ describe('DesktopDashboardApp five-page UI', () => {
       ),
     );
 
-    // Settings tab
+    // Settings tab (SA two-column layout with 5 category tabs and zero explanatory <small> prose)
     await fireEvent.click(screen.getByRole('button', { name: '设置' }));
-    expect(await screen.findByText('保留时长')).toBeInTheDocument();
-    expect(screen.getByText('0.8.0')).toBeInTheDocument();
-    expect(await screen.findByText('1,240')).toBeInTheDocument();
+    const settingsTablist = await screen.findByRole('tablist', { name: '设置' });
+    expect(
+      within(settingsTablist)
+        .getAllByRole('tab')
+        .map((tEl) => tEl.textContent?.trim()),
+    ).toEqual(['常规', '外观', '额度与通知', '数据与高级', '更新']);
+    expect(container.querySelector('.dset-detail small')).toBeNull();
+    expect(screen.getByText('全局快捷键')).toBeInTheDocument();
 
-    await fireEvent.click(screen.getByRole('button', { name: '90天' }));
+    // Readings & Notifications category: 3 independent notification switches
+    await fireEvent.click(within(settingsTablist).getByRole('tab', { name: '额度与通知' }));
+    expect(await screen.findByText('始终显示消耗预测')).toBeInTheDocument();
+    const almostSwitch = screen.getByRole('button', { name: '额度即将耗尽' });
+    await fireEvent.click(almostSwitch);
+    await waitFor(() =>
+      expect(mocks.saveAppSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          notifications: expect.objectContaining({
+            almostOut: !settingsState.settings.notifications.almostOut,
+            cuttingItClose: settingsState.settings.notifications.cuttingItClose,
+            willRunOut: settingsState.settings.notifications.willRunOut,
+          }),
+        }),
+        expect.any(Number),
+        expect.any(Number),
+      ),
+    );
+
+    // Data & Advanced category: retention SelectMenu, cleanup, pricing refresh, and reset all settings
+    await fireEvent.click(within(settingsTablist).getByRole('tab', { name: '数据与高级' }));
+    expect(await screen.findByText('保留时长')).toBeInTheDocument();
+    expect(await screen.findByText('1,240')).toBeInTheDocument();
+    expect(await screen.findByText('已缓存 68 个模型')).toBeInTheDocument();
+
+    const retentionCombo = screen.getByRole('combobox', { name: '保留时长' });
+    await fireEvent.click(retentionCombo);
+    const retentionListbox = await screen.findByRole('listbox', { name: '保留时长' });
+    await fireEvent.click(within(retentionListbox).getByRole('option', { name: '90天' }));
     await waitFor(() =>
       expect(mocks.saveAppSettings).toHaveBeenCalledWith(
         expect.objectContaining({ analyticsRetentionDays: 90 }),
@@ -1286,5 +1358,72 @@ describe('DesktopDashboardApp five-page UI', () => {
     const dialog = await screen.findByRole('alertdialog');
     await fireEvent.click(within(dialog).getByRole('button', { name: '确认清理' }));
     await waitFor(() => expect(mocks.clearAnalyticsData).toHaveBeenCalledTimes(1));
+
+    // Updates category
+    await fireEvent.click(within(settingsTablist).getByRole('tab', { name: '更新' }));
+    expect(await screen.findByText('0.8.0')).toBeInTheDocument();
+    expect(screen.getByText('自动检查更新')).toBeInTheDocument();
+  });
+
+  it('renders continuous zero-filled UA trendSeries with zero/future baseline ticks and aligned table column header', async () => {
+    const tokenRes = makeTokenResult();
+    tokenRes.trendSeries = [
+      {
+        bucketStartMs: FIXED_NOW_MS - 3_600_000,
+        label: '11:00–12:00',
+        shortLabel: '11:00',
+        isFuture: false,
+        uncachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        turnCount: 0,
+        estimatedCostUsd: 0,
+        byFamily: [],
+      },
+      {
+        bucketStartMs: FIXED_NOW_MS,
+        label: '12:00–13:00',
+        shortLabel: '12:00',
+        isFuture: false,
+        uncachedInputTokens: 1000,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 9000,
+        outputTokens: 500,
+        reasoningTokens: 0,
+        totalTokens: 10500,
+        turnCount: 1,
+        estimatedCostUsd: 8.5,
+        byFamily: [{ familyId: 'claude', totalTokens: 10500, estimatedCostUsd: 8.5 }],
+      },
+      {
+        bucketStartMs: FIXED_NOW_MS + 3_600_000,
+        label: '13:00–14:00',
+        shortLabel: '13:00',
+        isFuture: true,
+        uncachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        reasoningTokens: 0,
+        totalTokens: 0,
+        turnCount: 0,
+        estimatedCostUsd: 0,
+        byFamily: [],
+      },
+    ];
+    mocks.getTokenAnalytics.mockResolvedValue(tokenRes);
+
+    const { container } = render(DesktopDashboardApp);
+    await fireEvent.click(await screen.findByRole('button', { name: '用量' }));
+    await screen.findByText('$386.40');
+
+    expect(screen.getByText('Token 构成')).toBeInTheDocument();
+    expect(container.querySelector('.du-head span')?.textContent).toBe('服务');
+    expect(container.querySelectorAll('.du-col').length).toBe(3);
+    expect(container.querySelectorAll('.du-zero-tick').length).toBe(1);
+    expect(container.querySelectorAll('.du-future-tick').length).toBe(1);
   });
 });

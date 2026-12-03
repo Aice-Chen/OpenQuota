@@ -73,6 +73,8 @@ export interface FamilyTrendSlice {
 export interface TokenTrendPoint {
   bucketStartMs: number;
   label: string;
+  shortLabel?: string;
+  isFuture?: boolean;
   uncachedInputTokens: number;
   cacheWriteTokens: number;
   cacheReadTokens: number;
@@ -135,6 +137,7 @@ export interface AccountModelTokenAnalyticsRow {
 
 export interface TokenAnalyticsResult {
   summary: TokenAnalyticsSummary;
+  trendSeries?: TokenTrendPoint[];
   hourlySeries: TokenTrendPoint[];
   dailySeries: TokenTrendPoint[];
   byAccount: AccountTokenAnalyticsRow[];

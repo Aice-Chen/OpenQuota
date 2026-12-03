@@ -49,7 +49,8 @@
   });
 
   function portal(node: HTMLElement) {
-    document.body.appendChild(node);
+    const host = root?.closest<HTMLElement>('.desk-win') ?? document.body;
+    host.appendChild(node);
     return {
       destroy() {
         node.remove();
@@ -344,6 +345,30 @@
       padding: 3px 7px 3px 9px;
       font-size: 12px;
       line-height: 16px;
+    }
+
+    .desk-win .select-menu__trigger {
+      height: 26px;
+      min-height: 26px;
+      padding: 0 8px 0 10px;
+      border-radius: 7px;
+      background: var(--desk-subcard);
+      font-size: 11.5px;
+      line-height: 1;
+    }
+
+    .desk-win .select-menu__trigger:hover,
+    .desk-win .select-menu__trigger[aria-expanded='true'] {
+      background: var(--desk-card-hover);
+    }
+
+    .desk-win .select-menu__list {
+      background: var(--desk-elevated);
+      backdrop-filter: none;
+    }
+
+    .desk-win .select-menu__list button {
+      font-size: 12px;
     }
   }
 </style>

@@ -3720,3 +3720,151 @@ fn schema_v4_migrates_persisted_antigravity_gemini4_pools_and_attributes_capacit
     assert!((session_pool.median_high_confidence_cap_100_usd.unwrap() - 50.0).abs() < 1e-6);
     assert!((session_pool.current_cycle_cost_usd.unwrap() - 25.0).abs() < 1e-6);
 }
+
+#[test]
+fn token_analytics_trend_series_zero_fills_continuous_ua_buckets_across_presets() {
+    let claude =
+        MockAccountRuntime::new("claude", "Claude", Some("claude-ua-1"), true, true, false);
+    let harness = TestHarness::new(vec![claude]);
+    let now = Utc.with_ymd_and_hms(2026, 12, 4, 6, 30, 0).unwrap();
+
+    harness
+        .storage
+        .with_connection(|conn| {
+            schema::initialize(conn)?;
+            conn.execute(
+                "INSERT INTO analytics_usage_events (
+                   event_uid, timestamp_ms, family_id, source_track, isolated_account_id,
+                   source_key, quota_pool, model, reasoning_effort,
+                   uncached_input_tokens, cache_write_tokens, cache_read_tokens,
+                   output_tokens, reasoning_tokens, turn_count, estimated_cost_usd
+                 ) VALUES (
+                   'ev-sparse-1', ?1, 'claude', 'isolated', 'claude',
+                   'isolated:claude', 'session_weekly', 'claude-sonnet-4-5', 'standard',
+                   10000, 0, 40000, 5000, 0, 2, 1.5
+                 ), (
+                   'ev-boundary-exact', ?2, 'claude', 'isolated', 'claude',
+                   'isolated:claude', 'session_weekly', 'claude-sonnet-4-5', 'standard',
+                   2000, 0, 8000, 1000, 0, 1, 0.5
+                 )",
+                rusqlite::params![
+                    (now - Duration::minutes(40)).timestamp_millis(),
+                    now.timestamp_millis()
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let engine = harness.engine(CollectorSources::default());
+    let query_for = |preset: AnalyticsTimePreset| {
+        engine
+            .query_token_analytics_at(
+                &TokenAnalyticsQuery {
+                    preset,
+                    ..TokenAnalyticsQuery::default()
+                },
+                now,
+            )
+            .unwrap()
+    };
+
+    let r_5h = query_for(AnalyticsTimePreset::Current5h);
+    assert!(
+        (20..=21).contains(&r_5h.trend_series.len()),
+        "5h should build 20-21 15m slots, got {}",
+        r_5h.trend_series.len()
+    );
+    assert_eq!(
+        r_5h.trend_series.last().unwrap().bucket_start_ms,
+        now.timestamp_millis(),
+        "exact 15m boundary event at window_end_ms lands in its own boundary slot"
+    );
+    assert_eq!(r_5h.trend_series.last().unwrap().total_tokens, 11_000);
+    assert_eq!(
+        r_5h.trend_series
+            .iter()
+            .map(|p| p.total_tokens)
+            .sum::<u64>(),
+        r_5h.summary.total_tokens
+    );
+
+    let r_today = query_for(AnalyticsTimePreset::Today);
+    assert_eq!(
+        r_today.trend_series.len(),
+        24,
+        "today should build 24 hourly slots"
+    );
+    assert_eq!(
+        r_today
+            .trend_series
+            .iter()
+            .map(|p| p.total_tokens)
+            .sum::<u64>(),
+        r_today.summary.total_tokens
+    );
+
+    let r_7d = query_for(AnalyticsTimePreset::Days7);
+    assert!(
+        (28..=29).contains(&r_7d.trend_series.len()),
+        "7d should build 28-29 6h slots, got {}",
+        r_7d.trend_series.len()
+    );
+    assert_eq!(
+        r_7d.daily_series.len(),
+        1,
+        "sparse daily_series remains intact for CSV export"
+    );
+    assert_eq!(
+        r_7d.trend_series
+            .iter()
+            .map(|p| p.total_tokens)
+            .sum::<u64>(),
+        r_7d.summary.total_tokens
+    );
+
+    let r_30d = query_for(AnalyticsTimePreset::Days30);
+    assert!(
+        (30..=31).contains(&r_30d.trend_series.len()),
+        "30d should build 30-31 daily slots, got {}",
+        r_30d.trend_series.len()
+    );
+    assert_eq!(
+        r_30d
+            .trend_series
+            .iter()
+            .map(|p| p.total_tokens)
+            .sum::<u64>(),
+        r_30d.summary.total_tokens
+    );
+
+    let r_90d = query_for(AnalyticsTimePreset::Days90);
+    assert_eq!(
+        r_90d.trend_series.len(),
+        13,
+        "90d should build 13 weekly slots"
+    );
+    assert_eq!(
+        r_90d
+            .trend_series
+            .iter()
+            .map(|p| p.total_tokens)
+            .sum::<u64>(),
+        r_90d.summary.total_tokens
+    );
+
+    let r_365d = query_for(AnalyticsTimePreset::Days365);
+    assert!(
+        (12..=13).contains(&r_365d.trend_series.len()),
+        "365d should build 12-13 monthly slots, got {}",
+        r_365d.trend_series.len()
+    );
+    assert_eq!(
+        r_365d
+            .trend_series
+            .iter()
+            .map(|p| p.total_tokens)
+            .sum::<u64>(),
+        r_365d.summary.total_tokens
+    );
+}

@@ -103,6 +103,10 @@ pub struct FamilyTrendSlice {
 pub struct TokenTrendPoint {
     pub bucket_start_ms: i64,
     pub label: String,
+    #[serde(default)]
+    pub short_label: String,
+    #[serde(default)]
+    pub is_future: bool,
     pub uncached_input_tokens: u64,
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
@@ -174,6 +178,8 @@ pub struct AccountModelTokenAnalyticsRow {
 #[serde(rename_all = "camelCase")]
 pub struct TokenAnalyticsResult {
     pub summary: TokenAnalyticsSummary,
+    #[serde(default)]
+    pub trend_series: Vec<TokenTrendPoint>,
     pub hourly_series: Vec<TokenTrendPoint>,
     pub daily_series: Vec<TokenTrendPoint>,
     pub by_account: Vec<AccountTokenAnalyticsRow>,

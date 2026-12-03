@@ -4,17 +4,25 @@
   import {
     exportTokenAnalytics,
     getBootstrapState,
+    getLogPath,
+    getPanelHeightMode,
     onCatalogState,
     onDashboardNavigate,
+    onPanelHeightModeChanged,
     onSettingsState,
     onUpdateProgress,
     onUsageState,
     openLogFolder as openSystemLogFolder,
+    openNotificationSettings as openSystemNotificationSettings,
     openProviderLink as openProviderLinkCommand,
     refreshProviderUsage,
     refreshUsage,
     requestNotificationPermission,
+    resetAllSettings,
+    setPanelHeightAutomatic,
+    setPanelHeightManual,
     takePendingDashboardSection,
+    type PanelHeightMode,
   } from '../backend';
   import { restoreCustomization } from '../customizationHistory';
   import Icon from '../Icon.svelte';
@@ -45,6 +53,7 @@
     type PrimaryDashboardModule,
   } from './dashboardHelpers';
   import OverviewPane from './OverviewPane.svelte';
+  import SegmentedControl from './SegmentedControl.svelte';
   import ServicesPane from './ServicesPane.svelte';
   import SettingsPane from './SettingsPane.svelte';
   import TokenAnalyticsPane from './TokenAnalyticsPane.svelte';
@@ -89,11 +98,9 @@
   let tipState = $state<{ tip: DashboardTooltipData; x: number; y: number } | null>(null);
   let workspaceEl = $state<HTMLElement>();
   let navEl = $state<HTMLElement>();
-  let segEl = $state<HTMLElement>();
   let navPillY = $state<number>(4);
   let navPillH = $state<number>(32);
-  let segPillX = $state<number>(0);
-  let segPillW = $state<number>(0);
+  let panelHeightMode = $state<PanelHeightMode>('automatic');
 
   const platform = desktopPlatform();
   const settingsController = new SettingsController((message) => (bannerError = message));
@@ -169,21 +176,9 @@
     }
   });
 
-  $effect(() => {
-    void usagePreset;
-    void i18n.locale;
-    if (activeModule !== 'usage' || !segEl) {
-      segPillW = 0;
-      return;
-    }
-    const activeBtn = segEl.querySelector<HTMLElement>('button.on');
-    if (activeBtn && activeBtn.offsetWidth > 0) {
-      segPillX = activeBtn.offsetLeft;
-      segPillW = activeBtn.offsetWidth;
-    } else {
-      segPillW = 0;
-    }
-  });
+  const usagePresetOptions = $derived(
+    USAGE_PRESETS.map(([pKey, lblKey]) => ({ value: pKey, label: t(lblKey) })),
+  );
 
   $effect(() => {
     const root = document.documentElement;
@@ -490,6 +485,43 @@
     await openSystemLogFolder();
   }
 
+  async function copyLogPath() {
+    const path = await getLogPath();
+    await navigator.clipboard.writeText(path);
+    showToast(t('toast.logPathCopied'));
+  }
+
+  function openNotificationSettings() {
+    void openSystemNotificationSettings().catch(() => {
+      bannerError = t('error.notificationSettingsFailed');
+    });
+  }
+
+  async function changePanelHeightMode(mode: PanelHeightMode) {
+    panelHeightMode = mode;
+    if (!('__TAURI_INTERNALS__' in window)) return;
+    try {
+      if (mode === 'automatic') await setPanelHeightAutomatic();
+      else await setPanelHeightManual();
+    } catch {
+      bannerError = t('error.panelHeightModeFailed');
+      void getPanelHeightMode()
+        .then((m) => (panelHeightMode = m))
+        .catch(() => undefined);
+    }
+  }
+
+  async function resetAll() {
+    try {
+      await settingsController.runMutation((expectedSettingsRevision, expectedAccountRevision) =>
+        resetAllSettings(expectedSettingsRevision, expectedAccountRevision),
+      );
+      showToast(t('toast.allSettingsRestored'));
+    } catch {
+      bannerError = t('error.settingsResetFailed');
+    }
+  }
+
   function openProviderLink(providerId: string, linkIndex: number) {
     void openProviderLinkCommand(providerId, linkIndex).catch(() => {});
   }
@@ -644,6 +676,17 @@
         updates.setProgress(progress);
       }),
     );
+    listeners.add(
+      onPanelHeightModeChanged((mode) => {
+        panelHeightMode = mode;
+      }),
+    );
+
+    void getPanelHeightMode()
+      .then((mode) => {
+        panelHeightMode = mode;
+      })
+      .catch(() => undefined);
 
     void takePendingDashboardSection()
       .then((pending) => {
@@ -801,37 +844,19 @@
 
       <div class="desk-top-r">
         {#if activeModule === 'usage'}
-          <div
-            class="desk-top-seg"
-            class:has-pill={segPillW > 0}
-            bind:this={segEl}
-            role="group"
-            aria-label={t('desk.tokens.presetAria')}
-          >
-            {#if segPillW > 0}
-              <span
-                class="desk-seg-pill"
-                class:no-anim={reducedMotion}
-                style={`width:${segPillW}px;transform:translateX(${segPillX}px)`}
-                aria-hidden="true"
-              ></span>
-            {/if}
-            {#each USAGE_PRESETS as [pKey, lblKey] (pKey)}
-              <button
-                type="button"
-                class:on={usagePreset === pKey}
-                onclick={() => (usagePreset = pKey)}
-              >
-                {t(lblKey)}
-              </button>
-            {/each}
-          </div>
+          <SegmentedControl
+            options={usagePresetOptions}
+            value={usagePreset}
+            onChange={(val) => (usagePreset = val as AnalyticsTimePreset)}
+            ariaLabel={t('desk.tokens.presetAria')}
+            surface="card"
+            {reducedMotion}
+          />
           <button
             type="button"
             class="desk-icon-btn"
             disabled={exportingUsage}
             aria-label={t('desk.usage.export')}
-            data-tooltip={t('desk.usage.export')}
             onclick={() => void exportCurrentUsage()}
           >
             <Icon name="download" size={14} strokeWidth={1.9} />
@@ -1016,6 +1041,32 @@
           {reducedMotion}
         />
       </div>
+    {:else if activeModule === 'settings'}
+      <div class="desk-mod-fill" class:desk-mod-anim={!reducedMotion}>
+        <SettingsPane
+          settingsView={settingsState}
+          {platform}
+          {appVersion}
+          {panelHeightMode}
+          checkingUpdate={updates.checking}
+          installingUpdate={updates.installing}
+          updateStatus={updates.status}
+          updateError={updates.error}
+          {reducedMotion}
+          onSaveSettings={saveSettings}
+          onPanelHeightModeChange={(mode) => void changePanelHeightMode(mode)}
+          onRequestNotifications={requestNotifications}
+          onOpenNotificationSettings={openNotificationSettings}
+          onCheckForUpdates={() => void checkForUpdates(true)}
+          onInstallUpdate={() => updates.install()}
+          onOpenUpdatePage={() => updates.openDownloadPage()}
+          onCopyLogPath={copyLogPath}
+          onOpenLogFolder={openLogFolder}
+          onResetAllSettings={resetAll}
+          onShowToast={showToast}
+          onHistoryCleared={() => (refreshRevision += 1)}
+        />
+      </div>
     {:else}
       <div class="desk-scroll" bind:this={workspaceEl} onscroll={hideHoverTip}>
         {#key activeModule}
@@ -1039,31 +1090,15 @@
                 onHoverTip={showHoverTip}
                 onLeaveTip={hideHoverTip}
               />
-            {:else if activeModule === 'usage'}
+            {:else}
               <TokenAnalyticsPane
                 {catalog}
                 settings={settingsState.settings}
                 preset={usagePreset}
                 {refreshRevision}
+                {reducedMotion}
                 onHoverTip={showHoverTip}
                 onLeaveTip={hideHoverTip}
-              />
-            {:else}
-              <SettingsPane
-                settingsView={settingsState}
-                {platform}
-                {appVersion}
-                checkingUpdate={updates.checking}
-                installingUpdate={updates.installing}
-                updateStatus={updates.status}
-                onSaveSettings={saveSettings}
-                onRequestNotifications={requestNotifications}
-                onCheckForUpdates={() => void checkForUpdates(true)}
-                onInstallUpdate={() => updates.install()}
-                onOpenUpdatePage={() => updates.openDownloadPage()}
-                onOpenLogFolder={openLogFolder}
-                onShowToast={showToast}
-                onHistoryCleared={() => (refreshRevision += 1)}
               />
             {/if}
           </div>
@@ -1193,8 +1228,8 @@
     display: flex;
     height: 46px;
     align-items: center;
-    gap: 8.5px;
-    padding: 0 8px;
+    gap: 9px;
+    padding: 0 10px;
     font-size: 13.5px;
     font-weight: 600;
     letter-spacing: -0.01em;
@@ -1264,17 +1299,18 @@
 
   .desk-nav-sep {
     height: 1px;
-    margin: 8px;
+    margin: 8px 10px;
     background: var(--separator);
   }
 
   .desk-refresh-btn {
-    display: inline-flex;
-    align-self: flex-start;
+    display: flex;
+    width: 100%;
+    height: 30px;
     align-items: center;
-    gap: 6px;
+    gap: 9px;
     margin-top: auto;
-    padding: 5px 7px;
+    padding: 0 10px;
     border: 0;
     border-radius: 7px;
     color: var(--secondary);
@@ -1331,62 +1367,6 @@
     align-items: center;
     gap: 6px;
     margin-left: auto;
-  }
-
-  .desk-top-seg {
-    position: relative;
-    display: inline-flex;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 8px;
-    background: var(--desk-card);
-  }
-
-  .desk-seg-pill {
-    position: absolute;
-    top: 2px;
-    bottom: 2px;
-    left: 0;
-    border-radius: 6px;
-    background: var(--desk-elevated);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
-    pointer-events: none;
-    transition:
-      transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
-      width 220ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .desk-seg-pill.no-anim {
-    transition: none;
-  }
-
-  .desk-top-seg button {
-    position: relative;
-    z-index: 1;
-    height: 22px;
-    padding: 0 9px;
-    border: 0;
-    border-radius: 6px;
-    color: var(--secondary);
-    background: transparent;
-    font-size: 11.5px;
-    cursor: pointer;
-    white-space: nowrap;
-    transition: color 120ms ease;
-  }
-
-  .desk-top-seg button:hover {
-    color: var(--text);
-  }
-
-  .desk-top-seg button.on {
-    color: var(--text);
-    font-weight: 600;
-  }
-
-  .desk-top-seg:not(.has-pill) button.on {
-    background: var(--desk-elevated);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
   }
 
   .desk-cap-dd {
@@ -1527,20 +1507,23 @@
 
   .desk-icon-btn {
     display: inline-grid;
-    width: 24px;
-    height: 24px;
+    width: 26px;
+    height: 26px;
     padding: 0;
-    border: 0;
-    border-radius: 6px;
-    color: var(--tertiary);
-    background: transparent;
+    border: 1px solid var(--separator);
+    border-radius: 7px;
+    color: var(--secondary);
+    background: var(--desk-card);
     cursor: pointer;
     place-items: center;
+    transition:
+      color 120ms ease,
+      background-color 120ms ease;
   }
 
   .desk-icon-btn:hover:not(:disabled) {
     color: var(--text);
-    background: var(--button-hover);
+    background: var(--desk-card-hover);
   }
 
   .desk-wc {

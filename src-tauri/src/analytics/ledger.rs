@@ -27,6 +27,7 @@ use crate::{
     storage::{Storage, StorageError, PRIMARY_CLEARED_IDENTITY},
 };
 
+const MINUTE_15_MS: i64 = 900_000;
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 
@@ -912,6 +913,18 @@ pub fn execute_token_analytics_query(
         has_unattributed_usage: unattributed_tokens > 0,
     };
 
+    let trend_series = build_trend_series(
+        query,
+        &usage_providers,
+        storage,
+        registry,
+        window_start_ms,
+        window_end_ms,
+        now,
+        zh,
+        &filtered,
+    );
+
     let hourly_series = hourly_buckets
         .into_values()
         .map(|mut p| {
@@ -929,6 +942,7 @@ pub fn execute_token_analytics_query(
 
     Ok(TokenAnalyticsResult {
         summary,
+        trend_series,
         hourly_series,
         daily_series,
         by_account,
@@ -1132,6 +1146,25 @@ fn find_cycle_window_start_ms(
     period_range: std::ops::RangeInclusive<u64>,
     now_ms: i64,
 ) -> Option<i64> {
+    find_cycle_window_bounds_ms(
+        query,
+        usage_providers,
+        storage,
+        registry,
+        period_range,
+        now_ms,
+    )
+    .map(|(start_ms, _)| start_ms)
+}
+
+fn find_cycle_window_bounds_ms(
+    query: &TokenAnalyticsQuery,
+    usage_providers: &BTreeMap<String, ProviderViewState>,
+    storage: &Storage,
+    registry: &ProviderRegistry,
+    period_range: std::ops::RangeInclusive<u64>,
+    now_ms: i64,
+) -> Option<(i64, i64)> {
     let mut candidate_ids = Vec::<(String, bool)>::new();
     let mut seen = HashSet::<String>::new();
 
@@ -1186,11 +1219,470 @@ fn find_cycle_window_start_ms(
             let period_ms = (quota.period_seconds as i64).saturating_mul(1_000);
             let start_ms = resets_at_ms.saturating_sub(period_ms);
             if resets_at_ms > now_ms.saturating_sub(60_000) && start_ms <= now_ms {
-                return Some(start_ms);
+                return Some((start_ms, resets_at_ms));
             }
         }
     }
     None
+}
+
+fn local_naive_to_ms(naive: chrono::NaiveDateTime, fallback_ms: i64) -> i64 {
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&naive).latest())
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(fallback_ms)
+}
+
+fn local_date_from_ms(ts_ms: i64, fallback: chrono::NaiveDate) -> chrono::NaiveDate {
+    DateTime::from_timestamp_millis(ts_ms)
+        .map(|dt| dt.with_timezone(&Local).date_naive())
+        .unwrap_or(fallback)
+}
+
+fn format_local_hm(ts_ms: i64) -> String {
+    DateTime::from_timestamp_millis(ts_ms)
+        .map(|dt| {
+            let l = dt.with_timezone(&Local);
+            format!("{:02}:{:02}", l.hour(), l.minute())
+        })
+        .unwrap_or_default()
+}
+
+fn month_short_en(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TrendBucketKind {
+    Min15,
+    Today24h,
+    Hour1Span,
+    Hour6,
+    Day1,
+    Week7,
+    Month1,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_trend_series(
+    query: &TokenAnalyticsQuery,
+    usage_providers: &BTreeMap<String, ProviderViewState>,
+    storage: &Storage,
+    registry: &ProviderRegistry,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    now: DateTime<Utc>,
+    zh: bool,
+    filtered: &[&ResolvedUsageEvent],
+) -> Vec<TokenTrendPoint> {
+    let now_ms = now.timestamp_millis();
+    let today = now.with_timezone(&Local).date_naive();
+
+    let (kind, span_start_ms, span_end_ms, span_end_exclusive) = match query.preset {
+        AnalyticsTimePreset::Current5h => {
+            if let Some((cycle_start, cycle_end)) = find_cycle_window_bounds_ms(
+                query,
+                usage_providers,
+                storage,
+                registry,
+                14_400..=21_600,
+                now_ms,
+            ) {
+                let eff_end = cycle_end.max(cycle_start + MINUTE_15_MS);
+                (
+                    TrendBucketKind::Min15,
+                    cycle_start,
+                    eff_end,
+                    eff_end > window_end_ms,
+                )
+            } else {
+                (
+                    TrendBucketKind::Min15,
+                    window_start_ms,
+                    window_end_ms,
+                    false,
+                )
+            }
+        }
+        AnalyticsTimePreset::Today => (
+            TrendBucketKind::Today24h,
+            window_start_ms,
+            window_end_ms,
+            false,
+        ),
+        AnalyticsTimePreset::Current7d => {
+            if let Some((cycle_start, cycle_end)) = find_cycle_window_bounds_ms(
+                query,
+                usage_providers,
+                storage,
+                registry,
+                500_000..=700_000,
+                now_ms,
+            ) {
+                let eff_end = cycle_end.max(window_end_ms);
+                (
+                    TrendBucketKind::Hour6,
+                    cycle_start,
+                    eff_end,
+                    eff_end > window_end_ms,
+                )
+            } else {
+                (
+                    TrendBucketKind::Hour6,
+                    window_start_ms,
+                    window_end_ms,
+                    false,
+                )
+            }
+        }
+        AnalyticsTimePreset::Days7 => (
+            TrendBucketKind::Hour6,
+            window_start_ms,
+            window_end_ms,
+            false,
+        ),
+        AnalyticsTimePreset::Days30 => {
+            (TrendBucketKind::Day1, window_start_ms, window_end_ms, false)
+        }
+        AnalyticsTimePreset::Days90 => (
+            TrendBucketKind::Week7,
+            window_start_ms,
+            window_end_ms,
+            false,
+        ),
+        AnalyticsTimePreset::Days365 => (
+            TrendBucketKind::Month1,
+            window_start_ms,
+            window_end_ms,
+            false,
+        ),
+        AnalyticsTimePreset::Custom => {
+            let span = window_end_ms.saturating_sub(window_start_ms);
+            let k = if span <= 8 * HOUR_MS {
+                TrendBucketKind::Min15
+            } else if span <= 48 * HOUR_MS {
+                TrendBucketKind::Hour1Span
+            } else if span <= 10 * DAY_MS {
+                TrendBucketKind::Hour6
+            } else if span <= 45 * DAY_MS {
+                TrendBucketKind::Day1
+            } else if span <= 180 * DAY_MS {
+                TrendBucketKind::Week7
+            } else {
+                TrendBucketKind::Month1
+            };
+            (k, window_start_ms, window_end_ms, false)
+        }
+    };
+
+    let last_inclusive_ms = if span_end_exclusive {
+        span_end_ms.saturating_sub(1)
+    } else {
+        span_end_ms
+    }
+    .max(span_start_ms);
+
+    let mut slots = Vec::<TokenTrendPoint>::new();
+
+    match kind {
+        TrendBucketKind::Min15 => {
+            let first_ms = span_start_ms.div_euclid(MINUTE_15_MS) * MINUTE_15_MS;
+            let last_ms = last_inclusive_ms.div_euclid(MINUTE_15_MS) * MINUTE_15_MS;
+            let mut cur = first_ms;
+            let mut guard = 0usize;
+            while cur <= last_ms && guard < 64 {
+                let end_label = format_local_hm(cur.saturating_add(MINUTE_15_MS));
+                let start_label = format_local_hm(cur);
+                slots.push(TokenTrendPoint {
+                    bucket_start_ms: cur,
+                    label: format!("{start_label}–{end_label}"),
+                    is_future: cur > now_ms,
+                    ..TokenTrendPoint::default()
+                });
+                cur = cur.saturating_add(MINUTE_15_MS);
+                guard += 1;
+            }
+            let len = slots.len();
+            let step = (len / 5).max(1);
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let is_last = i + 1 == len;
+                let far_from_last = len.saturating_sub(1).saturating_sub(i) >= (step / 2).max(1);
+                if is_last || (i % step == 0 && far_from_last) {
+                    slot.short_label = format_local_hm(slot.bucket_start_ms);
+                }
+            }
+        }
+        TrendBucketKind::Today24h => {
+            for hour in 0..24_u32 {
+                let fallback = window_start_ms.saturating_add(i64::from(hour) * HOUR_MS);
+                let start_ms = today
+                    .and_hms_opt(hour, 0, 0)
+                    .map(|n| local_naive_to_ms(n, fallback))
+                    .unwrap_or(fallback);
+                let short_label = if matches!(hour, 0 | 6 | 12 | 18 | 23) {
+                    format!("{hour:02}:00")
+                } else {
+                    String::new()
+                };
+                slots.push(TokenTrendPoint {
+                    bucket_start_ms: start_ms,
+                    label: format!("{hour:02}:00–{:02}:00", hour + 1),
+                    short_label,
+                    is_future: start_ms > now_ms,
+                    ..TokenTrendPoint::default()
+                });
+            }
+        }
+        TrendBucketKind::Hour1Span => {
+            let first_ms = span_start_ms.div_euclid(HOUR_MS) * HOUR_MS;
+            let last_ms = last_inclusive_ms.div_euclid(HOUR_MS) * HOUR_MS;
+            let mut cur = first_ms;
+            let mut guard = 0usize;
+            while cur <= last_ms && guard < 72 {
+                let (_, lbl) = local_hour_bucket(cur);
+                slots.push(TokenTrendPoint {
+                    bucket_start_ms: cur,
+                    label: lbl,
+                    is_future: cur > now_ms,
+                    ..TokenTrendPoint::default()
+                });
+                cur = cur.saturating_add(HOUR_MS);
+                guard += 1;
+            }
+            let len = slots.len();
+            let step = (len / 5).max(1);
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let is_last = i + 1 == len;
+                let far_from_last = len.saturating_sub(1).saturating_sub(i) >= (step / 2).max(1);
+                if is_last || (i % step == 0 && far_from_last) {
+                    slot.short_label = format_local_hm(slot.bucket_start_ms);
+                }
+            }
+        }
+        TrendBucketKind::Hour6 => {
+            let start_dt =
+                DateTime::from_timestamp_millis(span_start_ms).map(|d| d.with_timezone(&Local));
+            let mut cur_date = start_dt.map(|d| d.date_naive()).unwrap_or(today);
+            let mut block_hour = start_dt.map(|d| (d.hour() / 6) * 6).unwrap_or(0);
+            let last_target = last_inclusive_ms;
+            let mut midnight_indices = Vec::<(usize, String)>::new();
+            let mut guard = 0usize;
+            while guard < 64 {
+                let fallback = span_start_ms.saturating_add((guard as i64) * 6 * HOUR_MS);
+                let start_ms = cur_date
+                    .and_hms_opt(block_hour, 0, 0)
+                    .map(|n| local_naive_to_ms(n, fallback))
+                    .unwrap_or(fallback);
+                if guard > 0 && start_ms > last_target {
+                    break;
+                }
+                let md = format!("{:02}/{:02}", cur_date.month(), cur_date.day());
+                if block_hour == 0 {
+                    midnight_indices.push((slots.len(), md.clone()));
+                }
+                slots.push(TokenTrendPoint {
+                    bucket_start_ms: if guard == 0 {
+                        start_ms.min(span_start_ms)
+                    } else {
+                        start_ms
+                    },
+                    label: format!("{md} {block_hour:02}:00–{:02}:00", block_hour + 6),
+                    is_future: start_ms > now_ms,
+                    ..TokenTrendPoint::default()
+                });
+                if block_hour >= 18 {
+                    block_hour = 0;
+                    let Some(next_date) = cur_date.succ_opt() else {
+                        break;
+                    };
+                    cur_date = next_date;
+                } else {
+                    block_hour += 6;
+                }
+                guard += 1;
+            }
+            if midnight_indices.is_empty() {
+                if let Some(first) = slots.first_mut() {
+                    first.short_label = format_local_hm(first.bucket_start_ms);
+                }
+            } else {
+                let stride = if midnight_indices.len() <= 8 { 1 } else { 2 };
+                for (m_pos, (slot_idx, md)) in midnight_indices.iter().enumerate() {
+                    if m_pos % stride == 0 || m_pos + 1 == midnight_indices.len() {
+                        slots[*slot_idx].short_label = md.clone();
+                    }
+                }
+            }
+        }
+        TrendBucketKind::Day1 => {
+            let start_date = local_date_from_ms(span_start_ms, today);
+            let end_date = local_date_from_ms(span_end_ms, today).max(start_date);
+            let mut cur_date = start_date;
+            let mut guard = 0usize;
+            while cur_date <= end_date && guard < 64 {
+                let fallback = span_start_ms.saturating_add((guard as i64) * DAY_MS);
+                let start_ms = cur_date
+                    .and_hms_opt(0, 0, 0)
+                    .map(|n| local_naive_to_ms(n, fallback))
+                    .unwrap_or(fallback);
+                slots.push(TokenTrendPoint {
+                    bucket_start_ms: if guard == 0 {
+                        start_ms.min(span_start_ms)
+                    } else {
+                        start_ms
+                    },
+                    label: cur_date.format("%Y-%m-%d").to_string(),
+                    is_future: start_ms > now_ms,
+                    ..TokenTrendPoint::default()
+                });
+                let Some(next) = cur_date.succ_opt() else {
+                    break;
+                };
+                cur_date = next;
+                guard += 1;
+            }
+            let len = slots.len();
+            let step = (len.saturating_sub(1) / 5).max(1);
+            for (i, slot) in slots.iter_mut().enumerate() {
+                let is_last = i + 1 == len;
+                let far_from_last = len.saturating_sub(1).saturating_sub(i) >= (step / 2).max(1);
+                if is_last || (i % step == 0 && far_from_last) {
+                    let d = local_date_from_ms(slot.bucket_start_ms.max(span_start_ms), today);
+                    slot.short_label = format!("{:02}/{:02}", d.month(), d.day());
+                }
+            }
+        }
+        TrendBucketKind::Week7 => {
+            let start_date = local_date_from_ms(span_start_ms, today);
+            let end_date = local_date_from_ms(span_end_ms, today).max(start_date);
+            let num_weeks = if matches!(query.preset, AnalyticsTimePreset::Days90) {
+                13usize
+            } else {
+                (((end_date - start_date).num_days().max(0) as usize) / 7 + 1).clamp(2, 26)
+            };
+            for k in 0..num_weeks {
+                let weeks_from_end = (num_weeks - 1 - k) as u64;
+                let w_end = end_date
+                    .checked_sub_days(Days::new(weeks_from_end * 7))
+                    .unwrap_or(end_date);
+                let w_start = w_end.checked_sub_days(Days::new(6)).unwrap_or(w_end);
+                let fallback = span_start_ms.saturating_add((k as i64) * 7 * DAY_MS);
+                let raw_start_ms = w_start
+                    .and_hms_opt(0, 0, 0)
+                    .map(|n| local_naive_to_ms(n, fallback))
+                    .unwrap_or(fallback);
+                let is_last = k + 1 == num_weeks;
+                let far_from_last = num_weeks.saturating_sub(1).saturating_sub(k) >= 2;
+                let short_label = if is_last || (k % 2 == 0 && far_from_last) {
+                    format!("{:02}/{:02}", w_end.month(), w_end.day())
+                } else {
+                    String::new()
+                };
+                slots.push(TokenTrendPoint {
+                    bucket_start_ms: if k == 0 {
+                        raw_start_ms.min(span_start_ms)
+                    } else {
+                        raw_start_ms
+                    },
+                    label: format!(
+                        "{:02}/{:02} – {:02}/{:02}",
+                        w_start.month(),
+                        w_start.day(),
+                        w_end.month(),
+                        w_end.day()
+                    ),
+                    short_label,
+                    is_future: raw_start_ms > now_ms,
+                    ..TokenTrendPoint::default()
+                });
+            }
+        }
+        TrendBucketKind::Month1 => {
+            let start_date = local_date_from_ms(span_start_ms, today);
+            let end_date = local_date_from_ms(span_end_ms, today).max(start_date);
+            let mut y = start_date.year();
+            let mut m = start_date.month();
+            let end_ym = (end_date.year(), end_date.month());
+            let mut ym_list = Vec::<(i32, u32)>::new();
+            let mut guard = 0usize;
+            while (y, m) <= end_ym && guard < 36 {
+                ym_list.push((y, m));
+                if m == 12 {
+                    y += 1;
+                    m = 1;
+                } else {
+                    m += 1;
+                }
+                guard += 1;
+            }
+            let len = ym_list.len();
+            let stride = if len <= 8 { 1 } else { 2 };
+            for (k, &(cy, cm)) in ym_list.iter().enumerate() {
+                let first_day = chrono::NaiveDate::from_ymd_opt(cy, cm, 1).unwrap_or(start_date);
+                let fallback = span_start_ms.saturating_add((k as i64) * 30 * DAY_MS);
+                let raw_start_ms = first_day
+                    .and_hms_opt(0, 0, 0)
+                    .map(|n| local_naive_to_ms(n, fallback))
+                    .unwrap_or(fallback);
+                let is_last = k + 1 == len;
+                let far_from_last = stride == 1 || len.saturating_sub(1).saturating_sub(k) >= 2;
+                let short_label = if is_last || (k % stride == 0 && far_from_last) {
+                    if k == 0 && cy != end_date.year() {
+                        format!("{:02}/{cm:02}", cy.rem_euclid(100))
+                    } else if zh {
+                        format!("{cm}月")
+                    } else {
+                        month_short_en(cm).to_owned()
+                    }
+                } else {
+                    String::new()
+                };
+                slots.push(TokenTrendPoint {
+                    bucket_start_ms: if k == 0 {
+                        raw_start_ms.min(span_start_ms)
+                    } else {
+                        raw_start_ms
+                    },
+                    label: format!("{cy:04}-{cm:02}"),
+                    short_label,
+                    is_future: raw_start_ms > now_ms,
+                    ..TokenTrendPoint::default()
+                });
+            }
+        }
+    }
+
+    if !slots.is_empty() {
+        let last_non_future = slots.iter().rposition(|s| !s.is_future).unwrap_or(0);
+        for event in filtered {
+            let idx = slots
+                .partition_point(|s| s.bucket_start_ms <= event.timestamp_ms)
+                .saturating_sub(1)
+                .min(last_non_future);
+            accumulate_trend(&mut slots[idx], event);
+        }
+        for slot in &mut slots {
+            slot.by_family.sort_by(|a, b| a.family_id.cmp(&b.family_id));
+        }
+    }
+
+    slots
 }
 
 fn local_hour_bucket(timestamp_ms: i64) -> (i64, String) {

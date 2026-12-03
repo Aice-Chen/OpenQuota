@@ -649,7 +649,7 @@
     min-height: 22px;
     align-items: center;
     gap: 7px;
-    padding: 0 3px;
+    padding: 0 4px;
   }
 
   .dq-fam-drag {
@@ -876,15 +876,16 @@
 
   .dq-plan {
     display: inline-flex;
-    height: 17px;
+    height: 18px;
     flex-shrink: 0;
     align-items: center;
-    padding: 0 6px;
+    padding: 0 6.5px;
     border-radius: 99px;
     color: var(--secondary);
     background: rgba(128, 128, 136, 0.13);
     font-size: 10.5px;
     font-weight: 500;
+    line-height: 1;
   }
 
   .dq-act-dot {

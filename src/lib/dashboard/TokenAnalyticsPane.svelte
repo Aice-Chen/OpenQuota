@@ -17,17 +17,27 @@
     type DashboardTooltipData,
     type DashboardTooltipRow,
   } from './dashboardHelpers';
+  import SegmentedControl from './SegmentedControl.svelte';
 
   interface Props {
     catalog: ProviderCatalogIndex;
     settings: AppSettings;
     preset: AnalyticsTimePreset;
     refreshRevision: number;
+    reducedMotion?: boolean;
     onHoverTip?: (event: MouseEvent, tip: DashboardTooltipData | null) => void;
     onLeaveTip?: () => void;
   }
 
-  let { catalog, settings, preset, refreshRevision, onHoverTip, onLeaveTip }: Props = $props();
+  let {
+    catalog,
+    settings,
+    preset,
+    refreshRevision,
+    reducedMotion = false,
+    onHoverTip,
+    onLeaveTip,
+  }: Props = $props();
 
   type ChartMetric = 'cost' | 'tok' | 'mix';
   type PivotKind = 'family' | 'model' | 'tier' | 'pool';
@@ -109,9 +119,23 @@
 
   const activeSeries = $derived.by(() => {
     if (!result) return [];
+    if (result.trendSeries && result.trendSeries.length > 0) {
+      return result.trendSeries;
+    }
     const useHourly = preset === 'current5h' || preset === 'today';
     return useHourly ? result.hourlySeries : result.dailySeries;
   });
+
+  const pivotOptions = $derived([
+    { value: 'family', label: t('desk.usage.pivotFamily') },
+    { value: 'model', label: t('desk.usage.pivotModel') },
+    { value: 'tier', label: t('desk.usage.pivotTier') },
+    { value: 'pool', label: t('desk.usage.pivotPool') },
+  ]);
+
+  const pivotColumnLabel = $derived(
+    pivotOptions.find((o) => o.value === pivot)?.label ?? t('desk.usage.pivotFamily'),
+  );
 
   const familyShares = $derived.by(() => {
     const rows = result?.byAccount ?? [];
@@ -149,15 +173,18 @@
 
   const chartModel = $derived.by(() => {
     const pts = activeSeries;
-    const H = 116;
+    const H = 124;
     if (pts.length === 0) {
       return {
         yTop: '0',
         yMid: '0',
+        barWidthCss: 'min(20px, 66%)',
         xLabels: [] as Array<{ left: string; text: string }>,
         cols: [],
       };
     }
+
+    const barWidthCss = pts.length <= 14 ? 'min(28px, max(3px, 56%))' : 'min(20px, max(3px, 66%))';
 
     const vals = pts.map((p) => (chartMetric === 'cost' ? p.estimatedCostUsd : p.totalTokens));
     const rawMax = Math.max(...vals, 0);
@@ -174,8 +201,10 @@
     const familyOrder = familyShares.map((f) => f.familyId);
 
     const cols = pts.map((p) => {
+      const isFuture = Boolean(p.isFuture);
       const val = chartMetric === 'cost' ? p.estimatedCostUsd : p.totalTokens;
-      const totalPx = rawMax > 0 && val > 0 ? Math.max(2, Math.round((val / maxVal) * H)) : 0;
+      const totalPx =
+        !isFuture && rawMax > 0 && val > 0 ? Math.max(2, Math.round((val / maxVal) * H)) : 0;
       let segments: Array<{ height: number; color: string }> = [];
       let tipRows: DashboardTooltipRow[] = [];
 
@@ -271,27 +300,46 @@
             ];
           }
         }
+      } else if (!isFuture) {
+        tipRows = [
+          {
+            label: chartMetric === 'cost' ? t('desk.usage.cost') : 'Token',
+            value: chartMetric === 'cost' ? '$0.00' : '0',
+          },
+        ];
       }
 
-      const tip: DashboardTooltipData | null =
-        totalPx > 0 ? { title: p.label, rows: tipRows } : null;
+      const tip: DashboardTooltipData | null = !isFuture ? { title: p.label, rows: tipRows } : null;
 
-      return { label: p.label, segments, tip };
+      return { label: p.label, isFuture, segments, tip };
     });
 
     const xLabels: Array<{ left: string; text: string }> = [];
-    if (pts.length === 1) {
+    const hasShortLabels = pts.some((p) => Boolean(p.shortLabel));
+    if (hasShortLabels) {
+      pts.forEach((p, idx) => {
+        if (p.shortLabel) {
+          xLabels.push({
+            left: `${((idx + 0.5) / pts.length) * 100}%`,
+            text: p.shortLabel,
+          });
+        }
+      });
+    } else if (pts.length === 1) {
       xLabels.push({ left: '50%', text: pts[0].label });
     } else if (pts.length >= 2) {
-      xLabels.push({ left: '3%', text: pts[0].label });
+      xLabels.push({ left: `${(0.5 / pts.length) * 100}%`, text: pts[0].label });
       if (pts.length >= 5) {
         const mid = Math.floor((pts.length - 1) / 2);
-        xLabels.push({ left: '50%', text: pts[mid].label });
+        xLabels.push({ left: `${((mid + 0.5) / pts.length) * 100}%`, text: pts[mid].label });
       }
-      xLabels.push({ left: '97%', text: pts[pts.length - 1].label });
+      xLabels.push({
+        left: `${((pts.length - 0.5) / pts.length) * 100}%`,
+        text: pts[pts.length - 1].label,
+      });
     }
 
-    return { yTop, yMid, xLabels, cols };
+    return { yTop, yMid, barWidthCss, xLabels, cols };
   });
 
   const familyTree = $derived.by(() => {
@@ -597,6 +645,7 @@
     class:on={chartMetric === 'mix'}
     onclick={() => (chartMetric = 'mix')}
   >
+    <div class="du-st-lbl">{t('desk.usage.mix')}</div>
     <div class="du-cbar">
       <i style={`width:${mixSegments.read}%;background:var(--desk-k1)`}></i>
       <i style={`width:${mixSegments.write}%;background:var(--desk-k2)`}></i>
@@ -627,9 +676,9 @@
 <div class="du-chart-card">
   <div class="du-chart-grid">
     <div class="du-yax">
-      <span style="top:0">{chartModel.yTop}</span>
-      <span style="top:50%">{chartModel.yMid}</span>
-      <span style="top:100%">0</span>
+      <span class="top">{chartModel.yTop}</span>
+      <span class="mid">{chartModel.yMid}</span>
+      <span class="bot">0</span>
     </div>
     <div class="du-plot">
       <i class="du-gl" style="top:0"></i>
@@ -639,50 +688,51 @@
         {#each chartModel.cols as col, idx (idx)}
           <div
             class="du-col"
+            class:future={col.isFuture}
             role="presentation"
             onmouseenter={(e) => col.tip && onHoverTip?.(e, col.tip)}
             onmouseleave={() => onLeaveTip?.()}
           >
-            <div class="du-stk">
-              {#each col.segments as seg, sIdx (sIdx)}
-                <i
-                  class="du-seg-b"
-                  class:top={sIdx === col.segments.length - 1}
-                  style={`height:${seg.height}px;background:${seg.color}`}
-                ></i>
-              {/each}
-            </div>
+            {#if col.segments.length > 0}
+              <div class="du-stk" style={`width:${chartModel.barWidthCss}`}>
+                {#each col.segments as seg, sIdx (sIdx)}
+                  <i
+                    class="du-seg-b"
+                    class:top={sIdx === col.segments.length - 1}
+                    style={`height:${seg.height}px;background:${seg.color}`}
+                  ></i>
+                {/each}
+              </div>
+            {:else if col.isFuture}
+              <i class="du-future-tick" style={`width:${chartModel.barWidthCss}`}></i>
+            {:else}
+              <i class="du-zero-tick" style={`width:${chartModel.barWidthCss}`}></i>
+            {/if}
           </div>
         {/each}
       </div>
     </div>
-  </div>
-  <div class="du-xax">
-    {#each chartModel.xLabels as xl, idx (idx)}
-      <span style={`left:${xl.left}`}>{xl.text}</span>
-    {/each}
+    <div class="du-xax">
+      {#each chartModel.xLabels as xl, idx (idx)}
+        <span style={`left:${xl.left}`}>{xl.text}</span>
+      {/each}
+    </div>
   </div>
 </div>
 
 <div class="du-list-card">
   <div class="du-pivot-bar">
-    <div class="du-seg" role="tablist">
-      {#each [['family', t('desk.usage.pivotFamily')], ['model', t('desk.usage.pivotModel')], ['tier', t('desk.usage.pivotTier')], ['pool', t('desk.usage.pivotPool')]] as [k, lbl] (k)}
-        <button
-          type="button"
-          role="tab"
-          class:on={pivot === k}
-          aria-selected={pivot === k}
-          onclick={() => (pivot = k as PivotKind)}
-        >
-          {lbl}
-        </button>
-      {/each}
-    </div>
+    <SegmentedControl
+      options={pivotOptions}
+      value={pivot}
+      onChange={(next) => (pivot = next as PivotKind)}
+      role="tablist"
+      {reducedMotion}
+    />
   </div>
 
   <div class="du-head">
-    <span></span>
+    <span>{pivotColumnLabel}</span>
     <span class="du-r">{t('desk.usage.colHit')}</span>
     <span class="du-r">Token</span>
     <span class="du-r">{t('desk.usage.cost')}</span>
@@ -718,7 +768,9 @@
             <span class="du-r du-sec">{f.hit}</span>
             <span class="du-r du-sec">{formatCompactTokens(f.tok)}</span>
             <strong class="du-r">{formatUsd(f.cost)}</strong>
-            <div class="du-bar"><i style={`width:${f.pct}%;background:${f.color}`}></i></div>
+            <div class="du-bar du-bar--fam">
+              <i style={`width:${f.pct}%;background:${f.color}`}></i>
+            </div>
           </div>
 
           {#if fOpen}
@@ -761,7 +813,7 @@
                     <span class="du-r du-sec">{c.hit}</span>
                     <span class="du-r du-sec">{c.tok}</span>
                     <strong class="du-r">{c.cost}</strong>
-                    <div class="du-bar">
+                    <div class="du-bar du-bar--acc">
                       <i
                         class:hatch={c.hatch}
                         style={`width:${c.pct}%;color:${f.color};background:${f.color}`}
@@ -832,7 +884,10 @@
 
   .du-st-cell {
     position: relative;
+    display: flex;
     min-width: 0;
+    flex-direction: column;
+    justify-content: space-between;
     padding: 9px 14px 10px;
     border: 0;
     border-radius: 8px;
@@ -868,30 +923,35 @@
   .du-st-lbl {
     color: var(--secondary);
     font-size: 11px;
+    line-height: 14px;
   }
 
   .du-st-val {
     display: flex;
     align-items: baseline;
     gap: 8px;
-    margin-top: 3px;
+    margin-top: 4px;
   }
 
   .du-st-val b {
     font-size: 19px;
     font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
   }
 
   .du-mult {
     color: var(--desk-ok);
     font-size: 11px;
     font-weight: 600;
+    font-variant-numeric: tabular-nums;
   }
 
   .du-cbar {
     display: flex;
-    height: 8px;
+    height: 6.5px;
     gap: 2px;
+    margin-top: 5px;
     overflow: hidden;
     border-radius: 99px;
     background: var(--meter-track);
@@ -905,10 +965,11 @@
   .du-cleg {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 3px 14px;
-    margin-top: 7px;
+    gap: 2px 14px;
+    margin-top: 5px;
     color: var(--secondary);
     font-size: 10.5px;
+    font-variant-numeric: tabular-nums;
   }
 
   .du-cleg > span {
@@ -924,34 +985,51 @@
   }
 
   .du-chart-card {
-    padding: 14px 16px 10px;
+    padding: 14px 16px 11px;
     border-radius: 11px;
     background: var(--desk-card);
   }
 
   .du-chart-grid {
     display: grid;
-    grid-template-columns: 42px minmax(0, 1fr);
-    column-gap: 8px;
+    grid-template-columns: 44px minmax(0, 1fr);
+    column-gap: 10px;
+    row-gap: 6px;
   }
 
   .du-yax {
     position: relative;
-    height: 116px;
+    height: 124px;
     color: var(--tertiary);
     font-size: 10px;
     text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
   .du-yax span {
     position: absolute;
     right: 0;
+    line-height: 1;
+  }
+
+  .du-yax span.top {
+    top: 0;
+    transform: translateY(0);
+  }
+
+  .du-yax span.mid {
+    top: 50%;
     transform: translateY(-50%);
+  }
+
+  .du-yax span.bot {
+    bottom: 0;
+    transform: translateY(0);
   }
 
   .du-plot {
     position: relative;
-    height: 116px;
+    height: 124px;
   }
 
   .du-gl {
@@ -972,21 +1050,43 @@
   .du-col {
     position: relative;
     display: flex;
+    min-width: 0;
     flex: 1;
     align-items: flex-end;
     justify-content: center;
   }
 
-  .du-col:hover {
-    border-radius: 4px;
+  .du-col:not(.future):hover {
+    border-radius: 4px 4px 0 0;
     background: var(--button-hover);
+  }
+
+  .du-col.future {
+    pointer-events: none;
   }
 
   .du-stk {
     display: flex;
-    width: min(20px, calc(100% - 3px));
     flex-direction: column-reverse;
     gap: 1.5px;
+  }
+
+  .du-zero-tick {
+    display: block;
+    height: 2px;
+    margin-bottom: 1px;
+    border-radius: 99px;
+    background: var(--separator);
+    opacity: 0.85;
+  }
+
+  .du-future-tick {
+    display: block;
+    height: 1.5px;
+    margin-bottom: 1px;
+    border-radius: 99px;
+    background: var(--separator);
+    opacity: 0.35;
   }
 
   .du-seg-b {
@@ -1000,10 +1100,11 @@
 
   .du-xax {
     position: relative;
+    grid-column: 2;
     height: 15px;
-    margin: 6px 0 0 50px;
     color: var(--tertiary);
     font-size: 10px;
+    font-variant-numeric: tabular-nums;
   }
 
   .du-xax span {
@@ -1013,7 +1114,7 @@
   }
 
   .du-list-card {
-    padding: 10px 10px 8px;
+    padding: 10px 6px 8px;
     border-radius: 11px;
     background: var(--desk-card);
   }
@@ -1022,38 +1123,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 8px 6px;
-  }
-
-  .du-seg {
-    display: inline-flex;
-    gap: 2px;
-    padding: 2px;
-    border-radius: 8px;
-    background: var(--desk-seg-bg);
-  }
-
-  .du-seg button {
-    height: 22px;
-    padding: 0 9px;
-    border: 0;
-    border-radius: 6px;
-    color: var(--secondary);
-    background: transparent;
-    font-size: 11.5px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .du-seg button:hover {
-    color: var(--text);
-  }
-
-  .du-seg button.on {
-    color: var(--text);
-    background: var(--desk-elevated);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
-    font-weight: 600;
+    padding: 0 10px 8px;
   }
 
   .du-head {
@@ -1073,6 +1143,7 @@
     align-items: center;
     padding: 7.5px 10px;
     border-radius: 8px;
+    font-variant-numeric: tabular-nums;
   }
 
   .du-row.click {
@@ -1099,7 +1170,9 @@
   .du-chev {
     display: inline-grid;
     width: 11px;
+    flex-shrink: 0;
     color: var(--tertiary);
+    place-items: center;
     transition: transform 130ms ease;
   }
 
@@ -1124,7 +1197,7 @@
 
   .du-model-nm {
     overflow: hidden;
-    padding-left: 16px;
+    padding-left: 18px;
     color: var(--secondary);
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1132,15 +1205,16 @@
 
   .du-plan {
     display: inline-flex;
-    height: 17px;
+    height: 18px;
     flex-shrink: 0;
     align-items: center;
-    padding: 0 6px;
+    padding: 0 6.5px;
     border-radius: 99px;
     color: var(--secondary);
     background: rgba(128, 128, 136, 0.13);
     font-size: 10.5px;
     font-weight: 500;
+    line-height: 1;
   }
 
   .du-act-dot {
@@ -1170,10 +1244,18 @@
   .du-bar {
     grid-column: 1 / -1;
     height: 4px;
-    margin: 5.5px 0 0 22px;
+    margin: 5.5px 0 0 0;
     overflow: hidden;
     border-radius: 99px;
     background: var(--meter-track);
+  }
+
+  .du-bar--fam {
+    margin-left: 33px;
+  }
+
+  .du-bar--acc {
+    margin-left: 18px;
   }
 
   .du-bar--flat {
