@@ -912,7 +912,7 @@ describe('DesktopDashboardApp five-page UI', () => {
     mocks.openProviderLink.mockReset().mockResolvedValue(undefined);
     mocks.checkForApplicationUpdates.mockReset().mockResolvedValue({
       available: false,
-      currentVersion: '0.8.0',
+      currentVersion: '1.0.0',
       version: null,
       body: null,
       installable: true,
@@ -1361,7 +1361,7 @@ describe('DesktopDashboardApp five-page UI', () => {
 
     // Updates category
     await fireEvent.click(within(settingsTablist).getByRole('tab', { name: '更新' }));
-    expect(await screen.findByText('0.8.0')).toBeInTheDocument();
+    expect(await screen.findByText('1.0.0')).toBeInTheDocument();
     expect(screen.getByText('自动检查更新')).toBeInTheDocument();
   });
 

@@ -58,7 +58,7 @@
   import SettingsPane from './SettingsPane.svelte';
   import TokenAnalyticsPane from './TokenAnalyticsPane.svelte';
 
-  const appVersion = import.meta.env.APP_VERSION ?? '0.8.0';
+  const appVersion = import.meta.env.APP_VERSION ?? '1.0.0';
   const emptyView: UsageViewState = { providers: {} };
   const initialNav = resolveDashboardNavigation(
     new URLSearchParams(window.location.search).get('section'),
